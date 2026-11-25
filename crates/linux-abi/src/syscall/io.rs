@@ -237,8 +237,14 @@ pub(super) fn fcntl<M: GuestMemory + ?Sized>(p: &Process, mem: &M, fd: u64, cmd:
         fcntl::GETFD => Ok(if p.fds.cloexec(fd)? { fcntl::FD_CLOEXEC as i64 } else { 0 }),
         fcntl::SETFD => p.fds.set_cloexec(fd, arg & fcntl::FD_CLOEXEC != 0).map(|()| 0),
         fcntl::GETFL => {
-            let fl = ok(unsafe { libc::fcntl(p.fds.host(fd)?, libc::F_GETFL) } as i64)?;
-            Ok(abi::open_flags_from_darwin(fl as i32) as i64)
+            let file = p.fds.get(fd)?;
+            let mut fl = ok(unsafe { libc::fcntl(file.host.as_raw_fd(), libc::F_GETFL) } as i64)? as i32;
+            // As the guest opened it (Chromium checks a /proc file it was
+            // given is read-only).
+            if file.read_only {
+                fl &= !libc::O_ACCMODE;
+            }
+            Ok(abi::open_flags_from_darwin(fl) as i64)
         }
         fcntl::SETFL => {
             let host = p.fds.host(fd)?;

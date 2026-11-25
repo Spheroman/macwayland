@@ -265,7 +265,7 @@ impl Process {
             let made = match d.u64()? {
                 1 => {
                     let watched = (0..d.count(24)?)
-                        .map(|_| Ok((d.i64()? as i32, crate::fs::Interest { events: d.u64()? as u32, data: d.u64()? })))
+                        .map(|_| Ok((d.i64()? as i32, crate::fs::Interest { events: d.u64()? as u32, data: d.u64()?, file: 0 })))
                         .collect::<Result<Vec<_>, Truncated>>()?;
                     d.bool()?;
                     epolls.push((n, watched));

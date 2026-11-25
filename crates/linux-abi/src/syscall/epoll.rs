@@ -59,8 +59,19 @@ pub(crate) fn rewatch(table: &crate::fs::FdTable, epfd: u64, fd: i32, interest: 
     if let Ok(set) = interests(&ep)
         && register(ep.host.as_raw_fd(), target.host.as_raw_fd(), fd, Some(interest.events)).is_ok()
     {
-        set.lock().unwrap_or_else(|e| e.into_inner()).insert(fd, interest);
+        set.lock().unwrap_or_else(|e| e.into_inner()).insert(fd, Interest { file: file_id(&target), ..interest });
     }
+}
+
+/// What [`Interest::file`] holds for `file`.
+fn file_id(file: &OpenFile) -> u64 {
+    file.serial
+}
+
+/// Whether `interest` (under guest fd `fd`) is for a file since closed:
+/// its fd number has another file now, or none.
+fn stale(p: &Process, fd: i32, interest: &Interest) -> bool {
+    interest.file != 0 && p.fds.get(fd as u64).map_or(true, |f| file_id(&f) != interest.file)
 }
 
 fn interests(file: &OpenFile) -> Result<&Mutex<BTreeMap<i32, Interest>>, i64> {
@@ -130,6 +141,10 @@ pub(super) fn epoll_ctl<M: GuestMemory + ?Sized>(p: &Process, mem: &M, epfd: u64
     match op {
         CTL_ADD | CTL_MOD => {
             let (events, data) = (mem.read_pod::<u32>(event)?, mem.read_pod::<u64>(event + 8)?);
+            // An entry left by a file since closed is gone, as on Linux.
+            if set.get(&fd).is_some_and(|i| stale(p, fd, i)) {
+                set.remove(&fd);
+            }
             match (op, set.contains_key(&fd)) {
                 (CTL_ADD, true) => return Err(errno::EEXIST),
                 (CTL_MOD, false) => return Err(errno::ENOENT),
@@ -138,10 +153,13 @@ pub(super) fn epoll_ctl<M: GuestMemory + ?Sized>(p: &Process, mem: &M, epfd: u64
             // Emulated files are kqueues underneath: readable is all they say.
             let watch = if emulated { events & !EPOLLOUT } else { events };
             register(kq, host, fd, Some(watch))?;
-            set.insert(fd, Interest { events, data });
+            set.insert(fd, Interest { events, data, file: file_id(&target) });
         }
         CTL_DEL => {
-            set.remove(&fd).ok_or(errno::ENOENT)?;
+            let removed = set.remove(&fd).ok_or(errno::ENOENT)?;
+            if stale(p, fd, &removed) {
+                return Err(errno::ENOENT);
+            }
             register(kq, host, fd, None)?;
         }
         _ => return Err(errno::EINVAL),
@@ -224,6 +242,9 @@ pub(super) fn epoll_wait<M: GuestMemory + ?Sized>(
             break;
         }
         let Some(interest) = set.get_mut(&fd) else { continue };
+        if stale(p, fd, interest) {
+            continue;
+        }
         // What was asked for, plus errors and hangups (always reported).
         let bits = bits & (interest.events | EPOLLERR | EPOLLHUP);
         if bits == 0 {

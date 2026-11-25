@@ -54,6 +54,12 @@ pub struct OpenFile {
     /// map a read-only one into the VM (and such an object can't be mapped
     /// private, as a file is). The guest's page tables keep it read-only.
     pub writable_twin: Option<OwnedFd>,
+    /// Open read-only as the guest sees it, whatever the host fd is (a
+    /// generated `/proc` file is a writable shared memory object).
+    pub read_only: bool,
+    /// Which open file this is, never reused (what epoll tells a closed
+    /// file from a new one with its fd number by).
+    pub serial: u64,
 }
 
 impl OpenFile {
@@ -137,6 +143,35 @@ pub enum FileKind {
     Sync(crate::drm::sync::Token),
 }
 
+/// A host socket's identity (the kernel's opaque handle for it, the same
+/// through every fd of it) and, for a connected Unix socket, its peer's:
+/// `proc_pidfdinfo`'s, as macOS gives sockets no inode (`st_ino` is 0).
+pub(crate) fn socket_ids(host: std::os::fd::RawFd) -> Option<(u64, u64)> {
+    const PROC_PIDFDSOCKETINFO: i32 = 3;
+    // `struct socket_fdinfo`: 792 bytes; `psi.soi_so` at 160,
+    // `psi.soi_family` at 184, `psi.soi_proto.pri_un.unsi_conn_so` at 264.
+    let mut info = [0u64; 99];
+    let n = unsafe { libc::proc_pidfdinfo(libc::getpid(), host, PROC_PIDFDSOCKETINFO, info.as_mut_ptr().cast(), 792) };
+    if n < 792 {
+        return None;
+    }
+    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(info.as_ptr().cast(), 792) };
+    let at = |o: usize| u64::from_ne_bytes(bytes[o..o + 8].try_into().unwrap());
+    let family = i32::from_ne_bytes(bytes[184..188].try_into().unwrap());
+    Some((at(160), if family == libc::AF_UNIX { at(264) } else { 0 }))
+}
+
+/// The inode `/proc` gives a socket (its `fd` link's `socket:[N]`,
+/// `/proc/net/tcp`'s), from its identity.
+pub(crate) fn socket_inode(host: std::os::fd::RawFd) -> Option<u64> {
+    socket_ids(host).map(|(so, _)| so & (i64::MAX as u64))
+}
+
+fn next_serial() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// One fd an epoll instance watches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Interest {
@@ -144,6 +179,11 @@ pub struct Interest {
     pub events: u32,
     /// Handed back with each event.
     pub data: u64,
+    /// The open file it watches ([`OpenFile::serial`]; 0 if not known). Linux drops
+    /// a file from every epoll set as it's closed; here the entry stays
+    /// under its fd number, and is known stale when the number has another
+    /// file.
+    pub file: u64,
 }
 
 /// A new open file and its fd flag, for [`FdTable::insert`].
@@ -157,11 +197,13 @@ pub struct FdEntry {
     pub dir: Option<DirSnapshot>,
     /// See [`OpenFile::writable_twin`].
     pub writable_twin: Option<OwnedFd>,
+    /// See [`OpenFile::read_only`].
+    pub read_only: bool,
 }
 
 impl FdEntry {
     pub fn new(host: OwnedFd) -> Self {
-        FdEntry { host, cloexec: false, path: None, kind: FileKind::Plain, dir: None, writable_twin: None }
+        FdEntry { host, cloexec: false, path: None, kind: FileKind::Plain, dir: None, writable_twin: None, read_only: false }
     }
 
     pub fn cloexec(mut self, cloexec: bool) -> Self {
@@ -179,6 +221,12 @@ impl FdEntry {
         self
     }
 
+    /// See [`OpenFile::read_only`].
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
+    }
+
     /// See [`OpenFile::writable_twin`].
     pub fn writable_twin(mut self, twin: Option<OwnedFd>) -> Self {
         self.writable_twin = twin;
@@ -192,7 +240,7 @@ impl FdEntry {
     }
 
     fn open(self) -> Slot {
-        let file = OpenFile { host: self.host, path: self.path, dir: Mutex::new(self.dir), pos: AtomicU64::new(0), kind: self.kind, can_block: Default::default(), named_fifo: Default::default(), tty: Default::default(), on_close: Default::default(), writable_twin: self.writable_twin };
+        let file = OpenFile { host: self.host, path: self.path, dir: Mutex::new(self.dir), pos: AtomicU64::new(0), kind: self.kind, can_block: Default::default(), named_fifo: Default::default(), tty: Default::default(), on_close: Default::default(), writable_twin: self.writable_twin, read_only: self.read_only, serial: next_serial() };
         Slot { file: Arc::new(file), cloexec: self.cloexec }
     }
 }

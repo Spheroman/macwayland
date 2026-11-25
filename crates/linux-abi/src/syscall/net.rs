@@ -65,15 +65,21 @@ const SOCK_SEQPACKET: u64 = 5;
 /// error a send to a closed peer gives.
 static SEQPACKET: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
 
+/// A host socket's identity (macOS gives sockets no inode).
 fn inode(host: i32) -> Option<u64> {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    (unsafe { libc::fstat(host, &mut st) } == 0).then_some(st.st_ino)
+    crate::fs::socket_ids(host).map(|(so, _)| so)
 }
 
-/// `SO_PASSCRED` and `SCM_CREDENTIALS` for the datagram (and
-/// SOCK_SEQPACKET) socket pairs of a host: who sent each message. The host
+/// A connected Unix socket's peer's identity.
+fn peer(host: i32) -> Option<u64> {
+    crate::fs::socket_ids(host).map(|(_, peer)| peer).filter(|&p| p != 0)
+}
+
+/// `SO_PASSCRED` and `SCM_CREDENTIALS` for the connected Unix datagram
+/// (and SOCK_SEQPACKET) sockets of a host: who sent each message. The host
 /// can't say (every process of the host is one Mac process), so the sender
-/// queues its credentials for the peer as it sends, and a receiver that
+/// queues its credentials for the peer (by the kernel's identity of it) as
+/// it sends, and a receiver that
 /// asked for them (`SO_PASSCRED`) takes them, message by message. Chromium's
 /// zygote learns its children's pids this way: each child pings the browser
 /// over such a pair, and the browser reads the pid from the credentials.
@@ -83,8 +89,6 @@ mod creds {
 
     #[derive(Default)]
     pub(super) struct Creds {
-        /// Each end's peer, by inode, for the pairs made here.
-        peers: HashMap<u64, u64>,
         /// The ends that asked for credentials.
         passcred: HashSet<u64>,
         /// The credentials (pid, uid, gid) of the messages waiting at each
@@ -100,13 +104,10 @@ mod creds {
     }
 
     impl Creds {
-        pub(super) fn pair(&mut self, a: u64, b: u64) {
-            for end in [a, b] {
-                self.passcred.remove(&end);
-                self.queued.remove(&end);
-            }
-            self.peers.insert(a, b);
-            self.peers.insert(b, a);
+        /// A new socket: what an old one with its identity left goes.
+        pub(super) fn forget(&mut self, end: u64) {
+            self.passcred.remove(&end);
+            self.queued.remove(&end);
         }
 
         pub(super) fn set_passcred(&mut self, end: u64, on: bool) {
@@ -122,10 +123,9 @@ mod creds {
             self.passcred.contains(&end)
         }
 
-        /// Queue the credentials of a message about to be sent from `end`,
-        /// if its peer wants them: the number to take them back by.
-        pub(super) fn sending(&mut self, end: u64, cred: [i32; 3]) -> Option<(u64, u64)> {
-            let peer = *self.peers.get(&end)?;
+        /// Queue the credentials of a message about to be sent to `peer`,
+        /// if it wants them: the number to take them back by.
+        pub(super) fn sending(&mut self, peer: u64, cred: [i32; 3]) -> Option<(u64, u64)> {
             if !self.passcred.contains(&peer) {
                 return None;
             }
@@ -230,10 +230,11 @@ pub(super) fn socketpair<M: GuestMemory + ?Sized>(p: &Process, mem: &M, domain: 
             }
         }
     }
-    if host_ty == libc::SOCK_DGRAM
-        && let (Some(a), Some(b)) = (inode(host[0]), inode(host[1]))
-    {
-        creds::lock().pair(a, b);
+    if host_ty == libc::SOCK_DGRAM {
+        let mut c = creds::lock();
+        for end in host.iter().filter_map(|&h| inode(h)) {
+            c.forget(end);
+        }
     }
     let owned = host.map(|h| unsafe { OwnedFd::from_raw_fd(h) });
     let mut nums = [0i32; 2];
@@ -578,7 +579,7 @@ pub(super) fn sendto<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, 
     if flags & MSG_DONTWAIT == 0 {
         block::ready(p, t, &p.fds.get(fd)?, libc::POLLOUT)?;
     }
-    let queued = inode(host).and_then(|end| creds::lock().sending(end, own_creds(p)));
+    let queued = peer(host).and_then(|to| creds::lock().sending(to, own_creds(p)));
     send_waiting(host, flags & MSG_DONTWAIT != 0, || unsafe { libc::sendto(host, data.as_ptr().cast(), data.len(), msg_flags_to_host(flags), ap.cast(), al) }).inspect_err(|_| {
         if let Some(q) = queued {
             creds::lock().unsend(q);
@@ -808,7 +809,7 @@ pub(super) fn sendmsg<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M,
     if flags & MSG_DONTWAIT == 0 {
         block::ready(p, t, &p.fds.get(fd)?, libc::POLLOUT)?;
     }
-    let queued = inode(host).and_then(|end| creds::lock().sending(end, own_creds(p)));
+    let queued = peer(host).and_then(|to| creds::lock().sending(to, own_creds(p)));
     let n = send_waiting(host, flags & MSG_DONTWAIT != 0, || unsafe { libc::sendmsg(host, &hdr, msg_flags_to_host(flags)) });
     let n = n.inspect_err(|_| {
         if let Some(q) = queued {

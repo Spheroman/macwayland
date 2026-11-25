@@ -1100,6 +1100,21 @@ fn epoll_on_pipes() {
     assert_eq!((t.u32_at(out), u64_at(&t, out + 8)), (IN, 9));
     assert_eq!(wait(&mut t), 0, "edge-triggered: once");
 
+    // Closing a file takes it out of the set: a new file with its number
+    // can be added (Steam's client closes sockets without a DEL and
+    // reuses the numbers).
+    t.ok(nr::CLOSE, &[r]);
+    t.ok(nr::CLOSE, &[w]);
+    t.ok(nr::PIPE2, &[fds, 0]);
+    let (r2, w2) = (t.u32_at(fds) as u64, t.u32_at(fds + 4) as u64);
+    assert_eq!(r2, r, "the number again");
+    let e = ev(&mut t, IN, 11);
+    t.ok(nr::EPOLL_CTL, &[ep, 1, r2, e]);
+    assert_eq!(wait(&mut t), 0);
+    t.write_str(w2, "z");
+    assert_eq!(wait(&mut t), 1);
+    assert_eq!(u64_at(&t, out + 8), 11);
+
     // Regular files can't be watched (they're always ready), as on Linux.
     std::fs::write(t.root().join("f"), b"").unwrap();
     let f = t.open("/f", O_RDONLY);
@@ -1536,6 +1551,36 @@ fn bench_stat_path() {
     let native = start.elapsed() / N;
     let depth = path.matches('/').count();
     println!("stat of a {depth}-component path: native {native:?}, dispatcher {guest:?}");
+}
+
+/// /proc/net/tcp lists the TCP sockets with the inodes their fd links name
+/// (lsof matches the two; Steam's client asks lsof who connected to it).
+#[test]
+fn proc_net_tcp_lists_sockets() {
+    let mut t = T::new();
+    let srv = t.ok(nr::SOCKET, &[2 /* AF_INET */, SOCK_STREAM, 0]);
+    // 127.0.0.1, any port.
+    let addr = t.put(&[2, 0, 0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+    t.ok(nr::BIND, &[srv, addr, 16]);
+    t.ok(nr::LISTEN, &[srv, 4]);
+    let (name, len) = (t.buf(16), t.put(&16u32.to_le_bytes()));
+    t.ok(nr::GETSOCKNAME, &[srv, name, len]);
+    let port = u16::from_be_bytes([t.get(name + 2, 1)[0], t.get(name + 3, 1)[0]]);
+    let cli = t.ok(nr::SOCKET, &[2, SOCK_STREAM, 0]);
+    t.ok(nr::CONNECT, &[cli, name, 16]);
+    let fd = t.open("/proc/net/tcp", O_RDONLY);
+    let table = String::from_utf8(t.read_n(fd, 1 << 16)).unwrap();
+    let inode = |t: &mut T, fd: u64| String::from_utf8(t.readlink(&format!("/proc/self/fd/{fd}"))).unwrap().trim_start_matches("socket:[").trim_end_matches(']').to_string();
+    let srv_ino = inode(&mut t, srv);
+    let cli_ino = inode(&mut t, cli);
+    let line = |ino: &str| table.lines().find(|l| l.split_whitespace().nth(9) == Some(ino)).unwrap_or_else(|| panic!("no {ino} in {table}")).to_string();
+    let listening = line(&srv_ino);
+    let local = format!("0100007F:{port:04X}");
+    assert_eq!(listening.split_whitespace().nth(1), Some(local.as_str()));
+    assert_eq!(listening.split_whitespace().nth(3), Some("0A"));
+    let connected = line(&cli_ino);
+    assert_eq!(connected.split_whitespace().nth(2), Some(local.as_str()), "its peer: {table}");
+    assert_eq!(connected.split_whitespace().nth(3), Some("01"));
 }
 
 #[test]

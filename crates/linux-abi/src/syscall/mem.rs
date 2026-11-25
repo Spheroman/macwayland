@@ -213,6 +213,9 @@ pub(super) fn mmap<M: GuestMemory + ?Sized>(p: &Process, mem: &M, args: [u64; 6]
         // A shared memory object open read-only is mapped through its
         // writable twin (see `OpenFile::writable_twin`), read-only.
         let file = p.fds.get(fd)?;
+        if file.read_only && prot & mm::PROT_WRITE != 0 {
+            return Err(errno::EACCES);
+        }
         if let Some(twin) = &file.writable_twin {
             if prot & mm::PROT_WRITE != 0 {
                 return Err(errno::EACCES);

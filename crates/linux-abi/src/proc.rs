@@ -64,6 +64,10 @@ enum Generated {
     Version,
     Stat,
     PidMax,
+    /// `/proc/net/tcp` (false) and `tcp6` (true).
+    NetTcp(bool),
+    /// Other `/proc/net` tables: their header only.
+    NetEmpty(&'static str),
 }
 
 /// The files of a process's directory (and of a thread's, under `task/`).
@@ -172,6 +176,26 @@ fn parse(p: &Process, mem: &dyn GuestMemory, rest: &[u8]) -> Result<Node, i64> {
     {
         return Ok(Node::Info(info));
     }
+    // The network tables (`/proc/net`, which is `/proc/self/net`): lsof
+    // reads them to tell which process has a TCP connection, and Steam's
+    // client asks lsof who connected to it.
+    let net = match parts.as_slice() {
+        [b"net", rest @ ..] => Some(rest),
+        [b"self" | b"thread-self", b"net", rest @ ..] => Some(rest),
+        _ => None,
+    };
+    if let Some(&[name]) = net {
+        return match name {
+            b"tcp" => Ok(Node::Info(Generated::NetTcp(false))),
+            b"tcp6" => Ok(Node::Info(Generated::NetTcp(true))),
+            b"udp" | b"udplite" => Ok(Node::Info(Generated::NetEmpty(UDP_HEADER))),
+            b"udp6" | b"udplite6" => Ok(Node::Info(Generated::NetEmpty(UDP6_HEADER))),
+            b"raw" => Ok(Node::Info(Generated::NetEmpty(UDP_HEADER))),
+            b"raw6" => Ok(Node::Info(Generated::NetEmpty(UDP6_HEADER))),
+            b"unix" => Ok(Node::Info(Generated::NetEmpty("Num       RefCount Protocol Flags    Type St Inode Path\n"))),
+            _ => Err(errno::ENOENT),
+        };
+    }
     // How wide a pid gets (`top` sizes its column by it).
     if parts == [b"sys" as &[u8], b"kernel", b"pid_max"] {
         return Ok(Node::Info(Generated::PidMax));
@@ -233,7 +257,7 @@ fn fd_link(p: &Process, fd: u64) -> Result<Vec<u8>, i64> {
         return Err(last_errno());
     }
     Ok(match st.st_mode & libc::S_IFMT {
-        libc::S_IFSOCK => format!("socket:[{}]", st.st_ino).into_bytes(),
+        libc::S_IFSOCK => format!("socket:[{}]", crate::fs::socket_inode(entry.host.as_raw_fd()).unwrap_or(st.st_ino)).into_bytes(),
         libc::S_IFIFO => format!("pipe:[{}]", st.st_ino).into_bytes(),
         // A file opened by the host (stdin from /dev/null, a terminal): the
         // path macOS knows it by.
@@ -366,7 +390,15 @@ pub(crate) fn stat(p: &Process, mem: &dyn GuestMemory, rest: &[u8], follow: bool
         }
         Node::Pid { pid, what: Of::Exe, .. } => with(p, mem, pid, |q, _| -> Result<i32, i64> { Ok(unsafe { libc::stat(host_of(q, &q.exe())?.as_ptr(), &mut st) }) })??,
         Node::Pid { pid, what: Of::Cwd, .. } => with(p, mem, pid, |q, _| -> Result<i32, i64> { Ok(unsafe { libc::stat(host_of(q, &q.fs.cwd())?.as_ptr(), &mut st) }) })??,
-        Node::Pid { pid, what: Of::Fd(n), .. } => with(p, mem, pid, |q, _| -> Result<i32, i64> { Ok(unsafe { libc::fstat(q.fds.get(n)?.host.as_raw_fd(), &mut st) }) })??,
+        Node::Pid { pid, what: Of::Fd(n), .. } => with(p, mem, pid, |q, _| -> Result<i32, i64> {
+            let host = q.fds.get(n)?.host.as_raw_fd();
+            let r = unsafe { libc::fstat(host, &mut st) };
+            // A socket's inode, as its link and /proc/net name it.
+            if r == 0 && st.st_mode & libc::S_IFMT == libc::S_IFSOCK {
+                st.st_ino = crate::fs::socket_inode(host).unwrap_or(st.st_ino);
+            }
+            Ok(r)
+        })??,
         _ => unreachable!(),
     };
     if r < 0 { Err(last_errno()) } else { Ok(st) }
@@ -412,6 +444,8 @@ pub(crate) fn open(p: &Process, mem: &dyn GuestMemory, rest: &[u8]) -> Result<Fd
                 Generated::Version => hostinfo::proc_version(),
                 Generated::Stat => system_stat(p),
                 Generated::PidMax => "4194304\n".into(),
+                Generated::NetTcp(v6) => net_tcp(p, mem, v6),
+                Generated::NetEmpty(header) => header.into(),
             };
             return file(contents.into_bytes());
         }
@@ -605,6 +639,97 @@ fn pid_status(p: &Process, mem: &dyn GuestMemory, pid: i64, tid: i64, s: &ProcSt
 
 /// `/proc/stat`: the Mac's CPUs' time (the host's: a session's processes
 /// share its CPUs), boot time, and the processes the kernel has.
+const TCP_HEADER: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+const TCP6_HEADER: &str = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+const UDP_HEADER: &str = "   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n";
+const UDP6_HEADER: &str = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n";
+
+/// `/proc/net/tcp` or `tcp6`: the TCP sockets of this kernel's processes
+/// (the host's; each by the inode its `/proc/<pid>/fd` link names), in
+/// Linux's format: addresses as the raw network-order words printed as
+/// numbers, ports in hex, the state (01 established, 0A listening, 07
+/// closed).
+fn net_tcp(p: &Process, mem: &dyn GuestMemory, v6: bool) -> String {
+    let mut seen = std::collections::BTreeMap::new();
+    for pid in p.kernel.pids(p) {
+        let _ = with(p, mem, pid, |q, _| {
+            for n in q.fds.numbers() {
+                let Ok(file) = q.fds.get(n) else { continue };
+                if let Some(entry) = tcp_entry(file.host.as_raw_fd(), v6) {
+                    seen.entry(entry.0).or_insert(entry);
+                }
+            }
+        });
+    }
+    let mut out = String::from(if v6 { TCP6_HEADER } else { TCP_HEADER });
+    let uid = unsafe { libc::geteuid() };
+    for (i, (inode, local, remote, state)) in seen.into_values().enumerate() {
+        out.push_str(&format!("{i:4}: {local} {remote} {state:02X} 00000000:00000000 00:00000000 00000000 {uid:5}        0 {inode} 1 0000000000000000 20 4 30 10 -1\n"));
+    }
+    out
+}
+
+/// A TCP socket's line: (inode, local, remote, state), if host fd `fd` is
+/// one of the family asked for.
+fn tcp_entry(fd: i32, v6: bool) -> Option<(u64, String, String, u8)> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 || st.st_mode & libc::S_IFMT != libc::S_IFSOCK {
+        return None;
+    }
+    let mut ty = 0i32;
+    let mut len = 4u32;
+    if unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_TYPE, (&mut ty as *mut i32).cast(), &mut len) } != 0 || ty != libc::SOCK_STREAM {
+        return None;
+    }
+    let name = |peer: bool| -> Option<libc::sockaddr_storage> {
+        let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut len = size_of::<libc::sockaddr_storage>() as u32;
+        let r = unsafe { if peer { libc::getpeername(fd, (&mut ss as *mut libc::sockaddr_storage).cast(), &mut len) } else { libc::getsockname(fd, (&mut ss as *mut libc::sockaddr_storage).cast(), &mut len) } };
+        (r == 0).then_some(ss)
+    };
+    let local = name(false)?;
+    let family = if v6 { libc::AF_INET6 } else { libc::AF_INET };
+    if local.ss_family as i32 != family {
+        return None;
+    }
+    let format = |ss: Option<libc::sockaddr_storage>| -> String {
+        match (ss, v6) {
+            (Some(ss), false) => {
+                let a: libc::sockaddr_in = unsafe { std::mem::transmute_copy(&ss) };
+                format!("{:08X}:{:04X}", a.sin_addr.s_addr, u16::from_be(a.sin_port))
+            }
+            (Some(ss), true) => {
+                let a: libc::sockaddr_in6 = unsafe { std::mem::transmute_copy(&ss) };
+                let words: String = a.sin6_addr.s6_addr.chunks(4).map(|w| format!("{:08X}", u32::from_ne_bytes([w[0], w[1], w[2], w[3]]))).collect();
+                format!("{words}:{:04X}", u16::from_be(a.sin6_port))
+            }
+            (None, false) => "00000000:0000".into(),
+            (None, true) => format!("{}:0000", "0".repeat(32)),
+        }
+    };
+    // macOS's TCP state (`struct tcp_connection_info`'s first byte), as
+    // Linux numbers them.
+    const TCP_CONNECTION_INFO: i32 = 0x106;
+    let mut info = [0u8; 256];
+    let mut len = info.len() as u32;
+    let darwin = if unsafe { libc::getsockopt(fd, libc::IPPROTO_TCP, TCP_CONNECTION_INFO, info.as_mut_ptr().cast(), &mut len) } == 0 { info[0] } else { 0 };
+    let state = match darwin {
+        1 => 0x0A,  // LISTEN
+        2 => 0x02,  // SYN_SENT
+        3 => 0x03,  // SYN_RECV
+        4 => 0x01,  // ESTABLISHED
+        5 => 0x08,  // CLOSE_WAIT
+        6 => 0x04,  // FIN_WAIT1
+        7 => 0x0B,  // CLOSING
+        8 => 0x09,  // LAST_ACK
+        9 => 0x05,  // FIN_WAIT2
+        10 => 0x06, // TIME_WAIT
+        _ => 0x07,  // CLOSE
+    };
+    let remote = name(true);
+    Some((crate::fs::socket_inode(fd).unwrap_or(st.st_ino), format(Some(local)), format(remote), state))
+}
+
 fn system_stat(p: &Process) -> String {
     let cpus = hostinfo::cpu_ticks();
     let total = cpus.iter().fold([0u64; 4], |a, c| [a[0] + c[0], a[1] + c[1], a[2] + c[2], a[3] + c[3]]);
@@ -629,7 +754,7 @@ fn system_stat(p: &Process) -> String {
 pub(crate) fn generated(contents: &[u8]) -> Result<FdEntry, i64> {
     let fd = shm::create()?;
     shm::ShmFile::of(fd.as_raw_fd()).ok_or(errno::EIO)?.write_at(0, contents)?;
-    Ok(FdEntry::new(fd))
+    Ok(FdEntry::new(fd).read_only())
 }
 
 /// One line of a mount table.
