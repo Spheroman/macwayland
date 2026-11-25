@@ -7,7 +7,10 @@ Status (2026-11-25): the client updates itself, starts its web UI
 in macwl-shell on 2026-11-25 (the client logged on to Steam's servers, and
 its main window's popups came up). The library, the store and friends
 show, and a game downloads and installs (Balatro, from Steam's content
-servers). Next: games.
+servers). Games: Balatro runs through Steam's own launch (x86-64 Proton
+under FEX), and Deadlock (arm64 Proton, FEX's ARM64EC for its x86 code)
+gets to its main menu's first dialog, drawn by DXVK on lavapipe (see
+"arm64 Proton: Deadlock").
 Rendering is software for now (llvmpipe in each client, Xwayland without
 glamor).
 
@@ -181,7 +184,8 @@ memory have no test of their own yet (Steam is the only one so far).
 - Smaller gaps seen in the logs: `msync`, `sched_setscheduler`,
   `sched_getattr`, `name_to_handle_at`, `landlock_create_ruleset`, udev
   (Steam polls for USB devices every 3 s), `/proc/<pid>/oom_score_adj`,
-  `/proc/bus/pci`, NETLINK sockets, a D-Bus session and system bus.
+  `/proc/bus/pci`, a D-Bus session and system bus. (Netlink sockets are
+  there now for listing the network, see "arm64 Proton: Deadlock".)
 - **Games and the container**: Steam runs native Linux games, and Proton,
   inside the Steam Linux Runtime container (pressure-vessel on
   bubblewrap), which needs user and mount namespaces. Both are there:
@@ -259,6 +263,97 @@ To debug a launch outside Steam, the environment `fex-compat-tool` logs
 `PROTON_LOG=1` (`$HOME/steam-APPID.log`) and `STEAM_LINUX_RUNTIME_LOG=1`
 (`SteamLinuxRuntime_4/var/slr-*.log`, the last one kept per game) say
 what happened inside. `MACWL_FAULTS=1` shows faults that became signals.
+`MACWL_SAMPLE=1` (host environment) samples where each running guest
+thread is, about once a second, on stderr (pc and lr, with the file mapped
+there), and every ten seconds lists the calls blocked for longer (a
+`ppoll`'s files, a futex word's place and whether it has changed since
+the wait began, whether a blocked read has bytes waiting): for a program
+that spins or seems stuck.
+`STEAM_SECONDS` and a release `macwl-run` (`cargo build --release -p
+macwl-runtime`, signed the same way) make long runs bearable: a debug one
+is several times slower in system-call-heavy code.
+
+### arm64 Proton: Deadlock
+
+For Deadlock (app 1422450) Steam picks **Proton Experimental (ARM64)**
+with **Steam Linux Runtime 4.0 (arm64)**: arm64 Wine, which runs the
+game's x86-64 code with FEX's ARM64EC layer (`libarm64ecfex.dll`), DXVK
+and VKD3D-Proton built for arm64. No FEX in front: the container,
+pressure-vessel and Wine are arm64, and pressure-vessel takes its graphics
+stack from the provider `/`, our root. Steam's command line:
+
+```
+steam-launch-wrapper -- reaper SteamLaunch AppId=1422450 --
+  SteamLinuxRuntime_4-arm64/_v2-entry-point --verb=waitforexitandrun --
+  "Proton Experimental (ARM64)"/proton waitforexitandrun
+  Deadlock/game/bin/win64/deadlock.exe -steam -console
+```
+
+What it took, one stop after the other (2026-11-25):
+
+- **CPU topology in sysfs** (setup.sh): arm64 Wine builds the registry's
+  `CentralProcessor` keys, where FEX's ARM64EC layer reads the CPU's ID
+  registers, from `/sys/devices/system/cpu`; without, FEX stopped with
+  "Couldn't detect CPU features".
+- **A Vulkan driver for arm64** (setup.sh): Mesa's lavapipe, its ICD in
+  the root's `/usr/share/vulkan/icd.d`. pressure-vessel finds it in the
+  provider and brings it, and its libraries, into the container. Before,
+  DXVK found no driver ("Failed to create Vulkan instance") and the game
+  took an access violation after. lavapipe is slow, but DXVK's D3D11
+  device and swapchain come up on it.
+- **AFP in `ID_AA64MMFR1_EL1`**, as Linux shows it. FEX takes ISAR2's
+  RPRES to mean FRECPE and FRSQRTE are as precise as x86's RCPPS and
+  RSQRTPS (12 bits), which they are only with `FPCR.AH`, and it sets AH
+  only when MMFR1 shows AFP. With MMFR1 hidden whole, x86 code got 8-bit
+  estimates: Steam Audio's Embree (`phonon.dll`) checks its ray-cylinder
+  test at startup (`isa::Cylinder::verify()`), and an assertion dialog
+  stopped the game there.
+- **Netlink** (`NETLINK_ROUTE` link and address dumps) and the `SIOCGIF*`
+  ioctls, from the host's interfaces. Wine's `nsiproxy.sys` (in a
+  `winedevice.exe`) lists interfaces with `if_nameindex`, which glibc
+  makes of a netlink dump; with no netlink it got NULL, dereferenced it
+  with its interface list lock held (an access violation in
+  `winedevice.exe` at startup, `handle_syscall_fault` in the log), and
+  every later interface query waited on that lock for ever. The game made
+  one (an IOCTL to `\\.\Nsi`) as it began loading its first map
+  (`dl_hideout`), and its main thread never came back. `MACWL_SAMPLE`
+  found it: the game's main thread blocked in a server wait, a thread of
+  `winedevice.exe` in a futex wait with the lock's value (2).
+- **Cache maintenance faults aren't writes.** `IC IVAU`/`DC CVAU` on a
+  page with no entry yet fault with WnR set and CM set; taken for a write
+  to LLVM's read-execute JIT code, it killed lavapipe's shader compiler
+  thread (in `__aarch64_sync_cache_range`), and the game with it.
+
+**Where it stops now.** About 40 s after Steam starts it (with a release
+`macwl-run`), Deadlock loads its first map (`dl_hideout`), builds its
+navigation, and draws its main menu's first dialog ("Early Development
+Build", Panorama UI through DXVK on lavapipe) at about 3 frames a second;
+the 3D scene behind it stays black. One to four minutes in, it stops
+presenting: the game's main thread and four others wait in `read` on
+their wineserver reply pipes (64 bytes, a reply that never comes, with
+nothing to read), threads of two other Wine processes do the same, and
+wineserver itself is never seen running or blocked. DXVK's submission
+waits time out after 5 s ("Timeout occured, GPU likely hung", then
+`VK_ERROR_DEVICE_LOST` for every submission); with the timeout off
+(`DXVK_CONFIG="d3d11.reproducibleCommandStream = True"`, through
+`MACWL_ENV_`), the game just stops. Next: trace wineserver
+(`MACWL_STRACE=PATH` gives a file per process) to see whether its epoll
+missed the requests or it waits on something else.
+
+Also seen, twice in about fifteen launches: pressure-vessel-wrap (the
+container's setup, for the game or the install script evaluator) hangs
+in a `ppoll` on one fd with no timeout, right after it has copied the
+runtime (`var/tmp-*`), before it locks the copy. Not found yet; a
+relaunch gets past it. Looking for it turned up a `poll` on a regular file
+at its end that never returned when the wait parked (fixed, test
+`poll_on_a_regular_file_at_its_end`), not shown to be the same.
+
+Not a problem, though the log looks like one: right after `tier0.dll`
+loads, Wine says "out of memory for allocation" for sizes from 2 GiB down
+to 1 MiB. That is tier0's allocator reserving address space below 2 GiB
+(`zero_bits`, `NtAllocateVirtualMemory` with a 0x7fffffff limit), halving
+on failure; the low 2 GiB can't hold it, as on Windows, and it falls back
+to an allocation anywhere, which succeeds.
 
 ## FEX
 
