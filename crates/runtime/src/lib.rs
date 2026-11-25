@@ -1270,8 +1270,12 @@ fn run_loop<'scope, 'env>(
         if (ec == EC_DABT_LOWER || ec == EC_IABT_LOWER) && is_translation_or_permission_fault(esr) {
             let access = if ec == EC_IABT_LOWER {
                 Access::Exec
-            } else if esr & (1 << 6) != 0 {
-                Access::Write // WnR
+            } else if esr & (1 << 6) != 0 && esr & (1 << 8) == 0 {
+                // WnR, but not for a cache maintenance instruction (CM),
+                // which says WnR and writes nothing: Linux's
+                // `is_write_abort` too. LLVM's JIT cleans the cache of
+                // code it has made read-execute.
+                Access::Write
             } else {
                 Access::Read
             };

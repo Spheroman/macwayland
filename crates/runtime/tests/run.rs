@@ -1019,6 +1019,18 @@ fn netlink_lists_the_network() {
     assert!(out.status.success());
 }
 
+/// Cache maintenance on code pages not yet touched, or made read-execute,
+/// isn't a write fault. See guest/icache.c.
+#[test]
+#[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
+fn cache_maintenance_is_no_write() {
+    let path = format!("{}/../../target/guest/icache", env!("CARGO_MANIFEST_DIR"));
+    let path = std::fs::canonicalize(path).expect("run scripts/build-guest.sh first");
+    let out = macwl_run().arg(&path).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "icache ok\n", "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success());
+}
+
 /// Live (not zombie) processes running the executable at `path`.
 fn live_processes_of(path: &std::path::Path) -> Vec<i32> {
     let mut pids = vec![0i32; 1 << 16];
