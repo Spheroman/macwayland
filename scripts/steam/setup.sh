@@ -91,6 +91,31 @@ ln -sfn "$python/bin/python3" "$S/root/usr/bin/python3"
 echo /usr/lib/macwl-mesa > "$S/root/etc/ld.so.conf.d/00-macwl-mesa.conf"
 py ldcache "$S/root/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
 (cd "$S" && HOME=$S/home "$here/../../target/debug/macwl-run" --root "$S/root" "$glibc_bin/bin/ldconfig" -X -f /etc/ld.so.conf -C /etc/ld.so.cache)
+# The CPU topology in sysfs, as Linux has it: arm64 Wine builds its SMBIOS
+# processors from it, and so the registry's CentralProcessor keys, which
+# FEX's ARM64EC layer reads the CPU's features from ("Couldn't detect CPU
+# features" without). One package of single-thread cores, as many as the
+# guest sees (macwl-run gives it every core).
+ncpu=$(sysctl -n hw.ncpu)
+cpu=$S/root/sys/devices/system/cpu
+rm -rf "$cpu"
+mkdir -p "$cpu"
+for f in online present possible; do echo "0-$((ncpu - 1))" > "$cpu/$f"; done
+i=0
+while [ $i -lt $ncpu ]; do
+    t=$cpu/cpu$i/topology
+    mkdir -p "$t"
+    echo 0 > "$t/physical_package_id"
+    echo $i > "$t/core_id"
+    echo $i > "$t/thread_siblings_list"
+    echo $i > "$t/core_cpus_list"
+    printf '%x\n' $((1 << i)) > "$t/thread_siblings"
+    i=$((i + 1))
+done
+mkdir -p "$S/root/sys/devices/system/node/node0"
+echo 0 > "$S/root/sys/devices/system/node/online"
+echo "0-$((ncpu - 1))" > "$S/root/sys/devices/system/node/node0/cpulist"
+
 # Where Steam looks for its arm64 launch wrapper (steam-launch-wrapper) when
 # it starts a game.
 ln -sfn "$steam/linuxarm64" "$S/home/.steam/sdkarm64"
