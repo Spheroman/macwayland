@@ -981,6 +981,20 @@ fn id_registers_read_from_user_mode() {
     assert!(out.status.success());
 }
 
+/// MACWL_SAMPLE=1 reports where a thread spinning in the guest is, though
+/// it makes no system call. See guest/spin.c.
+#[test]
+#[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
+fn sample_reports_a_spinning_thread() {
+    let path = format!("{}/../../target/guest/spin", env!("CARGO_MANIFEST_DIR"));
+    let path = std::fs::canonicalize(path).expect("run scripts/build-guest.sh first");
+    let out = macwl_run().arg(&path).env("MACWL_SAMPLE", "1").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "spun\n");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("macwl-run: sample pid ") && err.contains(": pc 0x"), "stderr: {err}");
+    assert!(out.status.success());
+}
+
 /// Live (not zombie) processes running the executable at `path`.
 fn live_processes_of(path: &std::path::Path) -> Vec<i32> {
     let mut pids = vec![0i32; 1 << 16];

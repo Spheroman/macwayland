@@ -24,6 +24,7 @@ pub mod loader;
 pub mod memory;
 pub mod paging;
 pub mod profile;
+mod sample;
 /// `macwl-run` relays the Mac terminal it's started in (see `relay`).
 pub use relay::enable as relay_terminal;
 mod sched;
@@ -358,6 +359,7 @@ impl Host<'_> {
         };
         for task in ended {
             proc.abi.unregister_thread(task.thread.tid);
+            sample::leave(task.thread.tid);
         }
         // Its threads were woken (set_exiting): each in a host call sleeps
         // where that wakeup can't be missed (linux_abi's `block`).
@@ -370,6 +372,7 @@ impl Host<'_> {
         // waiting for one, in shared memory).
         proc.abi.release_robust(tid, &*proc.space());
         proc.abi.unregister_thread(tid);
+        sample::leave(tid);
         self.table.thread_gone(proc.abi.pid, tid);
         self.check_finished(proc);
     }
@@ -810,6 +813,9 @@ fn run_worker<'scope, 'env>(sh: &'scope Host<'env>, scope: &'scope Scope<'scope,
             let a = strace_args(&space, nr, &args);
             strace_line(format_args!("{}{}({a}) = Return({ret}) (worker)", who(process, thread), linux_abi::nr::name(nr)));
         }
+        if sample::on() {
+            sample::leave(thread.tid);
+        }
         proc.cpu.add_sys(thread_cpu_ns().saturating_sub(t0));
         drop(space);
         task.location.set_nowhere();
@@ -1037,6 +1043,9 @@ fn run_loop<'scope, 'env>(
     let faults = std::env::var_os("MACWL_FAULTS").is_some_and(|v| v != "0");
     // MACWL_UNKNOWN_TRACE=1 describes each unknown exit run again.
     let unknown_trace = std::env::var_os("MACWL_UNKNOWN_TRACE").is_some_and(|v| v != "0");
+    // MACWL_SAMPLE=1: where each thread is, about once a second.
+    let sampling = sample::on();
+    let mut sampled = std::time::Instant::now();
     loop {
         // Another thread is ending the process, or exec'ing.
         if process.exiting() {
@@ -1110,6 +1119,10 @@ fn run_loop<'scope, 'env>(
             // on its way to a system call, it carries on (and the ticker
             // kicks again).
             hv::EXIT_REASON_CANCELED => {
+                if sampling && sampled.elapsed() >= sample::EVERY {
+                    sampled = std::time::Instant::now();
+                    sample::report(vcpu, process, thread.tid, |pc| describe_pc(space, process, pc));
+                }
                 if sched::take_preempt(slot) && vcpu.reg(reg::CPSR)? & 0xf == 0 {
                     return Ok(Next::Preempted);
                 }
@@ -1277,6 +1290,9 @@ fn system_call<'scope, 'env>(
     let process = &proc.abi;
     let strace = strace_on();
         let may_block = may_block(nr);
+        if may_block && sample::on() {
+            sample::enter(process.pid, thread.tid, || format!("{}({})", linux_abi::nr::name(nr), strace_args(space, nr, &args)));
+        }
         // A call that may block is logged as it's made too: one that never
         // returns would never be seen.
         if strace && may_block {
@@ -1347,6 +1363,9 @@ fn system_call<'scope, 'env>(
         };
         if nr == linux_abi::nr::WAIT4 {
             profile::mark("wait4 returned");
+        }
+        if may_block && sample::on() {
+            sample::leave(thread.tid);
         }
         if strace {
             let a = strace_args(space, nr, &args);
