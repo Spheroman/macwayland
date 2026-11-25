@@ -1218,6 +1218,34 @@ fn identity_and_prctl() {
     assert_eq!(t.call(nr::PRCTL, &[0x5356_4d41, 0, 0]), -errno::EINVAL, "PR_SET_VMA: unsupported, quietly");
 }
 
+/// Asahi Linux's memory model prctl (crate::mem_model): EINVAL before the
+/// core finds TSO, then per thread, inherited by a new thread; MACWL_TSO=0
+/// (no TSO) is tested through the runtime (`tso_memory_model`).
+#[test]
+fn memory_model_prctl() {
+    const GET: u64 = 0x6d4d_444c;
+    const SET: u64 = 0x4d4d_444c;
+    let mut t = T::new();
+    if !crate::mem_model::probed() {
+        assert_eq!(t.call(nr::PRCTL, &[SET, 1, 0, 0, 0]), -errno::EINVAL, "no TSO yet");
+        crate::mem_model::set_supported(true);
+    }
+    if !crate::mem_model::available() || crate::mem_model::always() {
+        return; // MACWL_TSO set in the environment
+    }
+    assert_eq!(t.call(nr::PRCTL, &[GET, 0, 0, 0, 0]), 0);
+    assert_eq!(t.call(nr::PRCTL, &[SET, 1, 0, 0, 0]), 0);
+    assert!(t.th.tso);
+    assert_eq!(t.call(nr::PRCTL, &[GET, 0, 0, 0, 0]), 1);
+    assert!(t.th.spawn(99).tso, "a new thread inherits it");
+    assert_eq!(t.call(nr::PRCTL, &[SET, 2, 0, 0, 0]), -errno::EINVAL, "no such model");
+    assert_eq!(t.call(nr::PRCTL, &[SET, 1, 1, 0, 0]), -errno::EINVAL, "arguments past the model must be 0");
+    assert_eq!(t.call(nr::PRCTL, &[GET, 1, 0, 0, 0]), -errno::EINVAL);
+    assert_eq!(t.call(nr::PRCTL, &[SET, 0, 0, 0, 0]), 0);
+    assert!(!t.th.tso);
+    assert_eq!(t.call(nr::PRCTL, &[GET, 0, 0, 0, 0]), 0);
+}
+
 #[test]
 fn sendfile_copies_and_advances() {
     let mut t = T::new();

@@ -128,6 +128,7 @@ impl Process {
         let mut child = Thread::main(&p);
         child.signals = thread_signals;
         child.comm = t.comm.clone();
+        child.tso = t.tso;
         (p, child)
     }
 

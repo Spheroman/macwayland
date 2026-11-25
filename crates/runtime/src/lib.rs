@@ -684,6 +684,8 @@ fn run_task<'scope, 'env>(
             // CPUs set up for it when they next run a task.
             Next::Exec(program) => {
                 stop_other_threads(sh, &proc);
+                // A new program starts with the default memory model.
+                thread.tso = false;
                 // Its robust futexes are the old program's: Linux lets them
                 // go at `execve`.
                 process.release_robust(thread.tid, &*space);
@@ -1087,6 +1089,8 @@ fn run_loop<'scope, 'env>(
             vcpu.set_reg(reg::CPSR, 0x3c5)?; // EL1h, interrupts masked
             vcpu.set_reg(reg::PC, memory::VECTOR_FLUSH_PATH)?;
         }
+        // The memory model it asked for (TSO for x86 code: linux_abi::mem_model).
+        vcpu.set_tso(linux_abi::mem_model::tso(thread.tso))?;
         // Time in the guest is the process's user time.
         let since = proc.cpu.entering_guest(slot);
         let exit = vcpu.run();

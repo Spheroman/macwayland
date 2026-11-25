@@ -29,6 +29,8 @@ pub mod reg {
 pub mod sys_reg {
     pub const ID_AA64MMFR0_EL1: u16 = 0xc038;
     pub const SCTLR_EL1: u16 = 0xc080;
+    /// Only bit 1, EnTSO, can be read or written (`hv_vcpu_types.h`, macOS 15+).
+    pub const ACTLR_EL1: u16 = 0xc081;
     pub const CPACR_EL1: u16 = 0xc082;
     pub const TTBR0_EL1: u16 = 0xc100;
     pub const TTBR1_EL1: u16 = 0xc101;
@@ -193,6 +195,8 @@ pub fn exit_vcpu(id: u64) {
 pub struct Vcpu<'vm> {
     id: u64,
     exit: *const Exit,
+    /// Whether `ACTLR_EL1.EnTSO` is set, once [`Vcpu::set_tso`] has.
+    tso: Option<bool>,
     _vm: PhantomData<&'vm Vm>,
 }
 
@@ -201,7 +205,7 @@ impl<'vm> Vcpu<'vm> {
         let mut id = 0;
         let mut exit = ptr::null();
         check("hv_vcpu_create", unsafe { hv_vcpu_create(&mut id, &mut exit, ptr::null_mut()) })?;
-        Ok(Vcpu { id, exit, _vm: PhantomData })
+        Ok(Vcpu { id, exit, tso: None, _vm: PhantomData })
     }
 
     pub fn id(&self) -> u64 {
@@ -250,6 +254,26 @@ impl<'vm> Vcpu<'vm> {
 
     pub fn set_sys_reg(&mut self, reg: u16, value: u64) -> Result<(), HvError> {
         check("hv_vcpu_set_sys_reg", unsafe { hv_vcpu_set_sys_reg(self.id, reg, value) })
+    }
+
+    /// Run with x86's memory model, TSO (`ACTLR_EL1.EnTSO`), or Arm's:
+    /// written only when it changes.
+    pub fn set_tso(&mut self, on: bool) -> Result<(), HvError> {
+        if self.tso != Some(on) {
+            self.set_sys_reg(sys_reg::ACTLR_EL1, (on as u64) << 1)?;
+            self.tso = Some(on);
+        }
+        Ok(())
+    }
+
+    /// Whether this CPU can run with TSO: `ACTLR_EL1.EnTSO` set reads back
+    /// set (left as it was found).
+    pub fn probe_tso(&mut self) -> bool {
+        let Ok(was) = self.sys_reg(sys_reg::ACTLR_EL1) else { return false };
+        let sticks = self.set_sys_reg(sys_reg::ACTLR_EL1, 1 << 1).is_ok() && self.sys_reg(sys_reg::ACTLR_EL1).is_ok_and(|v| v & 1 << 1 != 0);
+        let _ = self.set_sys_reg(sys_reg::ACTLR_EL1, was);
+        self.tso = None;
+        sticks
     }
 
     /// SIMD/FP register Q`reg` (0–31).

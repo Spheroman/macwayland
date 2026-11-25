@@ -485,6 +485,9 @@ impl AddressSpace {
             let bits = if (vcpu.sys_reg(ID_AA64MMFR0_EL1)? >> 4) & 0xf == 0b0010 { 16 } else { 8 };
             ASID_BITS.store(bits, Ordering::Relaxed);
         }
+        if !linux_abi::mem_model::probed() {
+            linux_abi::mem_model::set_supported(vcpu.probe_tso());
+        }
         assert!(self.asid < 1 << ASID_BITS.load(Ordering::Relaxed), "ASID {} too big for this CPU", self.asid);
         // Attr0: normal memory, write-back read/write-allocate.
         vcpu.set_sys_reg(MAIR_EL1, 0xff)?;

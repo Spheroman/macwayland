@@ -161,6 +161,9 @@ pub struct Thread {
     /// had (Some(None): none), which the call keeps rather than starting
     /// its timeout over.
     retry: Option<Option<std::time::Instant>>,
+    /// It asked for x86's memory model (`prctl(PR_SET_MEM_MODEL)`,
+    /// [`crate::mem_model`]): the core runs it with TSO on.
+    pub tso: bool,
 }
 
 /// What a call waits for, having returned [`errno::PARK`] to the core: its
@@ -183,13 +186,13 @@ impl Thread {
     /// The process's first thread (tid = pid).
     pub fn main(p: &Process) -> Thread {
         let waker = p.inbox.new_waker();
-        Thread { tid: p.pid, signals: signal::ThreadSignals::default(), comm: Vec::new(), waker, clear_child_tid: 0, inbox: p.inbox.clone(), park: Mutex::new(None), retry: None }
+        Thread { tid: p.pid, signals: signal::ThreadSignals::default(), comm: Vec::new(), waker, clear_child_tid: 0, inbox: p.inbox.clone(), park: Mutex::new(None), retry: None, tso: false }
     }
 
     /// A thread `self` creates (`clone` with CLONE_THREAD), as tid `tid`.
     pub fn spawn(&self, tid: i64) -> Thread {
         let waker = self.inbox.new_waker();
-        Thread { tid, signals: self.signals.spawned(), comm: self.comm.clone(), waker, clear_child_tid: 0, inbox: self.inbox.clone(), park: Mutex::new(None), retry: None }
+        Thread { tid, signals: self.signals.spawned(), comm: self.comm.clone(), waker, clear_child_tid: 0, inbox: self.inbox.clone(), park: Mutex::new(None), retry: None, tso: self.tso }
     }
 
     /// The signals it blocks (Linux numbering, bit n-1 for signal n).
@@ -629,7 +632,7 @@ fn dispatch_call<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &M, 
         nr::UNAME => misc::uname(mem, a0),
         nr::GETRANDOM => misc::getrandom(mem, a0, a1),
         nr::PRLIMIT64 => misc::prlimit64(p, mem, a0, a1, a2, a3),
-        nr::PRCTL => misc::prctl(p, t, mem, a0, a1, a2),
+        nr::PRCTL => misc::prctl(p, t, mem, a0, a1, a2, [a3, a4]),
         nr::CAPGET => misc::capget(mem, a0, a1),
         nr::CAPSET => misc::capset(mem, a0, a1),
         nr::GET_MEMPOLICY => misc::get_mempolicy(mem, a0, a1, a2, a3, a4),

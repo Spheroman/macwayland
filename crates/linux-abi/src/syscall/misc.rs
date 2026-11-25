@@ -271,7 +271,8 @@ pub(super) fn getgroups<M: GuestMemory + ?Sized>(mem: &M, size: u64, list: u64) 
 }
 
 /// `prctl`: the options programs commonly use at startup.
-pub(super) fn prctl<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &M, option: u64, a2: u64, a3: u64) -> Result<i64, i64> {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prctl<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &M, option: u64, a2: u64, a3: u64, [a4, a5]: [u64; 2]) -> Result<i64, i64> {
     const PR_SET_PDEATHSIG: u64 = 1;
     const PR_GET_PDEATHSIG: u64 = 2;
     const PR_GET_DUMPABLE: u64 = 3;
@@ -286,6 +287,11 @@ pub(super) fn prctl<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &
     const PR_SET_NO_NEW_PRIVS: u64 = 38;
     const PR_GET_NO_NEW_PRIVS: u64 = 39;
     const PR_SET_VMA: u64 = 0x5356_4d41;
+    // Asahi Linux's (crate::mem_model).
+    const PR_GET_MEM_MODEL: u64 = 0x6d4d_444c;
+    const PR_SET_MEM_MODEL: u64 = 0x4d4d_444c;
+    const PR_SET_MEM_MODEL_DEFAULT: u64 = 0;
+    const PR_SET_MEM_MODEL_TSO: u64 = 1;
     const TASK_COMM_LEN: usize = 16;
     match option {
         PR_SET_NAME => {
@@ -307,6 +313,24 @@ pub(super) fn prctl<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &
             mem.write(a2, &out)?;
             Ok(0)
         }
+        PR_GET_MEM_MODEL if a2 == 0 && a3 == 0 && a4 == 0 && a5 == 0 => {
+            Ok(if crate::mem_model::tso(t.tso) { PR_SET_MEM_MODEL_TSO } else { PR_SET_MEM_MODEL_DEFAULT } as i64)
+        }
+        // Without TSO (or with MACWL_TSO=0) it's EINVAL, as Linux says on
+        // hardware without it. With MACWL_TSO=1 the default is TSO too (the
+        // kernel may give a stricter model than asked for).
+        PR_SET_MEM_MODEL if a3 == 0 && a4 == 0 && a5 == 0 => match a2 {
+            PR_SET_MEM_MODEL_DEFAULT => {
+                t.tso = false;
+                Ok(0)
+            }
+            PR_SET_MEM_MODEL_TSO if crate::mem_model::available() => {
+                t.tso = true;
+                Ok(0)
+            }
+            _ => Err(errno::EINVAL),
+        },
+        PR_GET_MEM_MODEL | PR_SET_MEM_MODEL => Err(errno::EINVAL),
         PR_GET_DUMPABLE => Ok(p.dumpable.load(Ordering::Relaxed) as i64),
         PR_SET_DUMPABLE if a2 <= 1 => {
             p.dumpable.store(a2 == 1, Ordering::Relaxed);

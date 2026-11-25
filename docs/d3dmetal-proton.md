@@ -292,11 +292,25 @@ are in flight) is for when there's real traffic to measure.
 
 ## Open questions
 
-- **TSO.** FEX needs x86's memory ordering. Apple's cores have a hardware
-  mode for it (Rosetta uses it); can a Hypervisor.framework guest turn it
-  on? Without it FEX orders memory in software, which is much slower for
-  multithreaded games. Decides whether this is fast or a curiosity; worth
-  testing early, though it's FEX's problem more than this design's.
+- **TSO.** Answered (2026-11-24): yes. FEX needs x86's memory ordering,
+  and Apple's cores have a hardware mode for it (`ACTLR_EL1.EnTSO`, bit
+  1; Rosetta uses it). Hypervisor.framework exposes that bit and nothing
+  else of the register: `HV_SYS_REG_ACTLR_EL1` (0xc081, macOS 15+,
+  documented in the SDK's `hv_vcpu_types.h`). On the M5 Pro it sticks
+  when read back, and it works: a message-passing litmus test
+  (`crates/runtime/guest/tso.c`: one thread stores data then flag, the
+  other loads flag then data) sees the data older than the flag in
+  ~40% of 400M reads without it and in none with it. macwl-run gives it
+  to a thread that asks with Asahi Linux's prctl, which FEX already
+  uses there: `PR_SET_MEM_MODEL` (0x4d4d444c) with
+  `PR_SET_MEM_MODEL_TSO`, `PR_GET_MEM_MODEL` (0x6d4d444c); per thread,
+  inherited by `clone` and `fork`, the default again after `execve`
+  (`linux_abi::mem_model`; the core sets the vCPU's bit whenever the
+  thread it runs wants another model). Opt-in only: a program that
+  doesn't ask runs as before. `MACWL_TSO=1` gives every thread TSO,
+  `MACWL_TSO=0` takes the prctl away. Test `tso_memory_model`. So FEX
+  under macwl-run can run x86 code without a barrier at each access,
+  as on Asahi.
 - Pacing for real games: the waitable object and `Present`'s sync
   interval against the compositor's frame callbacks.
 - 64-bit atomics (step 0): a D3DMetal bug or an M5 one, and whether a

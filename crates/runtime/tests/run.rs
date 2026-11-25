@@ -840,6 +840,41 @@ fn threads() {
     assert!(out.status.success());
 }
 
+/// x86's memory model (TSO) for a thread that asks (Asahi's
+/// `PR_SET_MEM_MODEL`, linux_abi::mem_model), by `ACTLR_EL1.EnTSO`: a
+/// message-passing litmus test (guest/tso.c) sees stores out of order
+/// without it and never with it; an exec goes back to the default;
+/// `MACWL_TSO=1` gives every thread TSO, `MACWL_TSO=0` none.
+#[test]
+#[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
+fn tso_memory_model() {
+    let path = format!("{}/../../target/guest/tso", env!("CARGO_MANIFEST_DIR"));
+    let path = std::fs::canonicalize(path).expect("run scripts/build-guest.sh first");
+    let run = |arg: Option<&str>, env: Option<&str>| {
+        let mut cmd = macwl_run();
+        cmd.env_remove("MACWL_TSO");
+        if let Some(v) = env {
+            cmd.env("MACWL_TSO", v);
+        }
+        cmd.arg(&path).args(arg);
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let fields: Vec<String> = stdout.split_whitespace().map(String::from).collect();
+        (out.status.code(), fields, String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let (code, f, err) = run(None, None);
+    assert_eq!((code, f[0].as_str()), (Some(0), "default"), "stderr: {err}");
+    assert!(f[1].parse::<u64>().unwrap() > 0, "Arm's model reorders: {f:?}");
+    for (arg, env) in [(Some("tso"), None), (None, Some("1"))] {
+        let (code, f, err) = run(arg, env);
+        assert_eq!((code, f[0].as_str(), f[1].as_str()), (Some(0), "tso", "0"), "{arg:?} MACWL_TSO={env:?}: stderr: {err}");
+    }
+    let (code, f, err) = run(Some("exec"), None);
+    assert_eq!((code, f[0].as_str()), (Some(0), "default"), "after exec: stderr: {err}");
+    let (code, _, err) = run(Some("tso"), Some("0"));
+    assert_eq!(code, Some(2), "MACWL_TSO=0: no TSO to ask for: {err}");
+}
+
 /// Live (not zombie) processes running the executable at `path`.
 fn live_processes_of(path: &std::path::Path) -> Vec<i32> {
     let mut pids = vec![0i32; 1 << 16];
