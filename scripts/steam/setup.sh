@@ -23,6 +23,8 @@ CDN=https://client-update.steamstatic.com
 MANIFEST=steam_client_publicbeta_linuxarm64
 mkdir -p "$S/pkg" "$S/roots" "$S/home/bin"
 py() { python3 -I "$here/steamroot.py" "$@"; }
+# macwl-run, for the steps that run in the guest (ldconfig).
+(cd "$here/../.." && cargo build -q -p macwl-runtime && scripts/sign-hv.sh target/debug/macwl-run >/dev/null 2>&1)
 
 # From nixpkgs (aarch64-linux, from the binary cache): Xwayland, Mesa, xrdb,
 # and Python for Valve's FEX compatibility layer (a Python script, which
@@ -32,16 +34,16 @@ root() {
     for l in "$S/roots/$1" "$S/roots/$1"-*; do
         if [ -e "$l" ]; then readlink "$l"; return; fi
     done
-    nix build --max-jobs 0 --out-link "$S/roots/$1" "nixpkgs#legacyPackages.aarch64-linux.$2" >&2
+    nix build --max-jobs 0 --out-link "$S/roots/$1" "nixpkgs#legacyPackages.$2" >&2
     for l in "$S/roots/$1" "$S/roots/$1"-*; do
         if [ -e "$l" ]; then readlink "$l"; return; fi
     done
 }
-xwayland=$(root xwayland xwayland)
-mesa=$(root mesa mesa.out)
-xrdb=$(root xrdb xorg.xrdb)
-python=$(root python3 python3)
-glibc_bin=$(root glibc glibc.bin)
+xwayland=$(root xwayland aarch64-linux.xwayland)
+mesa=$(root mesa aarch64-linux.mesa.out)
+xrdb=$(root xrdb aarch64-linux.xorg.xrdb)
+python=$(root python3 aarch64-linux.python3)
+glibc_bin=$(root glibc aarch64-linux.glibc.bin)
 glibc=$(nix-store -q --references "$mesa" | grep -E -- '-glibc-[0-9.]+(-[0-9]+)?$' | head -1)
 
 # The client's packages, from Valve's CDN, checked.
@@ -132,6 +134,44 @@ if [ ! -e "$r/usr/lib/macwl-mesa" ]; then
     ln -s "$mesa/lib/libGLX_mesa.so.0" "$lib/libGLX_mesa.so.0"
     ln -s "$mesa/lib/libEGL_mesa.so.0" "$lib/libEGL_mesa.so.0"
     py closure "$r/usr/lib/macwl-mesa" "$mesa/lib/libGLX_mesa.so.0" "$mesa/lib/libEGL_mesa.so.0" "$mesa"/lib/libgallium-*.so "$mesa"/lib/dri/*.so
+fi
+
+# The x86 root Valve's FEX compatibility layer wants, and pressure-vessel's
+# graphics provider for x86 programs (Valve's arm64 systems ship one at
+# /usr/share/guestos/fex-mesa): Steam Linux Runtime 4.0's platform (an x86
+# root), with nixpkgs' x86-64 glibc and Mesa copied in as files (the
+# container has no /nix). Once Steam has installed Steam Linux Runtime 4.0
+# (it does when it first installs a Windows game).
+slr4=$steam/steamapps/common/SteamLinuxRuntime_4
+fex=$S/root/usr/share/guestos/fex-mesa
+if [ -d "$slr4" ] && [ ! -e "$fex/graphics_provider.json" ]; then
+    xmesa=$(root mesa-x86_64 x86_64-linux.mesa.out)
+    xglibc=$(nix-store -q --references "$xmesa" | grep -E -- '-glibc-[0-9.]+(-[0-9]+)?$' | head -1)
+    platform=$(ls -d "$slr4"/steamrt*_platform_* | tail -1)
+    rm -rf "$fex"
+    py mtree "$platform/usr-mtree.txt.gz" "$platform/files" "$fex/usr"
+    for d in bin sbin lib lib64; do ln -s usr/$d "$fex/$d"; done
+    cp -R "$fex/usr/etc" "$fex/etc"
+    xlib=$fex/usr/lib/x86_64-linux-gnu
+    for f in $(ls "$xglibc/lib" | grep -E '\.so\.[0-9]+$|^ld-linux'); do
+        rm -f "$xlib/$f"
+        cp "$xglibc/lib/$f" "$xlib/$f"
+        chmod 755 "$xlib/$f"
+    done
+    py ldcache "$xlib/ld-linux-x86-64.so.2"
+    mkdir -p "$xlib/dri" "$fex/usr/share/vulkan/icd.d" "$fex/usr/share/glvnd/egl_vendor.d"
+    for f in libGLX_mesa.so.0 libEGL_mesa.so.0 libvulkan_virtio.so libvulkan_lvp.so; do
+        rm -f "$xlib/$f"
+        cp -L "$xmesa/lib/$f" "$xlib/$f"
+    done
+    cp -L "$xmesa"/lib/libgallium-*.so "$xlib/"
+    for f in "$xmesa"/lib/dri/*.so; do cp -L "$f" "$xlib/dri/"; done
+    py closure --copy "$xlib" "$xmesa/lib/libGLX_mesa.so.0" "$xmesa/lib/libEGL_mesa.so.0" "$xmesa"/lib/libgallium-*.so "$xmesa/lib/libvulkan_virtio.so" "$xmesa/lib/libvulkan_lvp.so"
+    for icd in virtio lvp; do
+        sed "s|\"library_path\": \"[^\"]*/|\"library_path\": \"/usr/lib/x86_64-linux-gnu/|" "$xmesa/share/vulkan/icd.d/${icd}_icd.x86_64.json" > "$fex/usr/share/vulkan/icd.d/${icd}_icd.x86_64.json"
+    done
+    sed 's|"library_path" *: *"[^"]*"|"library_path" : "libEGL_mesa.so.0"|' "$xmesa/share/glvnd/egl_vendor.d/50_mesa.json" > "$fex/usr/share/glvnd/egl_vendor.d/50_mesa.json"
+    printf '{\n  "graphics_provider_v0": {\n    "architectures": ["x86_64-linux-gnu"]\n  }\n}\n' > "$fex/graphics_provider.json"
 fi
 
 {
