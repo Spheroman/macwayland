@@ -8,6 +8,11 @@
       deduplicated (some by content hash, `contents=`), and the mtree lists
       the layout: directories, files with their modes, and symlinks (none
       of which the depot ships). pressure-vessel does the same.
+  steamroot.py ldcache LDSO
+      Make a copy of nixpkgs' dynamic loader read /etc/ld.so.cache, as a
+      distribution's does (Nix's reads one in its own store path, so it
+      finds nothing outside LD_LIBRARY_PATH): the path is a string in it,
+      ended early.
   steamroot.py closure OUTDIR LIB...
       Symlink into OUTDIR every shared library the LIBs need, recursively
       through each one's RUNPATH (glibc's own aside): what a Nix-built GL
@@ -126,12 +131,28 @@ def closure(out, libs):
     print(f"{out}: {len(found)} libraries")
 
 
+def ldcache(ldso):
+    data = bytearray(open(ldso, "rb").read())
+    found = re.search(rb"/nix/store/[^\0]*/etc/ld\.so\.cache\0", data)
+    if not found:
+        if b"/etc/ld.so.cache\0" in data:
+            return
+        sys.exit(f"ldcache: no Nix ld.so.cache path in {ldso}")
+    new = b"/etc/ld.so.cache"
+    start, end = found.span()
+    data[start:end] = new + b"\0" * (end - start - len(new))
+    os.chmod(ldso, 0o755)
+    open(ldso, "wb").write(data)
+
+
 if __name__ == "__main__":
     cmd, args = sys.argv[1], sys.argv[2:]
     if cmd == "fixpaths":
         fixpaths(*args)
     elif cmd == "mtree":
         mtree(*args)
+    elif cmd == "ldcache":
+        ldcache(*args)
     elif cmd == "closure":
         closure(args[0], args[1:])
     else:

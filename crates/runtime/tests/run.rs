@@ -875,6 +875,47 @@ fn tso_memory_model() {
     assert_eq!(code, Some(2), "MACWL_TSO=0: no TSO to ask for: {err}");
 }
 
+/// User namespaces, as an unprivileged process makes them: util-linux's
+/// `unshare -U -r` maps the user to root (it writes `/proc/self/uid_map`,
+/// `setgroups` and `gid_map`, then execs `id`, which keeps root's
+/// capabilities), `--map-current-user` to the user's own ids, and a bare
+/// `-U` leaves the overflow id; namespaces nest; a mount namespace needs
+/// privilege, which the user namespace gives (`--propagation unchanged`:
+/// no `mount`).
+#[test]
+#[ignore = "needs nix"]
+fn user_namespaces() {
+    let unshare = linux_package_output("util-linux", "bin").join("bin/unshare");
+    let cu = std::path::PathBuf::from(linux_package("coreutils")).join("bin");
+    let run = |args: &[&str]| {
+        let out = macwl_run().arg(&unshare).args(args).output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let id = cu.join("id");
+    let id = id.to_str().unwrap();
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    let (code, out, err) = run(&["-U", "-r", id, "-u"]);
+    assert_eq!((code, out.as_str()), (Some(0), "0\n"), "{err}");
+    let (_, out, _) = run(&["-U", "-r", id, "-g"]);
+    assert_eq!(out, "0\n");
+    let (_, out, err) = run(&["--user", "--map-current-user", id, "-u"]);
+    assert_eq!(out, format!("{uid}\n"), "{err}");
+    let (_, out, _) = run(&["--user", "--map-current-user", id, "-g"]);
+    assert_eq!(out, format!("{gid}\n"));
+    let (_, out, _) = run(&["-U", id, "-u"]);
+    assert_eq!(out, "65534\n");
+    let cat = cu.join("cat");
+    let (_, out, err) = run(&["-U", "-r", unshare.to_str().unwrap(), "-U", "-r", cat.to_str().unwrap(), "/proc/self/uid_map"]);
+    assert_eq!(out, "         0          0          1\n", "{err}");
+    let readlink = cu.join("readlink");
+    let (code, out, err) = run(&["-U", "-r", "-m", "-i", "-u", "--propagation", "unchanged", readlink.to_str().unwrap(), "/proc/self/ns/mnt"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.starts_with("mnt:[") && out != "mnt:[4026531841]\n", "a mount namespace of its own: {out}");
+    let (code, _, err) = run(&["-m", "--propagation", "unchanged", id]);
+    assert_eq!(code, Some(1), "unprivileged: {err}");
+    assert!(err.contains("Operation not permitted"), "{err}");
+}
+
 /// User reads of the ID registers, emulated as Linux does (HWCAP_CPUID):
 /// FEX asks the CPU what it has so. See guest/cpuid.c.
 #[test]

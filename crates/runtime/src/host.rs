@@ -2099,6 +2099,7 @@ pub(crate) fn fork<'scope, 'env>(
         }
     };
     let (abi, child_thread) = proc.abi.fork_in_host(thread, pid);
+    abi.enter_namespaces(f.namespaces);
     let child = Proc::new(abi, child_space.clone());
     if f.vfork {
         *child.vfork_parent.lock().unwrap_or_else(|e| e.into_inner()) = Some(proc.clone());

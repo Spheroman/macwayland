@@ -50,6 +50,9 @@ pub struct Fork {
     /// The signal the parent gets when the child ends (`flags & CSIGNAL`,
     /// SIGCHLD as a rule; 0 for none).
     pub exit_signal: u64,
+    /// The CLONE_NEW* flags: the child enters new namespaces of these kinds
+    /// ([`Process::enter_namespaces`]).
+    pub namespaces: u64,
 }
 
 /// A thread the core should start, from `clone` with CLONE_THREAD. It
@@ -131,6 +134,7 @@ impl Process {
         child.comm = t.comm.clone();
         child.tso = t.tso;
         p.sysv_shm = self.sysv_shm.fork(pid);
+        p.creds = self.creds.fork();
         (p, child)
     }
 
@@ -216,6 +220,9 @@ impl Process {
                 e.u64(i.signo).i64(i.code as i64).i64(i.pid as i64).u64(i.uid as u64).i64(i.status as i64).u64(i.addr);
             }
         }
+        // Its ids, capabilities and namespaces, as before the exec (the
+        // new host makes of them what an exec does).
+        self.creds.encode(e);
         fds
     }
 
@@ -322,6 +329,8 @@ impl Process {
                 pending.push((to_thread, info));
             }
         }
+        p.creds = super::ns::Creds::decode(d)?;
+        p.creds.exec();
         Ok((p, t, exe, argv, envp, pending))
     }
 
@@ -335,6 +344,7 @@ impl Process {
         t.comm.clear();
         t.clear_child_tid = 0;
         self.set_exe(exe);
+        self.creds.exec();
     }
 }
 
@@ -372,10 +382,7 @@ pub(super) fn clone(p: &Process, flags: u64, stack: u64, ptid: u64, tls: u64, ct
             child_cleartid: (flags & CLONE_CHILD_CLEARTID != 0 && ctid != 0).then_some(ctid),
         }));
     }
-    if flags & CLONE_NEW_ANY != 0 {
-        p.unimplemented(format!("namespaces (clone flags {flags:#x})"));
-        return Err(errno::EPERM);
-    }
+    let namespaces = if flags & super::ns::CLONE_NAMESPACES != 0 { super::ns::check_clone(p, flags)? } else { 0 };
     if flags & CLONE_PIDFD != 0 {
         p.unimplemented("pidfds".into());
         return Err(errno::EINVAL);
@@ -401,6 +408,7 @@ pub(super) fn clone(p: &Process, flags: u64, stack: u64, ptid: u64, tls: u64, ct
         parent_tid: (flags & CLONE_PARENT_SETTID != 0 && ptid != 0).then_some(ptid),
         child_tid: (flags & CLONE_CHILD_SETTID != 0 && ctid != 0).then_some(ctid),
         exit_signal: flags & 0xff,
+        namespaces,
     }))
 }
 

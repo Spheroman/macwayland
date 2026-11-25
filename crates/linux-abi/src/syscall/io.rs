@@ -65,6 +65,10 @@ fn write_host(p: &Process, t: &Thread, fd: u64, data: &[u8], off: Option<u64>) -
         FileKind::TimerFd(_) | FileKind::Epoll(_) | FileKind::Inotify(_) | FileKind::SignalFd(_) | FileKind::PidFd(_) | FileKind::Drm(_) | FileKind::Sync(_) => return Err(errno::EINVAL),
         FileKind::Plain => {}
     }
+    // uid_map and the other /proc files a write changes something by.
+    if let Some(r) = super::ns::proc_write(p, &entry, data, off) {
+        return r;
+    }
     let host = entry.host.as_raw_fd();
     if let Some(f) = ShmFile::of(host) {
         let append = unsafe { libc::fcntl(host, libc::F_GETFL) } & libc::O_APPEND != 0;
