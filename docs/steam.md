@@ -3,7 +3,9 @@
 Valve's native arm64 Linux Steam client under `macwl-run`, in macwl-shell.
 Status (2026-11-25): the client updates itself, starts its web UI
 (steamwebhelper, CEF 126) and shows its **login window** in macwl-shell
-(and in the headless compositor). Signing in and the library are next.
+(and in the headless compositor). Signing in works: the user signed in
+in macwl-shell on 2026-11-25 (the client logged on to Steam's servers, and
+its main window's popups came up). Next: the library itself, and games.
 Rendering is software for now (llvmpipe in each client, Xwayland without
 glamor).
 
@@ -141,8 +143,9 @@ memory have no test of their own yet (Steam is the only one so far).
 
 ## What's left
 
-- **Sign in, and the library**: not tried yet (the user signs in; nothing
-  here types credentials).
+- **The library**: signing in works (by the user; nothing here types
+  credentials). Not yet checked: the library view itself, downloads,
+  and settings.
 - **Xwayland's size**: `-fullscreen` gave a window smaller than the screen
   in macwl-shell (Steam's login window is drawn at scale 1 in it). Size it
   from the shell's output (`-geometry`, or `-hidpi`), or run Xwayland
