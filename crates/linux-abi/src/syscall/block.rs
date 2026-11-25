@@ -51,6 +51,13 @@ fn called_away(p: &Process, t: &Thread) -> bool {
     p.exiting() || p.signal_ready(t)
 }
 
+/// Whether host fd `fd` is a regular file, directory or block device:
+/// what Linux's `poll` always says is ready.
+fn always_ready(fd: i32) -> bool {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    (unsafe { libc::fstat(fd, &mut st) }) == 0 && matches!(st.st_mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR | libc::S_IFBLK)
+}
+
 /// Park thread `t`'s call (see the module's comment) to wait until
 /// `deadline`, or a wake: PARK.
 fn park(t: &Thread, deadline: Option<Instant>) -> i64 {
@@ -87,6 +94,15 @@ fn wait_for(p: &Process, t: &Thread, fds: &mut Vec<libc::pollfd>, deadline: Opti
             break Err(errno::EINTR);
         }
         if must_yield() {
+            // A regular file (or a directory) is always ready on Linux, at
+            // its end too, where a kqueue would never say so: poll says
+            // what, at once, rather than park for ever.
+            if fds[..real].iter().any(|f| always_ready(f.fd)) {
+                let n = unsafe { libc::poll(fds.as_mut_ptr(), real as libc::nfds_t, 0) };
+                if n > 0 {
+                    break Ok(Ok(n as i64));
+                }
+            }
             let watch: Vec<(i32, i16)> = fds[..real].iter().map(|f| (f.fd, f.events)).collect();
             let Ok(armed) = t.waker.arm(&watch, None) else {
                 // A file kqueue won't take: a worker waits.

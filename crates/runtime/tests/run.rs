@@ -995,6 +995,18 @@ fn sample_reports_a_spinning_thread() {
     assert!(out.status.success());
 }
 
+/// poll on a regular file at its end returns at once, as on Linux, also
+/// when the wait would park (busy threads, two CPUs). See guest/pollfile.c.
+#[test]
+#[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
+fn poll_on_a_regular_file_at_its_end() {
+    let path = format!("{}/../../target/guest/pollfile", env!("CARGO_MANIFEST_DIR"));
+    let path = std::fs::canonicalize(path).expect("run scripts/build-guest.sh first");
+    let out = macwl_run().arg(&path).arg("4").env("MACWL_CPUS", "2").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "pollfile ok\n", "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success());
+}
+
 /// Live (not zombie) processes running the executable at `path`.
 fn live_processes_of(path: &std::path::Path) -> Vec<i32> {
     let mut pids = vec![0i32; 1 << 16];
