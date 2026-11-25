@@ -1068,6 +1068,22 @@ fn eventfd_and_timerfd() {
     assert_eq!(u64_at(&t, b), 5);
     assert_eq!(t.ok(nr::EPOLL_PWAIT, &[ep, out, 2, 0, 0]), 0, "drained");
 
+    // Edge-triggered, as mio's waker uses it: every write is an event,
+    // though nothing reads the count (Linux wakes waiters at each write).
+    let efd2 = t.ok(nr::EVENTFD2, &[0, NONBLOCK]);
+    let ev = t.put(&[&(1u32 | 1 << 31).to_le_bytes()[..], &[0; 4], &43u64.to_le_bytes()].concat());
+    t.ok(nr::EPOLL_CTL, &[ep, 1, efd2, ev]);
+    let one = t.put(&1u64.to_le_bytes());
+    for round in 0..3 {
+        assert_eq!(t.ok(nr::WRITE, &[efd2, one, 8]), 8);
+        assert_eq!(t.ok(nr::EPOLL_PWAIT, &[ep, out, 2, 0, 0]), 1, "write {round}: an event");
+        assert_eq!(u64_at(&t, out + 8), 43);
+        assert_eq!(t.ok(nr::EPOLL_PWAIT, &[ep, out, 2, 0, 0]), 0, "write {round}: only one");
+    }
+    assert_eq!(t.ok(nr::READ, &[efd2, b, 8]), 8);
+    assert_eq!(u64_at(&t, b), 3);
+    t.ok(nr::EPOLL_CTL, &[ep, 2, efd2, 0]);
+
     // timerfd: a 30 ms one-shot, then a 10 ms interval.
     let tfd = t.ok(nr::TIMERFD_CREATE, &[1 /* MONOTONIC */, 0]);
     let ev = t.put(&[&1u32.to_le_bytes()[..], &[0; 4], &7u64.to_le_bytes()].concat());

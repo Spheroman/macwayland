@@ -498,9 +498,9 @@ from a static Linux binary.
     `firefoxs_gpu_probe_finds_zink_on_venus`. Not yet: dma-bufs between
     Firefox's processes (every GBM allocation fails: Zink's exportable
     images need images in host memory, which KosmicKrisp can't do; WebGL
-    frames are copied instead), and `about:support` hangs unless
-    `media.cubeb.force_null_context` (audio: Firefox's main thread spins
-    after starting its audio IPC server).
+    frames are copied instead). Its `about:support` hung on audio: an
+    eventfd written twice woke an edge-triggered epoll once (mio's waker,
+    in Firefox's audio IPC server); fixed, each write is an edge.
 13. **Mach-O passthrough.** Let Linux programs run native Mac binaries, as
     WSL runs Windows ones, so a shell in foot can run macOS tools (`open`,
     `pbcopy`, `git`, Xcode's) next to Linux ones. **Works** (tested

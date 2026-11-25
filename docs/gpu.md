@@ -929,12 +929,19 @@ compositors) and GDK's dma-buf textures.
 
 Found on the way, not about the GPU:
 
-- **`about:support` never loads** with audio on: its media section asks
+- **`about:support` never loaded** with audio on: its media section asks
   for the audio backend (`windowUtils.currentAudioBackend`), which starts
-  cubeb through Firefox's audio IPC server, and the main thread then makes
-  no system call again (spinning in the guest, it seems) while the
-  server's thread waits in `epoll_pwait`. With
-  `media.cubeb.force_null_context=true` it loads. To look at: audio.
+  cubeb through Firefox's audio IPC server, an event loop on mio. mio's
+  waker is an eventfd it never reads, watched edge-triggered: each wake is
+  a write, and Linux wakes epoll at every write. Ours, a kqueue that only
+  says "ready", gave an edge-triggered watcher the first write and none
+  after, so the server slept through the main thread's second request and
+  the main thread waited for ever. Now an eventfd write takes the event
+  out of its kqueue and triggers it again, a new edge each time
+  (`syscall/kfd.rs`; test `eventfd_and_timerfd`). Found with
+  `MACWL_STRACE`, which now logs a call that may block as it's made too
+  (`... `), not only as it returns: a call that never returns was
+  invisible.
 - **`HV_EXIT_REASON_UNKNOWN`** (exit reason 3, "unexpected VM exit"):
   Firefox's main process died of it in 6 of the session's first 7 runs
   (with the GPU or not; then none in 4 under `MACWL_STRACE`)

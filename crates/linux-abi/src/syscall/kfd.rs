@@ -225,6 +225,14 @@ pub(crate) fn eventfd_write(file: &OpenFile, state: &Mutex<EventFd>, data: &[u8]
     // Linux blocks rather than overflow; it never comes up in practice.
     s.count = s.count.checked_add(v).filter(|&c| c < u64::MAX).ok_or(errno::EAGAIN)?;
     if s.count > 0 {
+        // Linux wakes an eventfd's waiters at every write, readable before
+        // or not, so edge-triggered epoll reports each one: mio's waker
+        // (Rust event loops: Firefox's audio server) never reads its
+        // eventfd, each wake a write. The kqueue only says ready, so a
+        // second trigger would change nothing an epoll's EV_CLEAR filter
+        // on it sees: its event is taken out first, and the trigger makes
+        // it ready anew (a new edge).
+        drain(file.host.as_raw_fd());
         change(file.host.as_raw_fd(), user_event(0, libc::NOTE_TRIGGER))?;
     }
     Ok(8)

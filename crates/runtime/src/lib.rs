@@ -1246,6 +1246,12 @@ fn system_call<'scope, 'env>(
     let process = &proc.abi;
     let strace = strace_on();
         let may_block = may_block(nr);
+        // A call that may block is logged as it's made too: one that never
+        // returns would never be seen.
+        if strace && may_block {
+            let a = strace_args(space, nr, &args);
+            strace_line(format_args!("{}{}({a}) ...", who(process, thread), linux_abi::nr::name(nr)));
+        }
         let action = loop {
             // Blocked here, for the scheduler to see, before looking for
             // others waiting: a task queued from now on takes the CPU
