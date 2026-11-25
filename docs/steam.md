@@ -116,7 +116,10 @@ own logs (`Steam/logs`: `console_log`, `cef_log`, `webhelper*`,
   fds of shared memory. Hypervisor.framework won't map memory the host can
   never write, and a POSIX shm object can't be mapped private as a file is,
   so the open also keeps the object open read-write (a "writable twin"),
-  which is what gets mapped; the guest's mapping stays read-only.
+  which is what gets mapped; the guest's mapping stays read-only. A
+  read-only fd passed from another process has no twin (Chromium's GPU
+  process gets its shared memory so); its mapping shares the writable
+  window of the object that the sender has.
 - **`/proc/<pid>/task` link count** (2 + threads): Chromium checks for 3
   before a zygote forks.
 - **`F_GETFL` on generated `/proc` files** says O_RDONLY (their host fd is a
