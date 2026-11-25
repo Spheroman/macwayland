@@ -19,6 +19,7 @@ mod mem;
 mod misc;
 mod mount;
 mod net;
+mod netlink;
 pub(crate) mod ns;
 mod path;
 pub(crate) mod pidfd;

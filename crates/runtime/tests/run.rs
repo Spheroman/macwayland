@@ -1007,6 +1007,18 @@ fn poll_on_a_regular_file_at_its_end() {
     assert!(out.status.success());
 }
 
+/// libc lists the network through netlink (if_nameindex, getifaddrs) and
+/// the SIOCGIF ioctls (if_nametoindex). See guest/netlink.c.
+#[test]
+#[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
+fn netlink_lists_the_network() {
+    let path = format!("{}/../../target/guest/netlink", env!("CARGO_MANIFEST_DIR"));
+    let path = std::fs::canonicalize(path).expect("run scripts/build-guest.sh first");
+    let out = macwl_run().arg(&path).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "netlink ok\n", "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success());
+}
+
 /// Live (not zombie) processes running the executable at `path`.
 fn live_processes_of(path: &std::path::Path) -> Vec<i32> {
     let mut pids = vec![0i32; 1 << 16];

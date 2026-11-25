@@ -51,6 +51,9 @@ pub(super) fn socket(p: &Process, domain: u64, ty: u64, proto: u64) -> Result<i6
     if ty & !(SOCK_TYPE_MASK | SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
         return Err(errno::EINVAL);
     }
+    if domain as u16 == super::netlink::AF_NETLINK {
+        return super::netlink::socket(p, ty & SOCK_TYPE_MASK, proto, ty & SOCK_NONBLOCK != 0, ty & SOCK_CLOEXEC != 0);
+    }
     // SOCK_STREAM, SOCK_DGRAM, SOCK_RAW and SOCK_SEQPACKET match Darwin's.
     let fd = ok(unsafe { libc::socket(host_domain(domain)?, (ty & SOCK_TYPE_MASK) as i32, proto as i32) } as i64)?;
     made(&[fd as i32], false);
@@ -415,6 +418,11 @@ fn put_addr<M: GuestMemory + ?Sized>(mem: &M, addr: u64, len_ptr: u64, bytes: &[
 }
 
 pub(super) fn bind<M: GuestMemory + ?Sized>(p: &Process, mem: &M, fd: u64, addr: u64, len: u64) -> Result<i64, i64> {
+    if super::netlink::is_netlink(p, fd) {
+        let mut a = vec![0u8; len.min(SOCKADDR_MAX as u64) as usize];
+        mem.read(addr, &mut a)?;
+        return super::netlink::bind(p, fd, &a);
+    }
     let host = addr_to_host(p, mem, addr, len)?;
     let sock = p.fds.host(fd)?;
     // An abstract name is a file standing in for it, which stays when its
@@ -476,6 +484,9 @@ fn abstract_lock(host: &[u8]) -> Result<OwnedFd, i64> {
 /// or parked), then reads how it went. Made again after a parked wait, it
 /// carries on with the connection under way.
 pub(super) fn connect<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, fd: u64, addr: u64, len: u64) -> Result<i64, i64> {
+    if super::netlink::is_netlink(p, fd) {
+        return Ok(0); // the kernel is the only peer
+    }
     let target = addr_to_host(p, mem, addr, len)?;
     let file = p.fds.get(fd)?;
     let host = p.fds.host(fd)?;
@@ -539,6 +550,10 @@ pub(super) fn accept4<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M,
 }
 
 pub(super) fn getname<M: GuestMemory + ?Sized>(p: &Process, mem: &M, fd: u64, addr: u64, len_ptr: u64, peer: bool) -> Result<i64, i64> {
+    if super::netlink::is_netlink(p, fd) {
+        put_addr(mem, addr, len_ptr, &super::netlink::name(p, fd, peer)?)?;
+        return Ok(0);
+    }
     let mut buf = [0u8; SOCKADDR_MAX];
     let mut len = buf.len() as u32;
     let host = p.fds.host(fd)?;
@@ -586,6 +601,9 @@ fn msg_flags_to_guest(flags: i32) -> i32 {
 pub(super) fn sendto<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, fd: u64, buf: u64, len: u64, flags: u64, addr: u64, addrlen: u64) -> Result<i64, i64> {
     let mut data = vec![0u8; len.min(MAX_IO) as usize];
     mem.read(buf, &mut data)?;
+    if super::netlink::is_netlink(p, fd) {
+        return super::netlink::send(p, fd, &data);
+    }
     let host_addr = if addr != 0 { Some(addr_to_host(p, mem, addr, addrlen)?) } else { None };
     let (ap, al) = host_addr.as_ref().map_or((std::ptr::null(), 0), |a| (a.as_ptr(), a.len() as u32));
     let host = p.fds.host(fd)?;
@@ -611,7 +629,8 @@ pub(super) fn recvfrom<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M
         libc::recvfrom(p.fds.host(fd)?, data.as_mut_ptr().cast(), data.len(), msg_flags_to_host(flags), abuf.as_mut_ptr().cast(), &mut alen)
     } as i64)?;
     mem.write(buf, &data[..n as usize])?;
-    put_addr(mem, addr, len_ptr, &addr_to_guest(p, &abuf[..alen as usize]))?;
+    let from = if super::netlink::is_netlink(p, fd) { super::netlink::kernel_addr() } else { addr_to_guest(p, &abuf[..alen as usize]) };
+    put_addr(mem, addr, len_ptr, &from)?;
     Ok(n)
 }
 
@@ -779,6 +798,9 @@ mod in_flight {
 pub(super) fn sendmsg<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, fd: u64, msg: u64, flags: u64) -> Result<i64, i64> {
     let m: MsgHdr = mem.read_pod(msg)?;
     let data = gather(mem, &iovecs(mem, m.iov, m.iovlen)?)?;
+    if super::netlink::is_netlink(p, fd) {
+        return super::netlink::send(p, fd, &data);
+    }
     let name = if m.name != 0 && m.namelen > 0 { Some(addr_to_host(p, mem, m.name, m.namelen as u64)?) } else { None };
     let fds = if m.control != 0 && m.controllen > 0 {
         if m.controllen > CONTROL_MAX {
@@ -973,7 +995,7 @@ pub(super) fn recvmsg<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M,
 
     scatter(mem, &iov, &data[..n as usize])?;
     if m.name != 0 {
-        let guest = addr_to_guest(p, &name[..hdr.msg_namelen as usize]);
+        let guest = if super::netlink::is_netlink(p, fd) { super::netlink::kernel_addr() } else { addr_to_guest(p, &name[..hdr.msg_namelen as usize]) };
         let cap = m.namelen as usize;
         mem.write(m.name, &guest[..guest.len().min(cap)])?;
         m.namelen = guest.len() as u32;
@@ -1007,6 +1029,11 @@ fn host_option(level: u64, name: u64) -> Option<(i32, i32)> {
 
 pub(super) fn setsockopt<M: GuestMemory + ?Sized>(p: &Process, mem: &M, fd: u64, level: u64, name: u64, val: u64, len: u64) -> Result<i64, i64> {
     let host = p.fds.host(fd)?;
+    // Netlink's own options (groups to join, strict checking, extended
+    // acks): taken, and nothing changes.
+    if level == super::netlink::SOL_NETLINK && super::netlink::is_netlink(p, fd) {
+        return Ok(0);
+    }
     if (level as i32, name) == (SOL_SOCKET, SO_PASSCRED) {
         let on: i32 = mem.read_pod(val)?;
         if let Some(end) = inode(host) {

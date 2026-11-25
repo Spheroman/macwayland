@@ -420,6 +420,11 @@ pub(super) fn ioctl<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, f
     {
         p.kernel.tty_access(p, t, &file, TtyOp::Change)?;
     }
+    // A network interface's index, name, flags, MTU, hardware or IPv4
+    // address (SIOCGIF*, on any socket): the host's.
+    if let Some(r) = super::netlink::interface_ioctl(mem, req, arg) {
+        return r;
+    }
     match req {
         ioctl::TIOCGWINSZ => {
             let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
