@@ -644,10 +644,19 @@ fn abstract_sockets() {
     t.ok(nr::GETSOCKNAME, &[srv, name, name_len]);
     assert_eq!(t.u32_at(name_len) as u64, len, "no trailing NUL for abstract names");
     assert_eq!(t.get(name, len as usize), t.get(addr, len as usize));
+    // While it listens the name is taken; once it's closed (its file
+    // stays behind) another socket can have it, as on Linux.
+    let again = t.ok(nr::SOCKET, &[AF_UNIX, SOCK_STREAM, 0]);
+    assert_eq!(t.call(nr::BIND, &[again, addr, len]), -errno::EADDRINUSE);
+    t.ok(nr::CLOSE, &[cli]);
+    t.ok(nr::CLOSE, &[srv]);
+    t.ok(nr::BIND, &[again, addr, len]);
+    t.ok(nr::LISTEN, &[again, 1]);
     // Clean up the host file standing in for the abstract name.
     let dir = t.p.fs.private_dir("abstract").unwrap();
     let hex: String = unique.as_bytes()[1..].iter().map(|b| format!("{b:02x}")).collect();
-    std::fs::remove_file(dir.join(hex)).unwrap();
+    std::fs::remove_file(dir.join(&hex)).unwrap();
+    std::fs::remove_file(dir.join(hex + ".lock")).unwrap();
 }
 
 /// The Wayland path end to end, minus the protocol: a host "compositor"

@@ -308,7 +308,25 @@ fn put_addr<M: GuestMemory + ?Sized>(mem: &M, addr: u64, len_ptr: u64, bytes: &[
 
 pub(super) fn bind<M: GuestMemory + ?Sized>(p: &Process, mem: &M, fd: u64, addr: u64, len: u64) -> Result<i64, i64> {
     let host = addr_to_host(p, mem, addr, len)?;
-    ok(unsafe { libc::bind(p.fds.host(fd)?, host.as_ptr().cast(), host.len() as u32) } as i64)?;
+    let sock = p.fds.host(fd)?;
+    // An abstract name is a file standing in for it, which stays when its
+    // socket goes, where Linux frees the name with the socket (X servers
+    // bind theirs again at every start). So whoever has the name holds a
+    // lock on a file beside it while its socket is open (and while its
+    // process lives): a name whose lock is free is free.
+    let lock = if is_abstract(p, &host) { Some(abstract_lock(&host)?) } else { None };
+    let mut bound = unsafe { libc::bind(sock, host.as_ptr().cast(), host.len() as u32) };
+    if bound < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EADDRINUSE) && lock.is_some() {
+        let path: Vec<u8> = host[2..].iter().copied().take_while(|&b| b != 0).collect();
+        if let Ok(path) = std::ffi::CString::new(path) {
+            unsafe { libc::unlink(path.as_ptr()) };
+        }
+        bound = unsafe { libc::bind(sock, host.as_ptr().cast(), host.len() as u32) };
+    }
+    ok(bound as i64)?;
+    if let Some(lock) = lock {
+        p.fds.get(fd)?.on_close(Box::new(move || drop(lock)));
+    }
     // A Unix socket's file gets the process's umask, as on Linux (the
     // host's own may not be the process's).
     if host.len() > 2 && host[1] as i32 == libc::AF_UNIX {
@@ -320,6 +338,28 @@ pub(super) fn bind<M: GuestMemory + ?Sized>(p: &Process, mem: &M, fd: u64, addr:
         }
     }
     Ok(0)
+}
+
+/// Whether host address `host` stands in for an abstract name.
+fn is_abstract(p: &Process, host: &[u8]) -> bool {
+    let Ok(dir) = p.fs.private_dir("abstract") else { return false };
+    host.len() > 2 && host[1] as i32 == libc::AF_UNIX && host[2..].starts_with(dir.as_os_str().as_encoded_bytes())
+}
+
+/// The lock on abstract name `host` (its host address), taken: EADDRINUSE
+/// if a socket that's still open has it.
+fn abstract_lock(host: &[u8]) -> Result<OwnedFd, i64> {
+    let path: Vec<u8> = host[2..].iter().copied().take_while(|&b| b != 0).chain(*b".lock").collect();
+    let path = std::ffi::CString::new(path).map_err(|_| errno::EINVAL)?;
+    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC, 0o600) };
+    if fd < 0 {
+        return Err(errno::from_io(&std::io::Error::last_os_error()));
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    if unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(errno::EADDRINUSE);
+    }
+    Ok(fd)
 }
 
 /// `connect`. A connection that takes time (TCP) isn't waited for in the
