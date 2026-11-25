@@ -152,6 +152,14 @@ impl FileMaps {
         (addr < *e).then(|| (path.as_slice(), offset + (addr - s)))
     }
 
+    /// The nearest file mapping at or below `addr`: its path, and how far
+    /// past its end `addr` is (0: inside it). A library's data after its
+    /// last mapping (its bss) is placed so.
+    pub fn below(&self, addr: u64) -> Option<(&[u8], u64)> {
+        let (_, (e, path, _)) = self.0.range(..=addr).next_back()?;
+        Some((path.as_slice(), addr.saturating_sub(*e)))
+    }
+
     /// The mappings overlapping `[start, end)`, in order: (start, end, path,
     /// offset), clipped to it.
     pub(crate) fn within(&self, start: u64, end: u64) -> Vec<(u64, u64, &[u8], u64)> {

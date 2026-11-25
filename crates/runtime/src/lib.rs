@@ -423,6 +423,9 @@ fn strace_args(space: &Space, nr: u64, args: &[u64; 6]) -> String {
 /// For MACWL_SAMPLE's list of blocked calls: the files a `ppoll` waits on
 /// (fd, events, and what the file is).
 fn poll_files(space: &Space, process: &Process, nr: u64, args: &[u64; 6]) -> String {
+    if nr == linux_abi::nr::FUTEX {
+        return format!(" [{}]", process.describe_addr(args[0]));
+    }
     if nr != linux_abi::nr::PPOLL {
         return String::new();
     }

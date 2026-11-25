@@ -303,6 +303,19 @@ impl Process {
         self.file_maps().at(addr).map(|(path, offset)| (path.to_vec(), offset))
     }
 
+    /// Where `addr` is, for diagnostics: in a mapped file (path+offset), or
+    /// so far past the end of the nearest one below it.
+    pub fn describe_addr(&self, addr: u64) -> String {
+        let maps = self.file_maps();
+        if let Some((path, off)) = maps.at(addr) {
+            return format!("{}+{off:#x}", String::from_utf8_lossy(path));
+        }
+        match maps.below(addr) {
+            Some((path, past)) if past < 1 << 24 => format!("{:#x} past {}", past, String::from_utf8_lossy(path)),
+            _ => "anonymous".into(),
+        }
+    }
+
     /// Like [`Process::new`], with guest fds 0–2 duplicated from the host's
     /// stdin, stdout and stderr.
     pub fn with_host_stdio(root: impl Into<PathBuf>) -> std::io::Result<Self> {
