@@ -39,7 +39,12 @@ done
 # libraries (nixpkgs' glibc has no ld.so.cache to find them by).
 export XDG_RUNTIME_DIR=$dir WAYLAND_DISPLAY=wayland-mac HOME=$S/home
 export MACWL_ENV_LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu:/usr/lib
-[ -n "${STEAM_HEADLESS:-}" ] && export MACWL_ENV_XWAYLAND_GEOMETRY="-geometry 1920x1200"
+# The shell's scale (2 on a Retina screen; STEAM_SCALE to say otherwise).
+if [ -n "${STEAM_HEADLESS:-}" ]; then
+    export MACWL_ENV_XWAYLAND_GEOMETRY="-geometry 1920x1200"
+else
+    export MACWL_ENV_STEAM_SCALE=${STEAM_SCALE:-2}
+fi
 cd "$S/home"
 "$root/target/debug/macwl-run" --root "$S/root" /bin/bash "$S/home/bin/steam-guest.sh" "$@" > "$dir/steam.out" 2> "$dir/steam.err" &
 app=$!

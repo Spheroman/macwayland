@@ -3,17 +3,25 @@
 # on display :5 as a window of the compositor, then Steam. Copied to
 # $HOME/bin by scripts/steam/setup.sh; scripts/steam/run.sh starts it.
 #
-#   XW, XW_MESA          Xwayland and the Mesa it draws GLX with (nixpkgs')
-#   XWAYLAND_GEOMETRY    "-geometry WxH" (default: full screen)
+#   XW, XW_MESA, XRDB    Xwayland, the Mesa it draws GLX with, xrdb (nixpkgs')
+#   XWAYLAND_GEOMETRY    "-geometry WxH" (default: full screen, in the
+#                        screen's pixels: -hidpi)
+#   STEAM_SCALE          the UI's scale (default 1; run.sh gives the
+#                        shell's), as Xft.dpi = 96 x scale
 #   STEAM_DIRECT=1       run steamrtarm64/steam itself, not steam.sh
 rm -f /tmp/.X5-lock
 # Xwayland is a Nix program: its own libraries, not the runtime's. -shm: no
 # glamor (its GBM buffers can't be shared yet, docs/steam.md); GLX then
 # comes from Mesa's software driver, which needs LIBGL_DRIVERS_PATH.
 LD_LIBRARY_PATH= LIBGL_DRIVERS_PATH=$XW_MESA/lib/dri MESA_LOADER_DRIVER_OVERRIDE= \
-    "$XW" :5 -shm ${XWAYLAND_GEOMETRY:--fullscreen} -noreset > "/tmp/xwayland-$$.log" 2>&1 &
+    "$XW" :5 -shm ${XWAYLAND_GEOMETRY:--fullscreen -hidpi} -noreset > "/tmp/xwayland-$$.log" 2>&1 &
+# Full screen, Xwayland draws in the screen's pixels (a Retina screen's
+# scale 2: without -hidpi it drew in points, at half the size), and the
+# UI is scaled up to match: Chromium (Steam's web helper) and GTK take
+# their scale from Xft.dpi.
 for _ in $(seq 300); do [ -e /tmp/.X11-unix/X5 ] && break; sleep 0.1; done
 export DISPLAY=:5
+echo "Xft.dpi: $((96 * ${STEAM_SCALE:-1}))" | LD_LIBRARY_PATH= "$XRDB" -nocpp -merge
 
 STEAMROOT=$HOME/.local/share/Steam
 # GL: nixpkgs' Mesa, set up in the root by setup.sh (glvnd's vendor

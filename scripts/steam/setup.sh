@@ -24,13 +24,14 @@ MANIFEST=steam_client_publicbeta_linuxarm64
 mkdir -p "$S/pkg" "$S/roots" "$S/home/bin"
 py() { python3 -I "$here/steamroot.py" "$@"; }
 
-# From nixpkgs (aarch64-linux, from the binary cache): Xwayland and Mesa.
+# From nixpkgs (aarch64-linux, from the binary cache): Xwayland, Mesa, xrdb.
 root() {
     [ -e "$S/roots/$1" ] || nix build --max-jobs 0 --out-link "$S/roots/$1" "nixpkgs#legacyPackages.aarch64-linux.$2" >&2
     readlink "$S/roots/$1"
 }
 xwayland=$(root xwayland xwayland)
 mesa=$(root mesa mesa.out)
+xrdb=$(root xrdb xorg.xrdb)
 glibc=$(nix-store -q --references "$mesa" | grep -E -- '-glibc-[0-9.]+(-[0-9]+)?$' | head -1)
 
 # The client's packages, from Valve's CDN, checked.
@@ -113,7 +114,7 @@ fi
 
 {
     echo '#!/bin/bash'
-    echo "XW=$xwayland/bin/Xwayland XW_MESA=$mesa"
+    echo "XW=$xwayland/bin/Xwayland XW_MESA=$mesa XRDB=$xrdb/bin/xrdb"
     tail -n +2 "$here/guest.sh"
 } > "$S/home/bin/steam-guest.sh"
 chmod +x "$S/home/bin/steam-guest.sh"

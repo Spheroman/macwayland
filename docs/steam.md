@@ -5,7 +5,9 @@ Status (2026-11-25): the client updates itself, starts its web UI
 (steamwebhelper, CEF 126) and shows its **login window** in macwl-shell
 (and in the headless compositor). Signing in works: the user signed in
 in macwl-shell on 2026-11-25 (the client logged on to Steam's servers, and
-its main window's popups came up). Next: the library itself, and games.
+its main window's popups came up). The library, the store and friends
+show, and a game downloads and installs (Balatro, from Steam's content
+servers). Next: games.
 Rendering is software for now (llvmpipe in each client, Xwayland without
 glamor).
 
@@ -64,7 +66,14 @@ inside the root, `/nix` being bound in) on `:5` as one window of the
 compositor, then `steam.sh`. Steam's windows are X11 only: steamwebhelper
 links libX11, and Wayland serves Steam only for display information. Rootful
 Xwayland is an ordinary Wayland client, so the compositor needs nothing new.
-No X window manager: Steam's CEF windows draw their own frames. GLX: the
+No X window manager: Steam's CEF windows draw their own frames. In
+macwl-shell Xwayland runs `-fullscreen -hidpi`: it draws in the screen's
+pixels (3600x2338 on the M5 Pro's display, scale 2), which it can tell
+since the compositor puts every window on its output (`wl_surface.enter`);
+before, it drew in points, at half the size. Steam's UI is scaled to match
+by `Xft.dpi` (192: Chromium and GTK read it; Steam's own
+`STEAM_FORCE_DESKTOPUI_SCALING` isn't in this build), and the output says a
+physical size of 96 dpi per point for X clients that scale by RandR. GLX: the
 client renders with llvmpipe (`LIBGL_ALWAYS_SOFTWARE=1`) and presents with
 XPutImage/MIT-SHM; Xwayland itself runs with `-shm` and Mesa's software GLX
 provider.
@@ -143,13 +152,17 @@ memory have no test of their own yet (Steam is the only one so far).
 
 ## What's left
 
-- **The library**: signing in works (by the user; nothing here types
-  credentials). Not yet checked: the library view itself, downloads,
-  and settings.
-- **Xwayland's size**: `-fullscreen` gave a window smaller than the screen
-  in macwl-shell (Steam's login window is drawn at scale 1 in it). Size it
-  from the shell's output (`-geometry`, or `-hidpi`), or run Xwayland
-  rootless with an X window manager in the compositor (Smithay's XWM).
+- **Some glyphs show as boxes** (in the friends list): fonts the root
+  lacks (emoji, likely).
+- **What Steam installs for a Windows game on arm64**: installing Balatro
+  also brought **Proton Experimental** (its x86-64 build: `wine` is an
+  x86-64 ELF), **FEX** (Valve's packaging, app 3127680, a compatibility
+  layer: `fex-compat-tool`, with a `TSOEnabled` setting) and **Steam Linux
+  Runtime 4.0** (its arm64 pressure-vessel, a platform with arm64, x86-64
+  and i386 libraries). So FEX comes from Valve through Steam. Valve's FEX
+  layer itself calls `unshare(CLONE_NEWUSER | CLONE_NEWNS)` and writes
+  `/proc/self/uid_map`, as pressure-vessel does: games need the namespaces
+  below either way.
 - **The GPU**: Xwayland with glamor needs GBM buffers it can share
   (non-linear ones can't be exported yet, docs/gpu.md "Real apps"), and the
   client would then use DRI3 with Zink on Venus. steamwebhelper's GPU

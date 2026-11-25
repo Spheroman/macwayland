@@ -336,6 +336,10 @@ struct App {
     screen: Size<i32, smithay::utils::Logical>,
     /// The screen in pixels.
     screen_px: (i32, i32),
+    /// The screen's output: every window is on it (`wl_surface.enter`),
+    /// which is how a client that sizes itself to its output knows its
+    /// scale (rootful Xwayland with -hidpi).
+    output: Output,
     /// Windows, bottom to top: the order they were (last) mapped in. What's
     /// shown is the top window that fills the screen, and the dialogs
     /// (windows with a parent) above it.
@@ -736,6 +740,7 @@ impl XdgShellHandler for App {
     /// dialog; it goes on top when it maps.
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         info!("new toplevel");
+        self.output.enter(surface.wl_surface());
         self.windows.push(surface);
     }
 
@@ -1275,7 +1280,15 @@ pub fn run_with(host: Box<dyn Host>, options: Options) -> Result<(), Box<dyn std
     let refresh = if options.refresh_mhz > 0 { options.refresh_mhz } else { 60_000 };
     let output = Output::new(
         "macwl-0".into(),
-        PhysicalProperties { size: (0, 0).into(), subpixel: Subpixel::Unknown, make: "Apple".into(), model: "Mac display".into() },
+        // A physical size of 96 dpi per point (192 at scale 2): what X
+        // clients (through Xwayland's RandR) scale their UI from; Steam's
+        // stayed at 1 with no size given.
+        PhysicalProperties {
+            size: ((w * 254 / (960 * scale)).max(1), (h * 254 / (960 * scale)).max(1)).into(),
+            subpixel: Subpixel::Unknown,
+            make: "Apple".into(),
+            model: "Mac display".into(),
+        },
     );
     let _output_global = output.create_global::<App>(&dh);
     let mode = Mode { size: (w, h).into(), refresh };
@@ -1318,6 +1331,7 @@ pub fn run_with(host: Box<dyn Host>, options: Options) -> Result<(), Box<dyn std
         cursor_shown: None,
         screen: (w / scale, h / scale).into(),
         screen_px: (w, h),
+        output: output.clone(),
         windows: Vec::new(),
         popups: PopupManager::default(),
         layout: Vec::new(),
