@@ -716,7 +716,9 @@ System V semaphores and shared memory, SCM_CREDENTIALS, `/proc/net/tcp`
 and socket identities (the client checks connections with lsof), read-only
 shared memory mapped through a writable twin, and fixes to epoll (a lost
 edge, closed files) and abstract sockets. The library, store and downloads
-work too, and Xwayland fills the shell at its scale. Next: the GPU (glamor), then FEX for x86-64 games (hardware TSO
+work too, and Xwayland fills the shell at its scale. Valve's FEX (installed by Steam)
+runs x86-64 programs, with hardware TSO (ID register reads, `openat2`
+RESOLVE_IN_ROOT, `execveat`). Next: the GPU (glamor), then FEX for x86-64 games (hardware TSO
 is ready for it: `PR_SET_MEM_MODEL`, docs/d3dmetal-proton.md) and arm64
 Proton; games need the Steam Linux Runtime container (namespaces, bind
 mounts) or a way around it.

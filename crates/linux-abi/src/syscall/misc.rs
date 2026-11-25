@@ -270,6 +270,22 @@ pub(super) fn getgroups<M: GuestMemory + ?Sized>(mem: &M, size: u64, list: u64) 
     Ok(n as i64)
 }
 
+/// `personality`: the domain is Linux's (PER_LINUX, 0) and stays so; its
+/// flags (ADDR_NO_RANDOMIZE and the like, the bits above the domain's byte)
+/// are kept and given back, and change nothing here. 0xffffffff asks.
+pub(super) fn personality(p: &Process, persona: u64) -> Result<i64, i64> {
+    const PER_MASK: u32 = 0xff;
+    let old = p.personality.load(Ordering::Relaxed);
+    let persona = persona as u32;
+    if persona != 0xffff_ffff {
+        if persona & PER_MASK != 0 {
+            return Err(errno::EINVAL);
+        }
+        p.personality.store(persona, Ordering::Relaxed);
+    }
+    Ok(old as i64)
+}
+
 /// `prctl`: the options programs commonly use at startup.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prctl<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &M, option: u64, a2: u64, a3: u64, [a4, a5]: [u64; 2]) -> Result<i64, i64> {

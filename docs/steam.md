@@ -167,11 +167,17 @@ memory have no test of their own yet (Steam is the only one so far).
   (non-linear ones can't be exported yet, docs/gpu.md "Real apps"), and the
   client would then use DRI3 with Zink on Venus. steamwebhelper's GPU
   process runs, but with no GPU it composites in software (SwiftShader).
-- **libnm crash**: the first web helper of each start dies in libnm's
-  initialization (a glib memcpy reading unmapped memory, from the network
-  manager integration); the client restarts it and the second one works.
-  libnm alone loads fine, so it depends on the process's state at the time.
-  Unexplained.
+- **libnm crash**: the first web helper of some starts dies in libnm's
+  initialization: `g_quark_from_static_string` compares against a quark
+  string at an address in `steamclient.so`'s range of the web helper, then
+  unmapped. It's timing-dependent (it doesn't happen under `MACWL_STRACE`)
+  and the client restarts the helper, which then works: a race between
+  threads loading and unloading libraries in the guest, which our timing
+  shows. Not chased further.
+- **Sharpness**: the frame reaches the screen 1:1 (3600x2338 at scale 2,
+  checked from a screen capture). Text is drawn by Skia/FreeType, thinner
+  and lighter than Core Text, which can read as softer; Mac-like font
+  settings (no hinting, grayscale) changed no pixel of Steam's text.
 - Smaller gaps seen in the logs: `mremap`, `msync`, `sched_setscheduler`,
   `sched_getattr`, `name_to_handle_at`, `landlock_create_ruleset`, udev
   (Steam polls for USB devices every 3 s), `/proc/<pid>/oom_score_adj`,
@@ -189,10 +195,48 @@ memory have no test of their own yet (Steam is the only one so far).
   runs the game directly in our root), which may be enough for arm64
   games.
 
+## FEX
+
+Valve's FEX (the one Steam installs, `steamapps/common/FEX-Emu`) runs x86-64
+programs under macwl-run, outside Steam for now: with Steam Linux Runtime
+4.0's platform laid out as an x86 root (`steamroot.py mtree`, into
+`$MACWL_STEAM/slr4-root`), `FEX bash -c ...` runs x86-64 bash, `uname -m`
+(`x86_64`), `ls`, `cat`:
+
+```sh
+cd ~/Documents/macwayland-steam
+HOME=$PWD/home MACWL_ENV_LD_LIBRARY_PATH=/usr/lib/macwl-mesa:/usr/lib/aarch64-linux-gnu \
+  MACWL_ENV_FEX_ROOTFS=$PWD/slr4-root MACWL_ENV_FEX_APP_CONFIG_LOCATION=/tmp/fexhome/ \
+  MACWL_ENV_FEX_APP_DATA_LOCATION=/tmp/fexhome/ \
+  macwl-run --root root home/.local/share/Steam/steamapps/common/FEX-Emu/usr/bin/FEX \
+  slr4-root/usr/bin/bash -c 'uname -m'
+```
+
+**FEX turns on hardware TSO**: it asks with `PR_GET_MEM_MODEL` and sets
+`PR_SET_MEM_MODEL(TSO)`, which macwl-run grants (docs/d3dmetal-proton.md,
+"TSO"). What it needed of the runtime:
+- **ID registers read from user mode** (`MRS ID_AA64ISAR0_EL1` and the
+  like): trapped, and emulated as Linux does (`HWCAP_CPUID`), with the
+  CPU's values through Hypervisor.framework and what guests don't get
+  (SVE, SME, MTE, pointer authentication) hidden. Test
+  `id_registers_read_from_user_mode` (`guest/cpuid.c`).
+- `personality` (Linux's domain, its flags kept), `getcpu`.
+- **`openat2`** with `RESOLVE_IN_ROOT` (FEX opens what's in its x86 root
+  so: absolute paths, absolute symlinks and `..` stay inside),
+  `RESOLVE_BENEATH`, `RESOLVE_NO_SYMLINKS`. Test `openat2_resolves_in_root`.
+- **`execveat`** (FEX starts the programs an x86 program execs with it).
+
+Its unknown prctls (0x46455849, 0x63494e50: FEX's own, for kernels with its
+patches; 0x4a, 0x42) answer EINVAL, which it takes. Next for games: Steam
+runs a game through FEX's compatibility layer, which itself calls
+`unshare(CLONE_NEWUSER | CLONE_NEWNS)`, inside pressure-vessel: the
+namespaces under "What's left".
+
 ## Next steps
 
-1. **FEX for x86-64 Linux games.** FEX-Emu under macwl-run, registered as
-   Steam's x86 emulator (as on Asahi). Hardware TSO is there for it: a
+1. **FEX for x86-64 Linux games.** Valve's FEX runs under macwl-run
+   (above); Steam installs it itself as the compatibility layer for x86
+   games. Hardware TSO is there for it: a
    thread that asks with `prctl(PR_SET_MEM_MODEL)` runs with Apple's TSO
    bit (docs/d3dmetal-proton.md, "TSO"; test `tso_memory_model`). FEX
    also wants a 4 KiB page guest (ours) and an x86 rootfs.

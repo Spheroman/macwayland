@@ -123,6 +123,7 @@ impl Process {
         *p.rlimits.get_mut().unwrap() = *self.rlimits.lock().unwrap_or_else(|e| e.into_inner());
         p.dumpable.store(self.dumpable.load(Ordering::Relaxed), Ordering::Relaxed);
         p.no_new_privs.store(self.no_new_privs.load(Ordering::Relaxed), Ordering::Relaxed);
+        p.personality.store(self.personality.load(Ordering::Relaxed), Ordering::Relaxed);
         p.umask.store(self.umask(), Ordering::Relaxed);
         *p.arg_area.get_mut().unwrap() = self.arg_area();
         let mut child = Thread::main(&p);
@@ -452,7 +453,37 @@ fn read_args<M: GuestMemory + ?Sized>(mem: &M, mut addr: u64, total: &mut usize)
 }
 
 pub(super) fn execve<M: GuestMemory + ?Sized>(p: &Process, mem: &M, path: u64, argv: u64, envp: u64) -> Result<Action, i64> {
+    exec_path(p, mem, path_arg(mem, path)?, argv, envp)
+}
+
+/// `execveat(dirfd, path, argv, envp, flags)`: `path` from `dirfd`, or
+/// with AT_EMPTY_PATH and an empty path, the file `dirfd` is open on (FEX
+/// starts the programs its programs exec so).
+pub(super) fn execveat<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd: u64, path: u64, argv: u64, envp: u64, flags: u64) -> Result<Action, i64> {
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+    if flags & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 {
+        return Err(errno::EINVAL);
+    }
     let path = path_arg(mem, path)?;
+    let dir = || -> Result<Vec<u8>, i64> { p.fds.get(dirfd)?.path.clone().ok_or(errno::ENOENT) };
+    let full = if path.is_empty() {
+        if flags & AT_EMPTY_PATH == 0 {
+            return Err(errno::ENOENT);
+        }
+        dir()?
+    } else if path.starts_with(b"/") || dirfd as i64 == crate::abi::at::FDCWD {
+        path
+    } else {
+        let mut d = dir()?;
+        d.push(b'/');
+        d.extend_from_slice(&path);
+        d
+    };
+    exec_path(p, mem, full, argv, envp)
+}
+
+fn exec_path<M: GuestMemory + ?Sized>(p: &Process, mem: &M, path: Vec<u8>, argv: u64, envp: u64) -> Result<Action, i64> {
     let mut total = 0;
     let argv = read_args(mem, argv, &mut total)?;
     let envp = read_args(mem, envp, &mut total)?;

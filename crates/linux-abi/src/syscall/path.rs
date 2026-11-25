@@ -42,14 +42,124 @@ fn write_stat<M: GuestMemory + ?Sized>(mem: &M, buf: u64, st: &libc::stat) -> Re
 }
 
 pub(super) fn openat<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd: u64, path: u64, flags: u64, mode: u64) -> Result<i64, i64> {
+    open_path(p, mem, dirfd, &path_arg(mem, path)?, flags, mode)
+}
+
+/// `openat2(dirfd, path, how, size)`: `openat` with `struct open_how`
+/// (flags, mode, resolve). RESOLVE_IN_ROOT and RESOLVE_BENEATH walk the
+/// path a component at a time, with `..` and symlinks kept inside `dirfd`
+/// (FEX opens what's in its x86 root so); RESOLVE_NO_SYMLINKS refuses
+/// symlinks on the way. RESOLVE_NO_XDEV, NO_MAGICLINKS and CACHED are taken
+/// as asked and change nothing.
+pub(super) fn openat2<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd: u64, path: u64, how: u64, size: u64) -> Result<i64, i64> {
+    const NO_XDEV: u64 = 0x01;
+    const NO_MAGICLINKS: u64 = 0x02;
+    const NO_SYMLINKS: u64 = 0x04;
+    const BENEATH: u64 = 0x08;
+    const IN_ROOT: u64 = 0x10;
+    const CACHED: u64 = 0x20;
+    if size < 24 {
+        return Err(errno::EINVAL);
+    }
+    let [flags, mode, resolve]: [u64; 3] = mem.read_pod(how)?;
+    if resolve & !(NO_XDEV | NO_MAGICLINKS | NO_SYMLINKS | BENEATH | IN_ROOT | CACHED) != 0 || (resolve & BENEATH != 0 && resolve & IN_ROOT != 0) {
+        return Err(errno::EINVAL);
+    }
+    let path = path_arg(mem, path)?;
+    if resolve & (BENEATH | IN_ROOT | NO_SYMLINKS) == 0 {
+        return open_path(p, mem, dirfd, &path, flags, mode);
+    }
+    let walked = walk_within(p, dirfd, &path, flags & o::NOFOLLOW == 0, resolve & IN_ROOT != 0, resolve & BENEATH != 0, resolve & NO_SYMLINKS != 0)?;
+    open_path(p, mem, at::FDCWD as u64, &walked, flags, mode)
+}
+
+/// `path` from `dirfd` as an absolute guest path, walked a component at a
+/// time: `in_root`, `dirfd` is its `/` (absolute paths and symlinks start
+/// there, `..` stops there); `beneath`, leaving it is EXDEV;
+/// `no_symlinks`, a symlink is ELOOP. `follow`: whether a symlink as the
+/// last component is followed.
+fn walk_within(p: &Process, dirfd: u64, path: &[u8], follow: bool, in_root: bool, beneath: bool, no_symlinks: bool) -> Result<Vec<u8>, i64> {
+    let mut root = if dirfd as i64 == at::FDCWD { p.fs.cwd() } else { p.fds.get(dirfd)?.path.clone().ok_or(errno::ENOTDIR)? };
+    while root.len() > 1 && root.ends_with(b"/") {
+        root.pop();
+    }
+    if path.starts_with(b"/") {
+        if beneath {
+            return Err(errno::EXDEV);
+        }
+        if !in_root {
+            root = Vec::new();
+        }
+    }
+    let mut rest: std::collections::VecDeque<Vec<u8>> = path.split(|&b| b == b'/').filter(|c| !c.is_empty()).map(<[u8]>::to_vec).collect();
+    let mut done: Vec<Vec<u8>> = Vec::new();
+    let joined = |done: &[Vec<u8>]| {
+        let mut out = if root.as_slice() == b"/" { Vec::new() } else { root.clone() };
+        for c in done {
+            out.push(b'/');
+            out.extend_from_slice(c);
+        }
+        if out.is_empty() {
+            out.push(b'/');
+        }
+        out
+    };
+    let mut links = 0;
+    while let Some(c) = rest.pop_front() {
+        match c.as_slice() {
+            b"." => continue,
+            b".." => {
+                if done.pop().is_none() && beneath {
+                    return Err(errno::EXDEV);
+                }
+                continue;
+            }
+            _ => {}
+        }
+        done.push(c);
+        if rest.is_empty() && !follow {
+            break;
+        }
+        let here = joined(&done);
+        let Ok(r) = p.fs.resolve(&p.fds, at::FDCWD as u64, &here, false) else { continue };
+        let Target::Host(h) = r.target else { continue };
+        let mut buf = [0u8; 4096];
+        let n = unsafe { libc::readlink(h.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            continue; // not a symlink (or not there: the open says)
+        }
+        if no_symlinks {
+            return Err(errno::ELOOP);
+        }
+        links += 1;
+        if links > 40 {
+            return Err(errno::ELOOP);
+        }
+        done.pop();
+        let target = &buf[..n as usize];
+        if target.starts_with(b"/") {
+            if beneath {
+                return Err(errno::EXDEV);
+            }
+            done.clear();
+        }
+        for part in target.split(|&b| b == b'/').filter(|c| !c.is_empty()).rev() {
+            rest.push_front(part.to_vec());
+        }
+    }
+    Ok(joined(&done))
+}
+
+/// `openat` of `path` (bytes).
+fn open_path<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd: u64, path: &[u8], flags: u64, mode: u64) -> Result<i64, i64> {
     const O_TMPFILE: u64 = 0o20000000;
     if flags & O_TMPFILE != 0 {
         return Err(errno::EOPNOTSUPP);
     }
-    let r = match resolve(p, mem, dirfd, path, flags & o::NOFOLLOW == 0) {
+    let r = match p.fs.resolve(&p.fds, dirfd, path, flags & o::NOFOLLOW == 0) {
         Err(errno::ENOENT) if flags & 3 == 0 => {
             // Perhaps a file the root lacks, along with its directory.
-            let guest = p.fs.absolute(&path_arg(mem, path)?);
+            let guest = p.fs.absolute(path);
             let contents = stand_in(p, &guest).ok_or(errno::ENOENT)?;
             return Ok(p.fds.insert(proc::generated(contents.as_bytes())?.path(guest).cloexec(flags & o::CLOEXEC != 0)));
         }

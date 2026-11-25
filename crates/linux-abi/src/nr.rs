@@ -50,6 +50,10 @@ pub const CLOCK_GETRES: u64 = 114;
 pub const SCHED_GETSCHEDULER: u64 = 120;
 pub const SCHED_GETPARAM: u64 = 121;
 pub const SCHED_GETAFFINITY: u64 = 123;
+pub const PERSONALITY: u64 = 92;
+pub const GETCPU: u64 = 168;
+pub const OPENAT2: u64 = 437;
+pub const EXECVEAT: u64 = 281;
 pub const SCHED_GET_PRIORITY_MAX: u64 = 125;
 pub const SCHED_GET_PRIORITY_MIN: u64 = 126;
 pub const SETPRIORITY: u64 = 140;
@@ -287,6 +291,10 @@ mod tests {
             (SEMCTL, "semctl"),
             (SEMTIMEDOP, "semtimedop"),
             (SEMOP, "semop"),
+            (PERSONALITY, "personality"),
+            (GETCPU, "getcpu"),
+            (OPENAT2, "openat2"),
+            (EXECVEAT, "execveat"),
             (SHMGET, "shmget"),
             (SHMCTL, "shmctl"),
             (SHMAT, "shmat"),

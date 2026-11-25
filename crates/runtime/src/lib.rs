@@ -56,6 +56,8 @@ const EC_IABT_LOWER: u64 = 0x20;
 const EC_DABT_LOWER: u64 = 0x24;
 const EC_SVC64: u64 = 0x15;
 const EC_HVC64: u64 = 0x16;
+/// A trapped MSR, MRS or system instruction.
+const EC_SYS64: u64 = 0x18;
 
 /// Give up on a fault the handler claims to have fixed after this many
 /// identical repeats (a runtime bug, but better a SIGSEGV than a hang).
@@ -401,7 +403,7 @@ fn strace_args(space: &Space, nr: u64, args: &[u64; 6]) -> String {
     use linux_abi::nr;
     let mut out = args.map(|a| format!("{a:#x}")).join(", ");
     let path = match nr {
-        nr::OPENAT | nr::NEWFSTATAT | nr::FACCESSAT | nr::FACCESSAT2 | nr::READLINKAT | nr::STATX | nr::UNLINKAT | nr::MKDIRAT => args[1],
+        nr::OPENAT | nr::OPENAT2 | nr::EXECVEAT | nr::NEWFSTATAT | nr::FACCESSAT | nr::FACCESSAT2 | nr::READLINKAT | nr::STATX | nr::UNLINKAT | nr::MKDIRAT => args[1],
         nr::EXECVE => args[0],
         _ => return out,
     };
@@ -1189,6 +1191,19 @@ fn run_loop<'scope, 'env>(
             continue;
         }
 
+        // A read of the ID registers: emulated, as Linux does for user
+        // programs (FEX and others ask the CPU what it has).
+        if ec == EC_SYS64
+            && let Some((value, rt)) = id_register_read(vcpu, esr)
+        {
+            if rt != 31 {
+                vcpu.set_reg(reg::X0 + rt, value)?;
+            }
+            let elr = vcpu.sys_reg(sys_reg::ELR_EL1)?;
+            vcpu.set_sys_reg(sys_reg::ELR_EL1, elr + 4)?;
+            continue;
+        }
+
         let far = vcpu.sys_reg(sys_reg::FAR_EL1)?;
         let pc = vcpu.sys_reg(sys_reg::ELR_EL1)?;
         if (ec == EC_DABT_LOWER || ec == EC_IABT_LOWER) && is_translation_or_permission_fault(esr) {
@@ -1554,6 +1569,46 @@ fn report_fault(vcpu: &Vcpu, space: &Space, process: &Process, thread: &Thread, 
         }
         fp = next;
     }
+}
+
+/// What a user program reading an ID register (an `MRS` of op0 3, op1 0,
+/// CRn 0, trapped: ESR `esr`) gets, and the register it goes in: Linux's
+/// emulation (`HWCAP_CPUID`). The CPU's own values through
+/// Hypervisor.framework, with what the runtime doesn't give guests hidden
+/// (SVE, SME, MTE, pointer authentication, RAS, AMU and the like: their
+/// fields 0, as on a CPU without them); MPIDR_EL1 as Linux shows it, and
+/// the rest of the ID space 0. None for any other trapped instruction.
+fn id_register_read(vcpu: &Vcpu, esr: u64) -> Option<(u64, u32)> {
+    let iss = esr & 0x1ff_ffff;
+    let (op0, op2, op1, crn, rt, crm, read) = ((iss >> 20) & 3, (iss >> 17) & 7, (iss >> 14) & 7, (iss >> 10) & 0xf, ((iss >> 5) & 0x1f) as u32, (iss >> 1) & 0xf, iss & 1 == 1);
+    if !read || op0 != 3 || op1 != 0 || crn != 0 {
+        return None;
+    }
+    // The fields (4 bits each, by their lowest bit) a user may see.
+    let keep = |value: u64, fields: &[u32]| fields.iter().fold(0u64, |acc, &f| acc | (value & (0xf << f)));
+    let hv_reg = (op0 << 14 | op1 << 11 | crn << 7 | crm << 3 | op2) as u16;
+    let cpu = || vcpu.sys_reg(hv_reg).unwrap_or(0);
+    let value = match (crm, op2) {
+        (0, 0) => cpu(),             // MIDR_EL1
+        (0, 5) => 0x8000_0000,       // MPIDR_EL1: Linux's
+        (0, 6) => 0,                 // REVIDR_EL1
+        // ID_AA64PFR0_EL1: EL0, EL1 (AArch64 only), FP, AdvSIMD, CSV2, CSV3, DIT.
+        (4, 0) => keep(cpu(), &[16, 20, 56, 60, 48]) | 0x11,
+        // ID_AA64PFR1_EL1: BT, SSBS (no MTE, no SME).
+        (4, 1) => keep(cpu(), &[0, 4]),
+        // ID_AA64DFR0_EL1: the Armv8 debug architecture, as Linux shows it.
+        (5, 0) => 0x6,
+        // ID_AA64ISAR0_EL1: all its fields are instructions EL0 may use.
+        (6, 0) => cpu(),
+        // ID_AA64ISAR1_EL1, without pointer authentication (APA, API, GPA, GPI).
+        (6, 1) => cpu() & !(0xff << 4 | 0xff << 24),
+        // ID_AA64ISAR2_EL1, without pointer authentication (GPA3, APA3).
+        (6, 2) => cpu() & !(0xff << 8),
+        // ID_AA64MMFR2_EL1: AT (unaligned atomics, LSE2) alone.
+        (7, 2) => keep(cpu(), &[32]),
+        _ => 0,
+    };
+    Some((value, rt))
 }
 
 /// The signal for an exception the guest can't continue past.

@@ -875,6 +875,18 @@ fn tso_memory_model() {
     assert_eq!(code, Some(2), "MACWL_TSO=0: no TSO to ask for: {err}");
 }
 
+/// User reads of the ID registers, emulated as Linux does (HWCAP_CPUID):
+/// FEX asks the CPU what it has so. See guest/cpuid.c.
+#[test]
+#[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
+fn id_registers_read_from_user_mode() {
+    let path = format!("{}/../../target/guest/cpuid", env!("CARGO_MANIFEST_DIR"));
+    let path = std::fs::canonicalize(path).expect("run scripts/build-guest.sh first");
+    let out = macwl_run().arg(&path).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "cpuid ok\n", "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success());
+}
+
 /// Live (not zombie) processes running the executable at `path`.
 fn live_processes_of(path: &std::path::Path) -> Vec<i32> {
     let mut pids = vec![0i32; 1 << 16];

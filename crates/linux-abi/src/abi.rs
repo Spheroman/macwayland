@@ -350,6 +350,9 @@ pub mod auxv {
     /// arm64 `AT_HWCAP` bits (asm/hwcap.h).
     pub const HWCAP_FP: u64 = 1 << 0;
     pub const HWCAP_ASIMD: u64 = 1 << 1;
+    /// User reads of the ID registers are emulated (the core's `MRS`
+    /// emulation).
+    pub const HWCAP_CPUID: u64 = 1 << 11;
 }
 
 /// View a plain-old-data struct as bytes for copying into guest memory.

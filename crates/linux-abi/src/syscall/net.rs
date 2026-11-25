@@ -53,14 +53,32 @@ pub(super) fn socket(p: &Process, domain: u64, ty: u64, proto: u64) -> Result<i6
     }
     // SOCK_STREAM, SOCK_DGRAM, SOCK_RAW and SOCK_SEQPACKET match Darwin's.
     let fd = ok(unsafe { libc::socket(host_domain(domain)?, (ty & SOCK_TYPE_MASK) as i32, proto as i32) } as i64)?;
+    made(&[fd as i32], false);
     install(p, unsafe { OwnedFd::from_raw_fd(fd as i32) }, ty)
+}
+
+/// New host sockets (SOCK_SEQPACKET ones or not): what a closed socket
+/// with the same identity left (the kernel reuses them) is forgotten.
+fn made(hosts: &[i32], seqpacket: bool) {
+    let ids: Vec<u64> = hosts.iter().filter_map(|&h| inode(h)).collect();
+    {
+        let mut known = SEQPACKET.lock().unwrap_or_else(|e| e.into_inner());
+        known.retain(|id| !ids.contains(id));
+        if seqpacket {
+            known.extend(&ids);
+        }
+    }
+    let mut c = creds::lock();
+    for &id in &ids {
+        c.forget(id);
+    }
 }
 
 /// SOCK_SEQPACKET (macOS has no Unix seqpacket sockets).
 const SOCK_SEQPACKET: u64 = 5;
 
 /// The SOCK_SEQPACKET sockets this process made (as host datagram sockets),
-/// by inode, so as to say what they are. Passed to another process, they're
+/// by identity (`inode`), so as to say what they are. Passed to another process, they're
 /// datagram sockets there, which is the same but for `SO_TYPE` and the
 /// error a send to a closed peer gives.
 static SEQPACKET: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
@@ -180,7 +198,8 @@ fn host_unix_dgram(host: i32) -> bool {
 
 /// Whether guest fd `fd` is a SOCK_SEQPACKET socket this process made.
 pub(super) fn is_seqpacket(p: &Process, fd: u64) -> bool {
-    let Some(ino) = p.fds.host(fd).ok().and_then(inode) else { return false };
+    let Ok(host) = p.fds.host(fd) else { return false };
+    let Some(ino) = inode(host).filter(|_| host_unix_dgram(host)) else { return false };
     SEQPACKET.lock().unwrap_or_else(|e| e.into_inner()).contains(&ino)
 }
 
@@ -217,9 +236,8 @@ pub(super) fn socketpair<M: GuestMemory + ?Sized>(p: &Process, mem: &M, domain: 
     let host_ty = if seqpacket { libc::SOCK_DGRAM } else { (ty & SOCK_TYPE_MASK) as i32 };
     let mut host = [0; 2];
     ok(unsafe { libc::socketpair(libc::AF_UNIX, host_ty, proto as i32, host.as_mut_ptr()) } as i64)?;
+    made(&host, seqpacket);
     if seqpacket {
-        let mut known = SEQPACKET.lock().unwrap_or_else(|e| e.into_inner());
-        known.extend(host.iter().filter_map(|&h| inode(h)));
         // Linux's default buffers. macOS's (2 KiB) also cap a datagram's
         // size, and Firefox's fork server sends far bigger messages.
         for h in host {
@@ -228,12 +246,6 @@ pub(super) fn socketpair<M: GuestMemory + ?Sized>(p: &Process, mem: &M, domain: 
                 libc::setsockopt(h, libc::SOL_SOCKET, libc::SO_SNDBUF, (&snd as *const i32).cast(), 4);
                 libc::setsockopt(h, libc::SOL_SOCKET, libc::SO_RCVBUF, (&rcv as *const i32).cast(), 4);
             }
-        }
-    }
-    if host_ty == libc::SOCK_DGRAM {
-        let mut c = creds::lock();
-        for end in host.iter().filter_map(|&h| inode(h)) {
-            c.forget(end);
         }
     }
     let owned = host.map(|h| unsafe { OwnedFd::from_raw_fd(h) });
@@ -516,6 +528,7 @@ pub(super) fn accept4<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M,
     let mut len = buf.len() as u32;
     block::ready(p, t, &p.fds.get(fd)?, libc::POLLIN)?;
     let host = ok(unsafe { libc::accept(p.fds.host(fd)?, buf.as_mut_ptr().cast(), &mut len) } as i64)? as i32;
+    made(&[host], false);
     let n = install(p, unsafe { OwnedFd::from_raw_fd(host) }, flags)?;
     let guest = addr_to_guest(p, &buf[..len as usize]);
     if let Err(e) = put_addr(mem, addr, len_ptr, &guest) {

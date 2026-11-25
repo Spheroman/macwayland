@@ -1587,6 +1587,51 @@ fn proc_net_tcp_lists_sockets() {
     assert_eq!(connected.split_whitespace().nth(3), Some("01"));
 }
 
+/// openat2 with RESOLVE_IN_ROOT: absolute paths, absolute symlinks and
+/// `..` stay inside the directory (FEX opens what's in its x86 root so);
+/// RESOLVE_BENEATH refuses leaving it, RESOLVE_NO_SYMLINKS symlinks.
+#[test]
+fn openat2_resolves_in_root() {
+    let mut t = T::new();
+    let root = t.root().to_path_buf();
+    std::fs::create_dir_all(root.join("x/lib")).unwrap();
+    std::fs::write(root.join("x/lib/libc.so.6"), b"x86").unwrap();
+    std::fs::write(root.join("lib-outside"), b"outside").unwrap();
+    std::os::unix::fs::symlink("/lib/libc.so.6", root.join("x/libc-link")).unwrap();
+    let dir = t.open("/x", O_RDONLY | 0o200000 /* O_DIRECTORY */);
+    let how = |t: &mut T, resolve: u64| t.put(&[&0u64.to_le_bytes()[..], &0u64.to_le_bytes(), &resolve.to_le_bytes()].concat());
+    const IN_ROOT: u64 = 0x10;
+    const BENEATH: u64 = 0x08;
+    const NO_SYMLINKS: u64 = 0x04;
+    let h = how(&mut t, IN_ROOT);
+    for path in ["/lib/libc.so.6", "libc-link", "../../lib/libc.so.6"] {
+        let p = t.s(path);
+        let fd = t.ok(nr::OPENAT2, &[dir, p, h, 24]);
+        assert_eq!(t.read_n(fd, 16), b"x86", "{path}");
+    }
+    let h = how(&mut t, BENEATH);
+    let p = t.s("../lib-outside");
+    assert_eq!(t.call(nr::OPENAT2, &[dir, p, h, 24]), -errno::EXDEV);
+    let h = how(&mut t, NO_SYMLINKS);
+    let p = t.s("libc-link");
+    assert_eq!(t.call(nr::OPENAT2, &[dir, p, h, 24]), -errno::ELOOP);
+    assert_eq!(t.call(nr::OPENAT2, &[dir, p, h, 16]), -errno::EINVAL, "too small an open_how");
+}
+
+/// personality: Linux's domain, its flags kept; getcpu: CPU 0, node 0.
+#[test]
+fn personality_and_getcpu() {
+    let mut t = T::new();
+    const ADDR_NO_RANDOMIZE: u64 = 0x0040000;
+    assert_eq!(t.ok(nr::PERSONALITY, &[0xffff_ffff]), 0);
+    assert_eq!(t.ok(nr::PERSONALITY, &[ADDR_NO_RANDOMIZE]), 0);
+    assert_eq!(t.ok(nr::PERSONALITY, &[0xffff_ffff]), ADDR_NO_RANDOMIZE);
+    assert_eq!(t.call(nr::PERSONALITY, &[8 /* PER_BSD */]), -errno::EINVAL);
+    let (cpu, node) = (t.put(&7u32.to_le_bytes()), t.put(&7u32.to_le_bytes()));
+    t.ok(nr::GETCPU, &[cpu, node, 0]);
+    assert_eq!((t.u32_at(cpu), t.u32_at(node)), (0, 0));
+}
+
 #[test]
 fn machine_info_in_proc_and_etc() {
     let mut t = T::new();

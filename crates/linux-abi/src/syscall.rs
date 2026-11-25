@@ -89,6 +89,8 @@ pub struct Process {
     /// `prctl` flags.
     dumpable: AtomicBool,
     no_new_privs: AtomicBool,
+    /// `personality`'s flags (the domain is always PER_LINUX).
+    personality: std::sync::atomic::AtomicU32,
     /// Its private futexes' number, in the futex table's keys.
     futexes: futex::Futexes,
     /// Its System V semaphore adjustments (`SEM_UNDO`), undone when it ends.
@@ -246,6 +248,7 @@ impl Process {
             rlimits: Mutex::new(misc::default_rlimits()),
             dumpable: AtomicBool::new(true),
             no_new_privs: AtomicBool::new(false),
+            personality: std::sync::atomic::AtomicU32::new(0),
             futexes: futex::Futexes::default(),
             sem_undo: sem::Undo::default(),
             sysv_shm: sysvshm::Attached::default(),
@@ -617,6 +620,10 @@ fn dispatch_call<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &M, 
             Ok(action) => return action,
             Err(e) => Err(e),
         },
+        nr::EXECVEAT => match process::execveat(p, mem, a0, a1, a2, a3, a4) {
+            Ok(action) => return action,
+            Err(e) => Err(e),
+        },
         nr::WAIT4 => process::wait4(p, t, mem, a0 as i32 as i64 as u64, a1, a2, a3),
         nr::WAITID => process::waitid(p, t, mem, a0, a1, a2, a3, a4),
         // Advice only.
@@ -656,6 +663,9 @@ fn dispatch_call<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &M, 
         nr::GETRUSAGE => misc::getrusage(p, mem, a0, a1),
         nr::SYSINFO => misc::sysinfo(mem, a0),
         nr::SCHED_GETAFFINITY => misc::sched_getaffinity(mem, a1, a2),
+        nr::PERSONALITY => misc::personality(p, a0),
+        // Which CPU: the first, of the one node (as get_mempolicy says).
+        nr::GETCPU => [a0, a1].iter().filter(|&&at| at != 0).try_for_each(|&at| mem.write_pod(at, &0u32).map_err(i64::from)).map(|()| 0),
         // macOS has no CPU affinity: accept any mask, as if the scheduler
         // honoured it.
         nr::SCHED_SETAFFINITY => Ok(0),
@@ -743,6 +753,7 @@ fn dispatch_call<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &M, 
         nr::MEMFD_CREATE => io::memfd_create(p, mem, a0, a1),
 
         nr::OPENAT => path::openat(p, mem, a0, a1, a2, a3),
+        nr::OPENAT2 => path::openat2(p, mem, a0, a1, a2, a3),
         nr::GETDENTS64 => path::getdents64(p, mem, a0, a1, a2),
         nr::NEWFSTATAT => path::fstatat(p, mem, a0, a1, a2, a3),
         nr::STATX => path::statx(p, mem, a0, a1, a2, a3, a4),

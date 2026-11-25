@@ -237,7 +237,7 @@ pub fn build_stack(
         (auxv::EUID, unsafe { libc::geteuid() } as u64),
         (auxv::GID, unsafe { libc::getgid() } as u64),
         (auxv::EGID, unsafe { libc::getegid() } as u64),
-        (auxv::HWCAP, auxv::HWCAP_FP | auxv::HWCAP_ASIMD),
+        (auxv::HWCAP, auxv::HWCAP_FP | auxv::HWCAP_ASIMD | auxv::HWCAP_CPUID),
         (auxv::CLKTCK, 100),
         (auxv::SECURE, 0),
         (auxv::RANDOM, random_ptr),
