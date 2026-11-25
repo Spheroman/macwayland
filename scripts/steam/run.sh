@@ -7,6 +7,9 @@
 # STEAM_HEADLESS=DIR runs it against the headless compositor instead
 # (frames dumped in DIR, which must be short: the Wayland socket's path must
 # fit sun_path), and STEAM_SECONDS=N stops it after N seconds.
+# STEAM_GPU=1 gives the guest the GPU (Venus, docs/gpu.md: gpu/build.sh
+# builds the Mac side first), STEAM_RELEASE=1 a release macwl-run (a debug
+# one is several times slower in system-call-heavy code, as games are).
 # Run it under `caffeinate -d` when unattended (docs/steam.md).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -15,9 +18,14 @@ S=${MACWL_STEAM:-$HOME/Documents/macwayland-steam}
 [ -x "$S/home/bin/steam-guest.sh" ] || { echo "run scripts/steam/setup.sh first" >&2; exit 1; }
 cd "$root"
 if [ -n "${STEAM_HEADLESS:-}" ]; then compositor=macwl-compositor; else compositor=macwl-shell; fi
-cargo build -q -p macwl-runtime
+if [ -n "${STEAM_RELEASE:-}" ]; then profile=release; else profile=debug; fi
+cargo build -q --profile $([ $profile = debug ] && echo dev || echo release) -p macwl-runtime
 cargo build -q --release -p $compositor
-scripts/sign-hv.sh target/debug/macwl-run >/dev/null 2>&1
+scripts/sign-hv.sh target/$profile/macwl-run >/dev/null 2>&1
+if [ -n "${STEAM_GPU:-}" ]; then
+    gpu_env=$(gpu/build.sh)
+    eval "$gpu_env"
+fi
 
 dir=${STEAM_HEADLESS:-/tmp/macwl-steam-$(id -u)}
 rm -rf "$dir"
@@ -46,7 +54,7 @@ else
     export MACWL_ENV_STEAM_SCALE=${STEAM_SCALE:-2}
 fi
 cd "$S/home"
-"$root/target/debug/macwl-run" --root "$S/root" /bin/bash "$S/home/bin/steam-guest.sh" "$@" > "$dir/steam.out" 2> "$dir/steam.err" &
+"$root/target/$profile/macwl-run" --root "$S/root" /bin/bash "$S/home/bin/steam-guest.sh" "$@" > "$dir/steam.out" 2> "$dir/steam.err" &
 app=$!
 trap 'kill $app $shell 2>/dev/null' EXIT
 if [ -n "${STEAM_SECONDS:-}" ]; then

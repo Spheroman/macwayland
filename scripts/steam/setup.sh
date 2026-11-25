@@ -86,14 +86,17 @@ if [ ! -e "$steam/steam.sh" ]; then
     ln -sfn "$steam" "$S/home/.steam/root"
 fi
 ln -sfn "$python/bin/python3" "$S/root/usr/bin/python3"
-# A Vulkan driver for arm64 programs: Mesa's lavapipe (software), whose ICD
-# pressure-vessel finds in the provider (the root) and brings into the
-# container, for arm64 Proton's DXVK and VKD3D-Proton.
+# Vulkan drivers for arm64 programs, whose ICDs pressure-vessel finds in the
+# provider (the root) and brings into the container, for arm64 Proton's
+# DXVK and VKD3D-Proton: Mesa's Venus (the GPU, when run.sh is given
+# STEAM_GPU=1; docs/gpu.md) and lavapipe (software, for without).
 if [ -d "$S/root/usr/lib/macwl-mesa" ]; then
     mkdir -p "$S/root/usr/share/vulkan/icd.d"
-    ln -sfn "$mesa/lib/libvulkan_lvp.so" "$S/root/usr/lib/aarch64-linux-gnu/libvulkan_lvp.so"
-    sed 's|"library_path": "[^"]*/|"library_path": "/usr/lib/aarch64-linux-gnu/|' "$mesa/share/vulkan/icd.d/lvp_icd.aarch64.json" > "$S/root/usr/share/vulkan/icd.d/lvp_icd.aarch64.json"
-    py closure "$S/root/usr/lib/macwl-mesa" "$mesa/lib/libvulkan_lvp.so"
+    for icd in virtio lvp; do
+        ln -sfn "$mesa/lib/libvulkan_$icd.so" "$S/root/usr/lib/aarch64-linux-gnu/libvulkan_$icd.so"
+        sed 's|"library_path": "[^"]*/|"library_path": "/usr/lib/aarch64-linux-gnu/|' "$mesa/share/vulkan/icd.d/${icd}_icd.aarch64.json" > "$S/root/usr/share/vulkan/icd.d/${icd}_icd.aarch64.json"
+        py closure "$S/root/usr/lib/macwl-mesa" "$mesa/lib/libvulkan_$icd.so"
+    done
 fi
 # The library cache: nixpkgs' Mesa's newer dependencies first, then the
 # runtime's (ldconfig keeps the first of a name).
