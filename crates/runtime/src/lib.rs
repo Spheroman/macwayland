@@ -1329,7 +1329,9 @@ fn system_call<'scope, 'env>(
     let strace = strace_on();
         let may_block = may_block(nr);
         if may_block && sample::on() {
-            sample::enter(process.pid, thread.tid, || format!("{}({}){}", linux_abi::nr::name(nr), strace_args(space, nr, &args), poll_files(space, process, nr, &args)));
+            // A futex wait (FUTEX_WAIT, FUTEX_WAIT_BITSET): its word.
+            let word = (nr == linux_abi::nr::FUTEX && matches!(args[1] & 0x7f, 0 | 9)).then(|| (proc.space(), args[0], args[2] as u32));
+            sample::enter(process.pid, thread.tid, || format!("{}({}){}", linux_abi::nr::name(nr), strace_args(space, nr, &args), poll_files(space, process, nr, &args)), word);
         }
         // A call that may block is logged as it's made too: one that never
         // returns would never be seen.

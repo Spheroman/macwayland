@@ -19,16 +19,27 @@ pub const EVERY: Duration = Duration::from_secs(1);
 /// How long a call blocks before it's listed, and how often the list is.
 const BLOCKED: Duration = Duration::from_secs(10);
 
-/// The calls that may block under way, by thread: (pid, the call, since).
-fn calls() -> std::sync::MutexGuard<'static, HashMap<i64, (i64, String, Instant)>> {
-    static CALLS: OnceLock<Mutex<HashMap<i64, (i64, String, Instant)>>> = OnceLock::new();
+/// A blocked call under way: its process, what it is, since when, and for
+/// a futex wait, the word to look at again as it's listed (whether it
+/// still holds what the wait expected).
+struct Call {
+    pid: i64,
+    call: String,
+    since: Instant,
+    word: Option<(std::sync::Arc<crate::memory::Space>, u64, u32)>,
+}
+
+/// The calls that may block under way, by thread.
+fn calls() -> std::sync::MutexGuard<'static, HashMap<i64, Call>> {
+    static CALLS: OnceLock<Mutex<HashMap<i64, Call>>> = OnceLock::new();
     CALLS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Thread `tid` of process `pid` makes a call that may block (`call`
-/// describes it). Made again after it parked, it keeps its start.
-pub fn enter(pid: i64, tid: i64, call: impl FnOnce() -> String) {
-    calls().entry(tid).or_insert_with(|| (pid, call(), Instant::now()));
+/// describes it; `word`, a futex wait's address and expected value).
+/// Made again after it parked, it keeps its start.
+pub fn enter(pid: i64, tid: i64, call: impl FnOnce() -> String, word: Option<(std::sync::Arc<crate::memory::Space>, u64, u32)>) {
+    calls().entry(tid).or_insert_with(|| Call { pid, call: call(), since: Instant::now(), word });
 }
 
 /// Thread `tid`'s call returned.
@@ -37,10 +48,26 @@ pub fn leave(tid: i64) {
 }
 
 fn list_blocked() {
-    let mut blocked: Vec<_> = calls().iter().filter(|(_, (_, _, since))| since.elapsed() >= BLOCKED).map(|(&tid, (pid, call, since))| (*pid, tid, call.clone(), since.elapsed().as_secs())).collect();
+    let mut blocked: Vec<_> = calls()
+        .iter()
+        .filter(|(_, c)| c.since.elapsed() >= BLOCKED)
+        .map(|(&tid, c)| {
+            // A futex word that no longer holds what its waiter expected
+            // was changed: a wake should have come (or is on its way).
+            let word = c.word.as_ref().map_or(String::new(), |(space, addr, expected)| {
+                let mut b = [0u8; 4];
+                match linux_abi::GuestMemory::read(&**space, *addr, &mut b) {
+                    Ok(()) if u32::from_le_bytes(b) != *expected => format!(", word now {:#x} (CHANGED)", u32::from_le_bytes(b)),
+                    Ok(()) => String::new(),
+                    Err(_) => ", word unreadable".into(),
+                }
+            });
+            (c.pid, tid, c.call.clone(), c.since.elapsed().as_secs(), word)
+        })
+        .collect();
     blocked.sort();
-    for (pid, tid, call, secs) in blocked {
-        eprintln!("macwl-run: sample pid {pid} tid {tid}: in {call} for {secs} s");
+    for (pid, tid, call, secs, word) in blocked {
+        eprintln!("macwl-run: sample pid {pid} tid {tid}: in {call} for {secs} s{word}");
     }
 }
 
