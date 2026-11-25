@@ -21,7 +21,7 @@ use crate::{
     hostinfo,
     memory::GuestMemory,
     shm,
-    syscall::{last_errno, ProcStatus, Process},
+    syscall::{last_errno, ns, ProcStatus, Process},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +52,11 @@ enum Of {
     Comm,
     Mounts,
     MountInfo,
+    /// `ns/`, and a link in it.
+    NsDir,
+    Ns(ns::Kind),
+    /// `uid_map` and the others [`ns`] answers for.
+    NsFile(ns::PidFile),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +73,8 @@ enum Generated {
     NetTcp(bool),
     /// Other `/proc/net` tables: their header only.
     NetEmpty(&'static str),
+    /// `/proc/sys` files of user namespaces.
+    Sys(ns::SysFile),
 }
 
 /// The files of a process's directory (and of a thread's, under `task/`).
@@ -200,6 +207,11 @@ fn parse(p: &Process, mem: &dyn GuestMemory, rest: &[u8]) -> Result<Node, i64> {
     if parts == [b"sys" as &[u8], b"kernel", b"pid_max"] {
         return Ok(Node::Info(Generated::PidMax));
     }
+    if let [b"sys", sys @ ..] = parts.as_slice()
+        && let Some(file) = ns::sys_file(sys)
+    {
+        return Ok(Node::Info(Generated::Sys(file)));
+    }
     let (pid, mut tid) = match who {
         b"self" => (p.pid, None),
         // The calling thread isn't known here: the main one's.
@@ -236,7 +248,14 @@ fn parse(p: &Process, mem: &dyn GuestMemory, rest: &[u8]) -> Result<Node, i64> {
                 .ok_or(errno::ENOENT)?;
             Of::Fd(n)
         }
-        [name] => PID_FILES.iter().find(|(n, _)| n == name).map(|&(_, of)| of).ok_or(errno::ENOENT)?,
+        [b"ns"] => Of::NsDir,
+        [b"ns", name] => Of::Ns(ns::Kind::named(name).ok_or(errno::ENOENT)?),
+        [name] => PID_FILES
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|&(_, of)| of)
+            .or_else(|| ns::PID_FILES.iter().find(|(n, _)| n == name).map(|&(_, f)| Of::NsFile(f)))
+            .ok_or(errno::ENOENT)?,
         _ => return Err(errno::ENOENT),
     };
     // A zombie has its table entry and nothing else.
@@ -290,6 +309,9 @@ pub(crate) fn readlink(p: &Process, mem: &dyn GuestMemory, rest: &[u8]) -> Resul
     match parse(p, mem, rest)? {
         Node::Pid { pid, what: Of::Exe, .. } => with(p, mem, pid, |q, _| q.exe()).or_else(|_| remote(p, pid).map(|r| r.exe))?.pipe_nonempty(),
         Node::Pid { pid, what: Of::Cwd, .. } => with(p, mem, pid, |q, _| q.fs.cwd()).or_else(|_| remote(p, pid).map(|r| r.cwd)),
+        // Another host's process: as the reader's own (a session's
+        // processes are in one set of namespaces, as a rule).
+        Node::Pid { pid, what: Of::Ns(kind), .. } => Ok(with(p, mem, pid, |q, _| ns::ns_link(q, kind)).unwrap_or_else(|_| ns::ns_link(p, kind))),
         Node::Pid { pid, what: Of::Fd(n), .. } => match with(p, mem, pid, |q, _| fd_link(q, n)) {
             Ok(link) => link,
             Err(_) => remote_fd(p, pid, n),
@@ -325,7 +347,7 @@ pub(crate) fn stat(p: &Process, mem: &dyn GuestMemory, rest: &[u8], follow: bool
     if !follow {
         let parts: Vec<&[u8]> = rest.split(|&b| b == b'/').filter(|c| !c.is_empty()).collect();
         let link = matches!(parts.as_slice(), [b"self"] | [b"thread-self"])
-            || matches!(parse(p, mem, rest)?, Node::Pid { what: Of::Exe | Of::Cwd | Of::Fd(_), .. });
+            || matches!(parse(p, mem, rest)?, Node::Pid { what: Of::Exe | Of::Cwd | Of::Fd(_) | Of::Ns(_), .. });
         if link {
             st.st_mode = libc::S_IFLNK | 0o777;
             st.st_nlink = 1;
@@ -344,7 +366,8 @@ pub(crate) fn stat(p: &Process, mem: &dyn GuestMemory, rest: &[u8], follow: bool
             dir(&mut st);
             return Ok(st);
         }
-        Node::Pid { pid, tid, what: what @ (Of::Dir | Of::FdDir | Of::TaskDir) } => {
+        Node::Pid { pid, what: Of::Ns(kind), .. } => return Ok(with(p, mem, pid, |q, _| ns::ns_stat(q, kind)).unwrap_or_else(|_| ns::ns_stat(p, kind))),
+        Node::Pid { pid, tid, what: what @ (Of::Dir | Of::FdDir | Of::TaskDir | Of::NsDir) } => {
             dir(&mut st);
             // A task directory links to each thread's: 2 + threads, which is
             // how Chromium tells it's single-threaded (3) before it forks a
@@ -434,6 +457,11 @@ pub(crate) fn open(p: &Process, mem: &dyn GuestMemory, rest: &[u8]) -> Result<Fd
             names.extend(pids.into_iter().map(|pid| (pid.to_string().into_bytes(), libc::DT_DIR)));
             return dir(listing(names));
         }
+        Node::Info(Generated::Sys(f)) => {
+            let mut entry = file(ns::sys_contents(p, f))?;
+            entry.read_only = !ns::sys_writable(f);
+            return Ok(entry);
+        }
         Node::Info(info) => {
             let contents = match info {
                 Generated::CpuInfo => hostinfo::cpuinfo(),
@@ -446,6 +474,7 @@ pub(crate) fn open(p: &Process, mem: &dyn GuestMemory, rest: &[u8]) -> Result<Fd
                 Generated::PidMax => "4194304\n".into(),
                 Generated::NetTcp(v6) => net_tcp(p, mem, v6),
                 Generated::NetEmpty(header) => header.into(),
+                Generated::Sys(_) => unreachable!(),
             };
             return file(contents.into_bytes());
         }
@@ -455,7 +484,9 @@ pub(crate) fn open(p: &Process, mem: &dyn GuestMemory, rest: &[u8]) -> Result<Fd
     match what {
         Of::Dir => {
             let mut names: Vec<(Vec<u8>, u8)> = PID_FILES.iter().map(|(n, _)| (n.to_vec(), if matches!(*n, b"exe" | b"cwd") { libc::DT_LNK } else { libc::DT_REG })).collect();
+            names.extend(ns::PID_FILES.iter().map(|(n, _)| (n.to_vec(), libc::DT_REG)));
             names.push((b"fd".to_vec(), libc::DT_DIR));
+            names.push((b"ns".to_vec(), libc::DT_DIR));
             if tid.is_none() {
                 names.push((b"task".to_vec(), libc::DT_DIR));
             }
@@ -483,6 +514,18 @@ pub(crate) fn open(p: &Process, mem: &dyn GuestMemory, rest: &[u8]) -> Result<Fd
         })
         // Another host's: its file reopened by path, if it has one.
         .or_else(|_| remote_fd(p, pid, n).map(|link| if link.starts_with(b"/") { open_host(p, &link) } else { Err(errno::ENXIO) }))?,
+        Of::NsDir => dir(listing(ns::Kind::names().map(|n| (n.to_vec(), libc::DT_LNK)))),
+        // A namespace, opened: a file standing in for it (`setns` says
+        // EINVAL to it).
+        Of::Ns(_) => file(Vec::new()),
+        // Writable (see `ns::proc_write`), so named by the pid.
+        Of::NsFile(f) => {
+            let contents = with(p, mem, pid, |q, _| ns::pid_file(p, q, f)).unwrap_or_else(|_| ns::pid_file(p, p, f));
+            let name = ns::PID_FILES.iter().find(|&&(_, g)| g == f).map_or(&b""[..], |(n, _)| n);
+            let mut entry = generated(&contents)?.path([format!("/proc/{pid}/").as_bytes(), name].concat());
+            entry.read_only = false;
+            Ok(entry)
+        }
         Of::Maps => file(with(p, mem, pid, |q, m| maps(q, m)).or_else(|_| remote(p, pid).map(|r| r.maps))?),
         Of::Mounts => file(with(p, mem, pid, |q, _| mounts(q, false).into_bytes()).or_else(|_| remote(p, pid).map(|r| r.mounts))?),
         Of::MountInfo => file(with(p, mem, pid, |q, _| mounts(q, true).into_bytes()).or_else(|_| remote(p, pid).map(|r| r.mountinfo))?),
@@ -612,18 +655,19 @@ fn pid_status(p: &Process, mem: &dyn GuestMemory, pid: i64, tid: i64, s: &ProcSt
         b'Z' => "Z (zombie)",
         _ => "S (sleeping)",
     };
-    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    // Ids as the reader's user namespace sees them, and capabilities.
+    let ([ru, eu, su, fu], [rg, eg, sg, fg], [ci, cp, ce, cb, ca]) = with(p, mem, pid, |q, _| ns::status_of(p, Some(q))).unwrap_or_else(|_| ns::status_of(p, None));
     let (vsize, rss, umask, fds) = with(p, mem, pid, |q, m| (vsize(m), m.resident_pages(), q.umask(), q.fds.numbers().len())).unwrap_or((0, s.rss_pages, 0, 0));
     let (blocked, ignored, caught) = with(p, mem, pid, |q, _| q.signal_masks()).unwrap_or_default();
     let kb = |b: u64| b / 1024;
     format!(
         "Name:\t{comm}\nUmask:\t{umask:04o}\nState:\t{state}\nTgid:\t{pid}\nNgid:\t0\nPid:\t{tid}\nPPid:\t{}\nTracerPid:\t0\n\
-         Uid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{gid}\t{gid}\t{gid}\t{gid}\nFDSize:\t{}\nGroups:\t\nNStgid:\t{pid}\nNSpid:\t{tid}\n\
+         Uid:\t{ru}\t{eu}\t{su}\t{fu}\nGid:\t{rg}\t{eg}\t{sg}\t{fg}\nFDSize:\t{}\nGroups:\t\nNStgid:\t{pid}\nNSpid:\t{tid}\n\
          NSpgid:\t{}\nNSsid:\t{}\nVmPeak:\t{:>8} kB\nVmSize:\t{:>8} kB\nVmLck:\t       0 kB\nVmPin:\t       0 kB\nVmHWM:\t{:>8} kB\n\
          VmRSS:\t{:>8} kB\nRssAnon:\t{:>8} kB\nRssFile:\t       0 kB\nRssShmem:\t       0 kB\nThreads:\t{}\nSigQ:\t0/0\n\
          SigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\nSigBlk:\t{blocked:016x}\nSigIgn:\t{ignored:016x}\nSigCgt:\t{caught:016x}\n\
-         CapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t000001ffffffffff\n\
-         CapAmb:\t0000000000000000\nNoNewPrivs:\t0\nSeccomp:\t0\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
+         CapInh:\t{ci:016x}\nCapPrm:\t{cp:016x}\nCapEff:\t{ce:016x}\nCapBnd:\t{cb:016x}\n\
+         CapAmb:\t{ca:016x}\nNoNewPrivs:\t0\nSeccomp:\t0\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
         s.ppid,
         fds.next_power_of_two().max(64),
         s.pgid,
