@@ -49,6 +49,11 @@ pub struct OpenFile {
     /// What to do as the last reference to it goes (a pty master's
     /// hangup).
     on_close: CloseHook,
+    /// For a shared memory object the guest opened read-only, the same
+    /// object open for writing, which is what gets mapped: the host can't
+    /// map a read-only one into the VM (and such an object can't be mapped
+    /// private, as a file is). The guest's page tables keep it read-only.
+    pub writable_twin: Option<OwnedFd>,
 }
 
 impl OpenFile {
@@ -150,11 +155,13 @@ pub struct FdEntry {
     pub kind: FileKind,
     /// A directory listing it has from the start (`/proc`'s directories).
     pub dir: Option<DirSnapshot>,
+    /// See [`OpenFile::writable_twin`].
+    pub writable_twin: Option<OwnedFd>,
 }
 
 impl FdEntry {
     pub fn new(host: OwnedFd) -> Self {
-        FdEntry { host, cloexec: false, path: None, kind: FileKind::Plain, dir: None }
+        FdEntry { host, cloexec: false, path: None, kind: FileKind::Plain, dir: None, writable_twin: None }
     }
 
     pub fn cloexec(mut self, cloexec: bool) -> Self {
@@ -172,6 +179,12 @@ impl FdEntry {
         self
     }
 
+    /// See [`OpenFile::writable_twin`].
+    pub fn writable_twin(mut self, twin: Option<OwnedFd>) -> Self {
+        self.writable_twin = twin;
+        self
+    }
+
     /// A directory whose listing is `listing`.
     pub fn dir(mut self, listing: DirSnapshot) -> Self {
         self.dir = Some(listing);
@@ -179,7 +192,7 @@ impl FdEntry {
     }
 
     fn open(self) -> Slot {
-        let file = OpenFile { host: self.host, path: self.path, dir: Mutex::new(self.dir), pos: AtomicU64::new(0), kind: self.kind, can_block: Default::default(), named_fifo: Default::default(), tty: Default::default(), on_close: Default::default() };
+        let file = OpenFile { host: self.host, path: self.path, dir: Mutex::new(self.dir), pos: AtomicU64::new(0), kind: self.kind, can_block: Default::default(), named_fifo: Default::default(), tty: Default::default(), on_close: Default::default(), writable_twin: self.writable_twin };
         Slot { file: Arc::new(file), cloexec: self.cloexec }
     }
 }

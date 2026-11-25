@@ -526,6 +526,42 @@ fn many_messages_and_dns_options() {
     assert_eq!(t.ok(nr::SETSOCKOPT, &[udp, 0 /* IPPROTO_IP */, 11 /* IP_RECVERR */, on, 4]), 0);
 }
 
+/// SO_PASSCRED: a message comes with its sender's credentials
+/// (SCM_CREDENTIALS), as Chromium's zygote needs to learn its children's
+/// pids; without it, none.
+#[test]
+fn passcred_gives_the_senders_pid() {
+    const SOCK_SEQPACKET: u64 = 5;
+    let mut t = T::new();
+    let sv = t.buf(8);
+    t.ok(nr::SOCKETPAIR, &[AF_UNIX, SOCK_SEQPACKET, 0, sv]);
+    let (a, b) = (t.u32_at(sv) as u64, t.u32_at(sv + 4) as u64);
+    let on = t.put(&1i32.to_le_bytes());
+    t.ok(nr::SETSOCKOPT, &[b, 1 /* SOL_SOCKET */, 16 /* SO_PASSCRED */, on, 4]);
+    let (val, len) = (t.buf(4), t.put(&4u32.to_le_bytes()));
+    t.ok(nr::GETSOCKOPT, &[b, 1, 16, val, len]);
+    assert_eq!(t.u32_at(val), 1);
+    let data = t.put(b"ping");
+    let msg = msghdr(&mut t, data, 4, 0, 0);
+    assert_eq!(t.ok(nr::SENDMSG, &[a, msg, 0]), 4);
+    let rdata = t.buf(16);
+    let rcontrol = t.buf(64);
+    let rmsg = msghdr(&mut t, rdata, 16, rcontrol, 64);
+    assert_eq!(t.ok(nr::RECVMSG, &[b, rmsg, 0]), 4);
+    let hdr: abi::net::MsgHdr = t.m.read_pod(rmsg).unwrap();
+    assert_eq!(hdr.controllen, 32);
+    assert_eq!(u64_at(&t, rcontrol), 28, "cmsg_len");
+    assert_eq!((t.u32_at(rcontrol + 8), t.u32_at(rcontrol + 12)), (1, 2), "SOL_SOCKET, SCM_CREDENTIALS");
+    assert_eq!(t.u32_at(rcontrol + 16) as i64, t.p.pid);
+    assert_eq!(t.u32_at(rcontrol + 20), unsafe { libc::geteuid() });
+    // The other way, nobody asked: no control data.
+    let rmsg = msghdr(&mut t, rdata, 16, rcontrol, 64);
+    t.write_str(b, "pong");
+    assert_eq!(t.ok(nr::RECVMSG, &[a, rmsg, 0]), 4);
+    let hdr: abi::net::MsgHdr = t.m.read_pod(rmsg).unwrap();
+    assert_eq!(hdr.controllen, 0);
+}
+
 #[test]
 fn seqpacket_pairs() {
     const SOCK_SEQPACKET: u64 = 5;
@@ -1209,6 +1245,12 @@ fn statx_and_statfs() {
     let proc_self = t.s("/proc/self");
     t.ok(nr::STATFS, &[proc_self, fs]);
     assert_eq!(u64_at(&t, fs), 0x9fa0, "procfs");
+    // A task directory has a link per thread (2 + threads): Chromium
+    // checks for 3 before a zygote forks.
+    let task = t.s("/proc/self/task/");
+    let st = t.buf(128);
+    t.ok(nr::NEWFSTATAT, &[FDCWD, task, st, 0]);
+    assert_eq!(t.u32_at(st + 20), 3, "one thread");
 }
 
 #[test]

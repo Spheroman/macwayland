@@ -102,8 +102,10 @@ pub(super) fn openat<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd: u64, 
         Target::Proc(rest) => proc::open(p, &ByRef(mem), &rest)?,
         Target::Dev(path) => crate::drm::open(&path, r.guest)?,
         Target::Shm(name) => {
-            let fd = shm::open_named(&name, abi::open_flags_to_darwin(flags), mode as u32 & !p.umask())?;
-            FdEntry::new(fd).path(r.guest)
+            let darwin = abi::open_flags_to_darwin(flags);
+            let fd = shm::open_named(&name, darwin, mode as u32 & !p.umask())?;
+            let twin = if darwin & libc::O_ACCMODE == libc::O_RDONLY { shm::writable_twin(&name) } else { None };
+            FdEntry::new(fd).path(r.guest).writable_twin(twin)
         }
     };
     let fd = p.fds.insert(entry.cloexec(flags & o::CLOEXEC != 0));

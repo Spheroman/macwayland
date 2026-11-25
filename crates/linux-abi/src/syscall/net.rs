@@ -70,6 +70,96 @@ fn inode(host: i32) -> Option<u64> {
     (unsafe { libc::fstat(host, &mut st) } == 0).then_some(st.st_ino)
 }
 
+/// `SO_PASSCRED` and `SCM_CREDENTIALS` for the datagram (and
+/// SOCK_SEQPACKET) socket pairs of a host: who sent each message. The host
+/// can't say (every process of the host is one Mac process), so the sender
+/// queues its credentials for the peer as it sends, and a receiver that
+/// asked for them (`SO_PASSCRED`) takes them, message by message. Chromium's
+/// zygote learns its children's pids this way: each child pings the browser
+/// over such a pair, and the browser reads the pid from the credentials.
+mod creds {
+    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::sync::{LazyLock, Mutex, MutexGuard};
+
+    #[derive(Default)]
+    pub(super) struct Creds {
+        /// Each end's peer, by inode, for the pairs made here.
+        peers: HashMap<u64, u64>,
+        /// The ends that asked for credentials.
+        passcred: HashSet<u64>,
+        /// The credentials (pid, uid, gid) of the messages waiting at each
+        /// end that asked, in the order sent; each with its number.
+        queued: HashMap<u64, VecDeque<(u64, [i32; 3])>>,
+        next: u64,
+    }
+
+    static CREDS: LazyLock<Mutex<Creds>> = LazyLock::new(Default::default);
+
+    pub(super) fn lock() -> MutexGuard<'static, Creds> {
+        CREDS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    impl Creds {
+        pub(super) fn pair(&mut self, a: u64, b: u64) {
+            for end in [a, b] {
+                self.passcred.remove(&end);
+                self.queued.remove(&end);
+            }
+            self.peers.insert(a, b);
+            self.peers.insert(b, a);
+        }
+
+        pub(super) fn set_passcred(&mut self, end: u64, on: bool) {
+            if on {
+                self.passcred.insert(end);
+            } else {
+                self.passcred.remove(&end);
+                self.queued.remove(&end);
+            }
+        }
+
+        pub(super) fn passcred(&self, end: u64) -> bool {
+            self.passcred.contains(&end)
+        }
+
+        /// Queue the credentials of a message about to be sent from `end`,
+        /// if its peer wants them: the number to take them back by.
+        pub(super) fn sending(&mut self, end: u64, cred: [i32; 3]) -> Option<(u64, u64)> {
+            let peer = *self.peers.get(&end)?;
+            if !self.passcred.contains(&peer) {
+                return None;
+            }
+            self.next += 1;
+            let n = self.next;
+            let q = self.queued.entry(peer).or_default();
+            // A bound: a receiver that never reads them.
+            if q.len() >= 4096 {
+                q.pop_front();
+            }
+            q.push_back((n, cred));
+            Some((peer, n))
+        }
+
+        /// The send didn't happen.
+        pub(super) fn unsend(&mut self, (peer, n): (u64, u64)) {
+            if let Some(q) = self.queued.get_mut(&peer) {
+                q.retain(|&(m, _)| m != n);
+            }
+        }
+
+        /// The credentials of the next message at `end`.
+        pub(super) fn received(&mut self, end: u64) -> Option<[i32; 3]> {
+            self.queued.get_mut(&end)?.pop_front().map(|(_, c)| c)
+        }
+    }
+}
+
+/// The credentials a message from `p` carries.
+fn own_creds(p: &Process) -> [i32; 3] {
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    [p.pid as i32, uid as i32, gid as i32]
+}
+
 /// Whether guest fd `fd` is a Unix datagram socket on the host (as
 /// SOCK_SEQPACKET sockets are made).
 pub(super) fn unix_dgram(p: &Process, fd: u64) -> bool {
@@ -139,6 +229,11 @@ pub(super) fn socketpair<M: GuestMemory + ?Sized>(p: &Process, mem: &M, domain: 
                 libc::setsockopt(h, libc::SOL_SOCKET, libc::SO_RCVBUF, (&rcv as *const i32).cast(), 4);
             }
         }
+    }
+    if host_ty == libc::SOCK_DGRAM
+        && let (Some(a), Some(b)) = (inode(host[0]), inode(host[1]))
+    {
+        creds::lock().pair(a, b);
     }
     let owned = host.map(|h| unsafe { OwnedFd::from_raw_fd(h) });
     let mut nums = [0i32; 2];
@@ -483,7 +578,12 @@ pub(super) fn sendto<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, 
     if flags & MSG_DONTWAIT == 0 {
         block::ready(p, t, &p.fds.get(fd)?, libc::POLLOUT)?;
     }
-    send_waiting(host, flags & MSG_DONTWAIT != 0, || unsafe { libc::sendto(host, data.as_ptr().cast(), data.len(), msg_flags_to_host(flags), ap.cast(), al) })
+    let queued = inode(host).and_then(|end| creds::lock().sending(end, own_creds(p)));
+    send_waiting(host, flags & MSG_DONTWAIT != 0, || unsafe { libc::sendto(host, data.as_ptr().cast(), data.len(), msg_flags_to_host(flags), ap.cast(), al) }).inspect_err(|_| {
+        if let Some(q) = queued {
+            creds::lock().unsend(q);
+        }
+    })
 }
 
 pub(super) fn recvfrom<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, fd: u64, buf: u64, len: u64, flags: u64, addr: u64, len_ptr: u64) -> Result<i64, i64> {
@@ -521,6 +621,13 @@ fn guest_rights(p: &Process, control: &[u8]) -> Result<Vec<i32>, i64> {
         let kind = i32::from_le_bytes(control[off + 12..off + 16].try_into().unwrap());
         if len < CMSG_HDR as usize || off + len > control.len() {
             return Err(errno::EINVAL);
+        }
+        // Credentials sent explicitly: the receiver gets the sender's
+        // anyway (see `creds`), which are all Linux lets an unprivileged
+        // sender claim.
+        if (level, kind) == (SOL_SOCKET, SCM_CREDENTIALS) {
+            off += len.next_multiple_of(8);
+            continue;
         }
         if (level, kind) != (SOL_SOCKET, SCM_RIGHTS) {
             p.unimplemented(format!("control message level {level} type {kind}"));
@@ -701,7 +808,13 @@ pub(super) fn sendmsg<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M,
     if flags & MSG_DONTWAIT == 0 {
         block::ready(p, t, &p.fds.get(fd)?, libc::POLLOUT)?;
     }
-    let n = send_waiting(host, flags & MSG_DONTWAIT != 0, || unsafe { libc::sendmsg(host, &hdr, msg_flags_to_host(flags)) })?;
+    let queued = inode(host).and_then(|end| creds::lock().sending(end, own_creds(p)));
+    let n = send_waiting(host, flags & MSG_DONTWAIT != 0, || unsafe { libc::sendmsg(host, &hdr, msg_flags_to_host(flags)) });
+    let n = n.inspect_err(|_| {
+        if let Some(q) = queued {
+            creds::lock().unsend(q);
+        }
+    })?;
     if let Some(r) = receipt {
         r.sent();
     }
@@ -771,7 +884,16 @@ pub(super) fn recvmsg<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M,
     if flags & MSG_DONTWAIT == 0 {
         block::ready(p, t, &p.fds.get(fd)?, libc::POLLIN)?;
     }
-    let n = ok(unsafe { libc::recvmsg(p.fds.host(fd)?, &mut hdr, msg_flags_to_host(flags)) } as i64)?;
+    let host = p.fds.host(fd)?;
+    let n = ok(unsafe { libc::recvmsg(host, &mut hdr, msg_flags_to_host(flags)) } as i64)?;
+    // Who sent it, if the socket asked (a peek leaves it for the next).
+    let cred = match inode(host) {
+        Some(end) if flags & MSG_PEEK == 0 => {
+            let mut c = creds::lock();
+            if c.passcred(end) { Some(c.received(end)) } else { None }
+        }
+        _ => None,
+    };
 
     // Received fds become guest fds, as many as fit.
     let mut received = Vec::new();
@@ -805,18 +927,35 @@ pub(super) fn recvmsg<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M,
             c = unsafe { libc::CMSG_NXTHDR(&hdr, c) };
         }
     }
-    let mut controllen = 0;
+    let mut out = Vec::new();
     if !received.is_empty() {
         let len = CMSG_HDR + received.len() as u64 * 4;
-        let mut out = Vec::with_capacity(len.next_multiple_of(8) as usize);
         out.extend(len.to_le_bytes());
         out.extend(SOL_SOCKET.to_le_bytes());
         out.extend(SCM_RIGHTS.to_le_bytes());
         out.extend(received.iter().flat_map(|f| f.to_le_bytes()));
-        out.resize((len.next_multiple_of(8)).min(guest_cap) as usize, 0);
-        mem.write(m.control, &out)?;
-        controllen = out.len() as u64;
+        out.resize(len.next_multiple_of(8) as usize, 0);
     }
+    // SCM_CREDENTIALS: the sender's, or (one not known: sent by another
+    // host's process, or before the socket asked) the nobody Linux gives.
+    if let Some(cred) = cred {
+        let [pid, uid, gid] = cred.unwrap_or([0, 65534, 65534]);
+        let len = CMSG_HDR + 12;
+        if out.len() as u64 + len.next_multiple_of(8) <= guest_cap {
+            out.extend(len.to_le_bytes());
+            out.extend(SOL_SOCKET.to_le_bytes());
+            out.extend(SCM_CREDENTIALS.to_le_bytes());
+            out.extend([pid, uid, gid].iter().flat_map(|v| v.to_le_bytes()));
+            out.resize(out.len().next_multiple_of(8), 0);
+        } else {
+            truncated = true;
+        }
+    }
+    out.truncate(guest_cap as usize);
+    if !out.is_empty() {
+        mem.write(m.control, &out)?;
+    }
+    let controllen = out.len() as u64;
 
     scatter(mem, &iov, &data[..n as usize])?;
     if m.name != 0 {
@@ -855,7 +994,10 @@ fn host_option(level: u64, name: u64) -> Option<(i32, i32)> {
 pub(super) fn setsockopt<M: GuestMemory + ?Sized>(p: &Process, mem: &M, fd: u64, level: u64, name: u64, val: u64, len: u64) -> Result<i64, i64> {
     let host = p.fds.host(fd)?;
     if (level as i32, name) == (SOL_SOCKET, SO_PASSCRED) {
-        // Only affects receiving SCM_CREDENTIALS, which we never deliver.
+        let on: i32 = mem.read_pod(val)?;
+        if let Some(end) = inode(host) {
+            creds::lock().set_passcred(end, on != 0);
+        }
         return Ok(0);
     }
     // ICMP errors on an error queue (MSG_ERRQUEUE), which Darwin hasn't:
@@ -890,7 +1032,7 @@ pub(super) fn getsockopt<M: GuestMemory + ?Sized>(p: &Process, mem: &M, fd: u64,
             let cred = Ucred { pid, uid, gid };
             unsafe { crate::abi::as_bytes(&cred) }.to_vec()
         }
-        (SOL_SOCKET, SO_PASSCRED) => 0i32.to_le_bytes().to_vec(),
+        (SOL_SOCKET, SO_PASSCRED) => (inode(host).is_some_and(|end| creds::lock().passcred(end)) as i32).to_le_bytes().to_vec(),
         _ if matches!((level, name), (IPPROTO_IP, IP_RECVERR) | (IPPROTO_IPV6, IPV6_RECVERR)) => 0i32.to_le_bytes().to_vec(),
         _ => {
             let Some((hl, hn)) = host_option(level, name) else {

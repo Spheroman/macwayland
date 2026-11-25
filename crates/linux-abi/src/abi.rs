@@ -247,6 +247,7 @@ pub mod net {
 
     pub const SOL_SOCKET: i32 = 1;
     pub const SCM_RIGHTS: i32 = 1;
+    pub const SCM_CREDENTIALS: i32 = 2;
 
     pub const SO_REUSEADDR: u64 = 2;
     pub const SO_TYPE: u64 = 3;

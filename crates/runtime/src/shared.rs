@@ -157,8 +157,14 @@ impl SharedWindows {
         let delta = offset - host_off;
         let host_len = (delta + len).next_multiple_of(HOST_PAGE);
         let object = fd.and_then(Object::of);
+        // A read-only mapping can share a writable window: the guest's page
+        // tables say what it may do. (A read-only fd of a shared memory
+        // object can't be mapped by itself: Hypervisor.framework won't map
+        // memory the host can never write, and such an object can't be
+        // mapped private as a file is. Linux-abi maps those through a
+        // writable twin, `OpenFile::writable_twin`.)
         if let Some(object) = object
-            && let Some(start) = self.showing(object, writable, host_off, host_len)
+            && let Some(start) = self.showing(object, writable, host_off, host_len).or_else(|| (!writable).then(|| self.showing(object, true, host_off, host_len)).flatten())
         {
             let w = self.windows.get_mut(&start).expect("an indexed window");
             w.users += 1;

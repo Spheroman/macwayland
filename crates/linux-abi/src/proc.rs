@@ -320,8 +320,18 @@ pub(crate) fn stat(p: &Process, mem: &dyn GuestMemory, rest: &[u8], follow: bool
             dir(&mut st);
             return Ok(st);
         }
-        Node::Pid { pid, what: Of::Dir | Of::FdDir | Of::TaskDir, .. } => {
+        Node::Pid { pid, tid, what: what @ (Of::Dir | Of::FdDir | Of::TaskDir) } => {
             dir(&mut st);
+            // A task directory links to each thread's: 2 + threads, which is
+            // how Chromium tells it's single-threaded (3) before it forks a
+            // zygote's child.
+            if matches!(what, Of::TaskDir) && tid.is_none() {
+                let mut tids = with(p, mem, pid, |q, _| q.thread_ids()).or_else(|_| remote(p, pid).map(|r| r.tids)).unwrap_or_default();
+                if !tids.contains(&pid) {
+                    tids.push(pid);
+                }
+                st.st_nlink = 2 + tids.len() as libc::nlink_t;
+            }
             // A process's directory is its user's, and dated from its start
             // (what `ps` shows as the user, and some tools as the start).
             st.st_uid = unsafe { libc::getuid() };

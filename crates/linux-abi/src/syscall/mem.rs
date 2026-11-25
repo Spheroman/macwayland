@@ -210,6 +210,15 @@ pub(super) fn mmap<M: GuestMemory + ?Sized>(p: &Process, mem: &M, args: [u64; 6]
         base
     };
     if shared {
+        // A shared memory object open read-only is mapped through its
+        // writable twin (see `OpenFile::writable_twin`), read-only.
+        let file = p.fds.get(fd)?;
+        if let Some(twin) = &file.writable_twin {
+            if prot & mm::PROT_WRITE != 0 {
+                return Err(errno::EACCES);
+            }
+            return neg(mem.mmap_shared(addr, len, prot, flags, Some(std::os::fd::AsRawFd::as_raw_fd(twin)), offset)).map(named);
+        }
         return neg(mem.mmap_shared(addr, len, prot, flags, Some(host), offset)).map(named);
     }
     // Shared memory files can't be read, only mapped (see crate::shm); nor
