@@ -24,6 +24,15 @@
 //! for that event under the same lock before it goes in, so a wake can't
 //! fall between the call's last look and the park.
 //!
+//! The dups are closed only while no waiter thread is taking events from the
+//! host's kqueue (`Parking::drain`). A dup of a kqueue (a parked epoll wait
+//! watches its epoll set's, through a dup) closed while a kqueue watching it
+//! takes its event leaves that kqueue refusing `kevent` (EBADF) from then on,
+//! through every fd of it. Wineserver's epoll set ended so after some
+//! minutes of a game drawing hundreds of frames a second: every
+//! `epoll_wait` of wineserver's failed, and no client's request was
+//! answered again (test `epoll_waits_that_park_keep_their_set`).
+//!
 //! (Not the thread's waker kqueue nested in the host's, watching what it
 //! has registered: macOS refuses (EINVAL) to add a kqueue holding another
 //! kqueue to one that's watched, and an epoll set holding eventfds, which
@@ -34,7 +43,7 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, RwLock,
     },
     time::Instant,
 };
@@ -83,6 +92,9 @@ pub(crate) struct Parking {
     sched: Arc<Sched>,
     ready: Mutex<Vec<Ready>>,
     any_ready: AtomicBool,
+    /// Held (shared) by a waiter thread while it takes events from `kq`,
+    /// and (exclusive) to close parked tasks' dups: see the module's comment.
+    drain: RwLock<()>,
 }
 
 fn kev(ident: usize, filter: i16, flags: u16, fflags: u32, data: isize, udata: u64) -> libc::kevent {
@@ -137,6 +149,7 @@ impl Parking {
             sched,
             ready: Mutex::default(),
             any_ready: AtomicBool::new(false),
+            drain: RwLock::new(()),
         }))
     }
 
@@ -194,7 +207,7 @@ impl Parking {
             // A file the host's kqueue won't take (the thread's own kqueue
             // took it, so rarely): a worker makes the call.
             drop(shard);
-            drop(dups);
+            self.close(dups);
             match start {
                 Start::Retry { ctx, nr, args, .. } => self.push(Ready::Offload(Job { task, ctx, nr, args })),
                 start => self.requeue(task, start),
@@ -239,11 +252,21 @@ impl Parking {
         let Parked { task, start, dups, timer } = parked;
         // Its files' registrations go with their dups; its timer, if it
         // hasn't fired, now (it would wake a later park for nothing).
-        drop(dups);
+        self.close(dups);
         if timer {
             let _ = change(self.kq.as_raw_fd(), kev(id as usize, libc::EVFILT_TIMER, libc::EV_DELETE, 0, 0, 0));
         }
         self.requeue(task, start);
+    }
+
+    /// Close parked files' dups, while no waiter takes events (see the
+    /// module's comment).
+    fn close(&self, dups: Vec<OwnedFd>) {
+        if dups.is_empty() {
+            return;
+        }
+        let _drain = self.drain.write().unwrap_or_else(|e| e.into_inner());
+        drop(dups);
     }
 
     fn requeue(&self, task: Task, start: Start) {
@@ -282,9 +305,14 @@ impl Parking {
     /// Every task still parked, taken out (the host is ending).
     pub fn take_all(&self) -> Vec<Task> {
         let mut all = Vec::new();
+        let mut dups = Vec::new();
         for shard in &self.shards {
-            all.extend(shard.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, p)| p.task));
+            all.extend(shard.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, p)| {
+                dups.extend(p.dups);
+                p.task
+            }));
         }
+        self.close(dups);
         all
     }
 
@@ -296,7 +324,10 @@ impl Parking {
         // wakebench), every time.
         let mut pf = libc::pollfd { fd: self.kq.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         unsafe { libc::poll(&mut pf, 1, -1) };
-        let n = kevent_now(self.kq.as_raw_fd(), &[], out);
+        let n = {
+            let _drain = self.drain.read().unwrap_or_else(|e| e.into_inner());
+            kevent_now(self.kq.as_raw_fd(), &[], out)
+        };
         let (mut ids, mut stop) = (Vec::new(), false);
         for ev in &out[..n.max(0) as usize] {
             match (ev.filter, ev.ident) {

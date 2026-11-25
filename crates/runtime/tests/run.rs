@@ -2686,6 +2686,20 @@ fn mremap_grows_moves_and_shares() {
     assert_eq!(stdout.trim(), "ok", "{stdout}{}", String::from_utf8_lossy(&out.stderr));
 }
 
+/// Epoll waits that park, ended by their timeout or an event about as
+/// often, keep their epoll set working (guest/epollpark.c): closing a parked
+/// wait's dup of the set's kqueue while a waiter thread took its event once
+/// broke the kqueue for good (EBADF from every later epoll_wait).
+#[test]
+#[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
+fn epoll_waits_that_park_keep_their_set() {
+    let path = format!("{}/../../target/guest/epollpark", env!("CARGO_MANIFEST_DIR"));
+    let path = std::fs::canonicalize(path).expect("run scripts/build-guest.sh first");
+    let out = macwl_run().arg(&path).args(["128", "32", "30"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.trim_end().ends_with(", errors 0"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+}
+
 /// poll reports hang-ups as Linux does: POLLHUP whatever was asked,
 /// POLLRDHUP when asked (guest/pollhup.c; FEXServer waits so).
 #[test]
