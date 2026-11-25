@@ -13,10 +13,12 @@
       distribution's does (Nix's reads one in its own store path, so it
       finds nothing outside LD_LIBRARY_PATH): the path is a string in it,
       ended early.
-  steamroot.py closure OUTDIR LIB...
+  steamroot.py closure [--copy] OUTDIR LIB...
       Symlink into OUTDIR every shared library the LIBs need, recursively
       through each one's RUNPATH (glibc's own aside): what a Nix-built GL
-      driver needs ahead of the runtime's older copies.
+      driver needs ahead of the runtime's older copies. --copy copies them
+      instead (for a root that must stand alone: pressure-vessel's graphics
+      provider, where /nix isn't there).
 """
 import gzip
 import os
@@ -91,7 +93,7 @@ def mtree(mtree_path, files, dest):
     print(f"{dest}: {counts['dir']} directories, {counts['file']} files, {counts['link']} links")
 
 
-GLIBC = {"libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0", "librt.so.1", "ld-linux-aarch64.so.1",
+GLIBC = {"libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0", "librt.so.1", "ld-linux-aarch64.so.1", "ld-linux-x86-64.so.2",
          "libresolv.so.2", "libutil.so.1", "libanl.so.1", "libmvec.so.1"}
 
 
@@ -105,7 +107,7 @@ def dynamic(path):
     return needed, dirs
 
 
-def closure(out, libs):
+def closure(out, libs, copy=False):
     found = {}
     todo = [os.path.realpath(lib) for lib in libs]
     while todo:
@@ -127,7 +129,11 @@ def closure(out, libs):
         link = os.path.join(out, name)
         if os.path.lexists(link):
             os.remove(link)
-        os.symlink(target, link)
+        if copy:
+            shutil.copyfile(target, link)
+            os.chmod(link, 0o755)
+        else:
+            os.symlink(target, link)
     print(f"{out}: {len(found)} libraries")
 
 
@@ -154,6 +160,9 @@ if __name__ == "__main__":
     elif cmd == "ldcache":
         ldcache(*args)
     elif cmd == "closure":
-        closure(args[0], args[1:])
+        copy = args[0] == "--copy"
+        if copy:
+            args = args[1:]
+        closure(args[0], args[1:], copy)
     else:
         sys.exit(__doc__)
