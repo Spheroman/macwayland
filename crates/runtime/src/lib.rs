@@ -1614,6 +1614,13 @@ fn id_register_read(vcpu: &Vcpu, esr: u64) -> Option<(u64, u32)> {
         (6, 1) => cpu() & !(0xff << 4 | 0xff << 24),
         // ID_AA64ISAR2_EL1, without pointer authentication (GPA3, APA3).
         (6, 2) => cpu() & !(0xff << 8),
+        // ID_AA64MMFR1_EL1: AFP alone, as Linux shows it. FEX takes ISAR2's
+        // RPRES (12-bit reciprocal estimates) to mean it may use FRECPE and
+        // FRSQRTE for x86's RCPPS and RSQRTPS, which have that precision only
+        // with FPCR.AH set, which it sets when AFP is there: without, 8 bits
+        // (Steam Audio's Embree checks its cylinder test at startup, and
+        // failed).
+        (7, 1) => keep(cpu(), &[44]),
         // ID_AA64MMFR2_EL1: AT (unaligned atomics, LSE2) alone.
         (7, 2) => keep(cpu(), &[32]),
         _ => 0,
