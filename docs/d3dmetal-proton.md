@@ -350,6 +350,40 @@ it, another `macwl-run`'s don't), so an X client started in a second
 then waits ~250 ms a frame for the image. Games started by Steam are in
 Steam's `macwl-run`.
 
+**A game: Blue Prince** (2026-11-25; Unity, Direct3D 11, x86-64 Windows
+build), through Steam's x86-64 Proton under FEX, with the three DLLs in its
+directory and `-force-d3d11`. It loads (about three minutes with a release
+`macwl-run`) and draws its main menu, the 3D scene and all, as the Mac
+build does. On the way: Wine reads PE sections whole, and UnityPlayer's
+`.text` past 16 MiB came out zeroed until `read` and `pread` of regular
+files did too (in the runtime); the proxy took a NULL blend factor in
+`OMSetBlendState` ({1,1,1,1}, as D3D11 says) and kept a blob across the
+ring's wrap (PAD) for the command that uses it.
+
+At the menu, 1920×1200 (the Xwayland screen), on the M5 Pro:
+
+| | fps | per frame |
+|---|---|---|
+| Proxy in macwl, sync interval 1 (paced to 60 by the proxy) | 60 | helper 0.2 ms, GDI 0.2–0.6 ms |
+| Proxy in macwl, `MWD_NOVSYNC=1` (sync interval ignored) | 210–256 | the same |
+| Mac build (Unity on Metal), its own window, 1800×1130 | 120 (the display's) | GPU 4.83 ms (Metal HUD, median; p95 4.89) |
+
+The Mac build's GPU time puts it at about 200 fps unpaced, so the Windows
+build through D3DMetal, Proton, FEX and the proxy draws the menu about as
+fast, at a slightly larger size. Not the same measure (presents per
+second, against GPU time at the display's pace), and the menu is light:
+play is untried (headless runs have no input). CPU at 60 fps: `macwl-run`
+(the game's threads under FEX) 1.0–1.15 cores, the helper 0.14, the
+compositor 0.22–0.25; the Mac build at 120 fps, 0.43.
+
+Running unpaced found a runtime bug: after one to five minutes every
+`epoll_wait` of wineserver's said EBADF, and no client's request was
+answered again (fixed: parked waits' dups; docs/steam.md, Deadlock, which
+stopped the same way). Unpaced for 15 minutes since, it doesn't stop.
+`MWD_NOVSYNC=1` (the proxy's) ignores the sync interval; `MWD_DEBUG=1`
+logs the frame rate every 60 presents (`OutputDebugString`, in Proton's
+log).
+
 ## Tests
 
 - The helper replays recorded command streams (a test program's capture)

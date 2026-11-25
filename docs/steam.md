@@ -328,17 +328,18 @@ What it took, one stop after the other (2026-11-25):
 `macwl-run`), Deadlock loads its first map (`dl_hideout`), builds its
 navigation, and draws its main menu's first dialog ("Early Development
 Build", Panorama UI through DXVK on lavapipe) at about 3 frames a second;
-the 3D scene behind it stays black. One to four minutes in, it stops
-presenting: the game's main thread and four others wait in `read` on
-their wineserver reply pipes (64 bytes, a reply that never comes, with
-nothing to read), threads of two other Wine processes do the same, and
-wineserver itself is never seen running or blocked. DXVK's submission
-waits time out after 5 s ("Timeout occured, GPU likely hung", then
-`VK_ERROR_DEVICE_LOST` for every submission); with the timeout off
-(`DXVK_CONFIG="d3d11.reproducibleCommandStream = True"`, through
-`MACWL_ENV_`), the game just stops. Next: trace wineserver
-(`MACWL_STRACE=PATH` gives a file per process) to see whether its epoll
-missed the requests or it waits on something else.
+the 3D scene behind it stays black, and a headless run has no input to
+press OK. It goes on drawing that (15 minutes, 2026-11-25).
+
+It used to stop one to four minutes in: the game's main thread and four
+others waited in `read` on their wineserver reply pipes for replies that
+never came, and DXVK's submission waits timed out ("GPU likely hung", then
+`VK_ERROR_DEVICE_LOST`). Every `epoll_wait` of wineserver's was failing
+with EBADF: its epoll set's kqueue refused `kevent`, after a parked wait's
+dup of it had been closed while a waiter thread of the host took its
+event. Dups are closed only while no waiter takes events now (test
+`epoll_waits_that_park_keep_their_set`). Blue Prince, drawing 200-odd
+frames a second through the D3DMetal proxy, stopped the same way.
 
 Also seen, twice in about fifteen launches: pressure-vessel-wrap (the
 container's setup, for the game or the install script evaluator) hangs

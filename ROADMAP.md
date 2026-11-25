@@ -725,9 +725,13 @@ Runtime 4.0 container), FEX (x86-64 Proton, the install-script evaluator,
 the Wine prefix), and Wine's first window on screen through Xwayland
 (docs/steam.md "Starting a Windows game": `mremap`, live private views of
 memfds, WFE not trapping, Linux's POLLHUP, O_PATH and `/proc/self/fd/N/…`
-paths). Next: a game's own frames (Balatro, OpenGL under llvmpipe), the
-GPU (glamor; Venus for DXVK), and Proton-D3DMetal's proxy DLLs in the
-same Proton.
+paths). Balatro runs (OpenGL under llvmpipe); Blue Prince through the
+D3DMetal proxy DLLs ("Target: Windows games"); Deadlock, in the arm64
+Proton, reaches its first menu dialog (DXVK on lavapipe; netlink, CPU
+topology in sysfs, AFP in MMFR1). Long runs needed parked epoll waits'
+dups closed only while no waiter takes events (else wineserver's epoll
+set refused `kevent` for good after some minutes). Next: the GPU (glamor;
+Venus for DXVK), input in headless runs to get past menus.
 
 ## Target: Windows games (Proton with D3DMetal)
 
@@ -745,9 +749,12 @@ memory (6.4 µs round trips), and D3D12 heaps over guest memory work. Step
 3 done on the Mac host (2026-11-25): x86-64 PE proxy d3d11/dxgi DLLs (Steam
 runs the x86-64 Proton under FEX on arm64, so that's what they load into),
 generated from the IDL, drive D3DMetal 4.0b3 in the helper at 73–90% of
-in-process D3DMetal's frame rate with 10k draws a frame. Next: the same
-DLLs in Proton under FEX in macwl (which now starts Wine from Steam,
-"Target: Steam"), then a DX11 game.
+in-process D3DMetal's frame rate with 10k draws a frame; in Proton under
+FEX in macwl, the same DLLs at 80–90% of that. A DX11 game, Blue Prince
+(Unity), draws its main menu at 60 fps paced, 210–256 unpaced at
+1920×1200, about the Mac build's 4.8 ms of GPU time a frame. Next:
+presenting without GDI (the helper's frames straight to the compositor),
+the DLLs built for ARM64EC in the arm64 Proton, and play past menus.
 
 ## Target: ROS 2 and Gazebo
 
