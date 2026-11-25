@@ -2623,3 +2623,17 @@ fn mremap_grows_moves_and_shares() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(stdout.trim(), "ok", "{stdout}{}", String::from_utf8_lossy(&out.stderr));
 }
+
+/// poll reports hang-ups as Linux does: POLLHUP whatever was asked,
+/// POLLRDHUP when asked (guest/pollhup.c; FEXServer waits so).
+#[test]
+#[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
+fn poll_reports_hangups() {
+    let path = format!("{}/../../target/guest/pollhup", env!("CARGO_MANIFEST_DIR"));
+    let path = std::fs::canonicalize(path).expect("run scripts/build-guest.sh first");
+    let out = macwl_run().arg(&path).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "pipe-open n=0 revents=0\npipe-pri-rdhup n=1 revents=0x2010\npipe-in n=1 revents=0x11\nsock-pri-rdhup n=1 revents=0x2010\n"
+    );
+}

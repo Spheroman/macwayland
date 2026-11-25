@@ -604,6 +604,24 @@ fn host_poll_events(host: i32, events: i16) -> i16 {
     }
 }
 
+/// What Linux reports for a guest's `events` from what the host's poll
+/// said: POLLRDHUP with a hang-up when asked for, a read only when asked
+/// for (it may have been added to see the hang-up).
+fn poll_revents(events: i16, host: i16) -> i16 {
+    let mut r = host;
+    if host & libc::POLLHUP != 0 {
+        // Darwin says POLLPRI of a socket whose peer closed; Linux doesn't.
+        r &= !libc::POLLPRI;
+        if events & POLLRDHUP != 0 {
+            r |= POLLRDHUP;
+        }
+    }
+    if events & libc::POLLIN == 0 {
+        r &= !(libc::POLLIN | libc::POLLRDNORM);
+    }
+    r
+}
+
 /// When a `ppoll` or `pselect6` with this timeout (a guest `timespec`, 0
 /// for none) gives up.
 fn poll_deadline<M: GuestMemory + ?Sized>(mem: &M, timeout: u64) -> Result<Option<std::time::Instant>, i64> {
@@ -640,6 +658,10 @@ pub(super) fn ppoll<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &
                 })
             };
             let events = if pf.events & libc::POLLPRI != 0 && fd >= 0 { host_poll_events(fd, pf.events) } else { pf.events };
+            // Linux reports a hang-up whatever was asked; Darwin only to a
+            // read: POLLRDHUP alone (FEXServer's wait for its watch pipe
+            // to close) is asked as a read, the read masked out after.
+            let events = if events & POLLRDHUP != 0 { events | libc::POLLIN } else { events };
             libc::pollfd { fd, events: events & !POLLRDHUP, revents: 0 }
         })
         .collect();
@@ -647,14 +669,15 @@ pub(super) fn ppoll<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &
     if sigmask != 0 {
         super::signal::wait_with_mask(t, mem.read_pod::<u64>(sigmask)?);
     }
-    let mut n = super::block::poll(p, t, &mut host, deadline)?.unwrap_or(0);
+    super::block::poll(p, t, &mut host, deadline)?;
+    let mut n = 0;
     for (i, pf) in polls.iter_mut().enumerate() {
         pf.revents = if invalid[i] {
-            n += 1;
             libc::POLLNVAL
         } else {
-            host[i].revents
+            poll_revents(pf.events, host[i].revents)
         };
+        n += (pf.revents != 0) as i64;
         mem.write_pod(fds + i as u64 * 8, pf)?;
     }
     Ok(n)
