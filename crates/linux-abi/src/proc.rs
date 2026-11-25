@@ -759,23 +759,37 @@ pub(crate) fn generated(contents: &[u8]) -> Result<FdEntry, i64> {
 
 /// One line of a mount table.
 struct Mount {
+    id: u64,
+    parent: u64,
+    /// The path in its file system it shows.
+    root: Vec<u8>,
     guest: Vec<u8>,
     source: String,
     fstype: String,
     /// Linux mount options: `ro`/`rw` and the like.
     options: String,
-    dev: libc::dev_t,
+    dev: (u32, u32),
 }
 
-/// Linux's names for a host mount's flags.
-fn options(flags: u32) -> String {
-    let mut out = vec![if flags & libc::MNT_RDONLY as u32 != 0 { "ro" } else { "rw" }];
-    for (flag, name) in [(libc::MNT_NOSUID, "nosuid"), (libc::MNT_NODEV, "nodev"), (libc::MNT_NOEXEC, "noexec"), (libc::MNT_NOATIME, "noatime")] {
-        if flags & flag as u32 != 0 {
+/// Linux's names for a mount's flags (`MS_*`).
+fn options(flags: u64) -> String {
+    use crate::mount::ms;
+    let mut out = vec![if flags & ms::RDONLY != 0 { "ro" } else { "rw" }];
+    for (flag, name) in [(ms::NOSUID, "nosuid"), (ms::NODEV, "nodev"), (ms::NOEXEC, "noexec"), (ms::NOATIME, "noatime"), (ms::NODIRATIME, "nodiratime"), (ms::RELATIME, "relatime")] {
+        if flags & flag != 0 {
             out.push(name);
         }
     }
     out.join(",")
+}
+
+/// A host mount's flags as Linux's.
+fn host_flags(flags: u32) -> u64 {
+    use crate::mount::ms;
+    [(libc::MNT_RDONLY, ms::RDONLY), (libc::MNT_NOSUID, ms::NOSUID), (libc::MNT_NODEV, ms::NODEV), (libc::MNT_NOEXEC, ms::NOEXEC), (libc::MNT_NOATIME, ms::NOATIME)]
+        .into_iter()
+        .filter(|&(mac, _)| flags & mac as u32 != 0)
+        .fold(0, |out, (_, linux)| out | linux)
 }
 
 fn c_field(chars: &[libc::c_char]) -> String {
@@ -783,25 +797,24 @@ fn c_field(chars: &[libc::c_char]) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-fn mount_of(guest: Vec<u8>, fs: &libc::statfs, host_mountpoint: &CStr) -> Mount {
+/// A host path's device, as Linux's major and minor (Darwin's dev_t:
+/// 8-bit major, 24-bit minor).
+fn dev_of(host: &CStr) -> (u32, u32) {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    unsafe { libc::stat(host_mountpoint.as_ptr(), &mut st) };
-    Mount {
-        guest,
-        source: c_field(&fs.f_mntfromname),
-        fstype: c_field(&fs.f_fstypename),
-        options: options(fs.f_flags),
-        dev: st.st_dev,
-    }
+    unsafe { libc::stat(host.as_ptr(), &mut st) };
+    ((st.st_dev as u32 >> 24) & 0xff, st.st_dev as u32 & 0xff_ffff)
 }
 
-/// What's mounted where, as the guest sees it: with the Mac's `/` as root,
-/// the Mac's own mounts, less those macOS keeps out of sight (`nobrowse`:
-/// its system volumes, `/nix`, `/dev`); with a separate root, the root and each bind, as
-/// the host file systems they're on.
+/// What's mounted where, as the guest sees it: with the Mac's `/` as root
+/// (and nothing mounted), the Mac's own mounts, less those macOS keeps out
+/// of sight (`nobrowse`: its system volumes, `/nix`, `/dev`), and `/proc`;
+/// otherwise the process's mount table, a host directory's mount as the host
+/// file system it's on, and the mounts whose mount points are outside its
+/// root left out.
 fn mount_table(p: &Process) -> Vec<Mount> {
     let mut out = Vec::new();
-    if p.fs.is_host_root() {
+    let t = p.fs.mounts();
+    if t.host_root() {
         let mut list: *mut libc::statfs = std::ptr::null_mut();
         let n = unsafe { libc::getmntinfo(&mut list, libc::MNT_NOWAIT) };
         for fs in (0..n.max(0) as usize).map(|i| unsafe { &*list.add(i) }) {
@@ -809,18 +822,35 @@ fn mount_table(p: &Process) -> Vec<Mount> {
                 continue;
             }
             let on = unsafe { CStr::from_ptr(fs.f_mntonname.as_ptr()) };
-            out.push(mount_of(on.to_bytes().to_vec(), fs, on));
+            let id = 20 + out.len() as u64;
+            let parent = if out.is_empty() { 1 } else { 20 };
+            let (source, fstype, options) = (c_field(&fs.f_mntfromname), c_field(&fs.f_fstypename), options(host_flags(fs.f_flags)));
+            out.push(Mount { id, parent, root: b"/".to_vec(), guest: on.to_bytes().to_vec(), source, fstype, options, dev: dev_of(on) });
         }
-    } else {
-        for (guest, host) in p.fs.mounts() {
-            let Ok(host) = std::ffi::CString::new(host) else { continue };
+        let id = 20 + out.len() as u64;
+        out.push(Mount { id, parent: 20, root: b"/".to_vec(), guest: b"/proc".to_vec(), source: "proc".into(), fstype: "proc".into(), options: "rw,nosuid,nodev,noexec".into(), dev: (0, 0) });
+        return out;
+    }
+    for m in &t.mounts {
+        let Some(guest) = t.guest(&m.point) else { continue };
+        let mut flags = m.flags;
+        let (mut source, mut fstype) = (String::from_utf8_lossy(&m.device).into_owned(), String::from_utf8_lossy(&m.fstype).into_owned());
+        let mut dev = (0, m.id as u32);
+        if let crate::mount::Source::Host(h) = &m.source
+            && let Ok(host) = std::ffi::CString::new(h.clone())
+        {
             let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
-            if unsafe { libc::statfs(host.as_ptr(), &mut fs) } == 0 {
-                out.push(mount_of(guest, &fs, &host));
+            if unsafe { libc::statfs(host.as_ptr(), &mut fs) } != 0 {
+                continue;
+            }
+            if fstype.is_empty() {
+                (source, fstype) = (c_field(&fs.f_mntfromname), c_field(&fs.f_fstypename));
+                dev = dev_of(&host);
+                flags |= host_flags(fs.f_flags);
             }
         }
+        out.push(Mount { id: m.id, parent: if m.parent == 0 { 1 } else { m.parent }, root: m.root.clone(), guest, source, fstype, options: options(flags), dev });
     }
-    out.push(Mount { guest: b"/proc".to_vec(), source: "proc".into(), fstype: "proc".into(), options: "rw,nosuid,nodev,noexec".into(), dev: 0 });
     out
 }
 
@@ -839,13 +869,12 @@ fn escape(field: &[u8]) -> String {
 /// `/proc/mounts` (`info`: false) or `/proc/self/mountinfo` (true).
 pub(crate) fn mounts(p: &Process, info: bool) -> String {
     let mut out = String::new();
-    for (i, m) in mount_table(p).iter().enumerate() {
+    for m in mount_table(p) {
         let opts = &m.options;
         let (mnt, src) = (escape(&m.guest), escape(m.source.as_bytes()));
         if info {
-            let (id, parent) = (20 + i, if i == 0 { 1 } else { 20 });
-            let (major, minor) = ((m.dev as u32 >> 24) & 0xff, m.dev as u32 & 0xff_ffff);
-            out.push_str(&format!("{id} {parent} {major}:{minor} / {mnt} {opts} - {} {src} {opts}\n", m.fstype));
+            let (major, minor) = m.dev;
+            out.push_str(&format!("{} {} {major}:{minor} {} {mnt} {opts} - {} {src} {opts}\n", m.id, m.parent, escape(&m.root), m.fstype));
         } else {
             out.push_str(&format!("{src} {mnt} {} {opts} 0 0\n", m.fstype));
         }

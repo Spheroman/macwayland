@@ -53,6 +53,7 @@ pub const SCHED_GETAFFINITY: u64 = 123;
 pub const PERSONALITY: u64 = 92;
 pub const GETCPU: u64 = 168;
 pub const OPENAT2: u64 = 437;
+pub const MOUNT_SETATTR: u64 = 442;
 pub const EXECVEAT: u64 = 281;
 pub const SCHED_GET_PRIORITY_MAX: u64 = 125;
 pub const SCHED_GET_PRIORITY_MIN: u64 = 126;
@@ -138,12 +139,16 @@ pub const RSEQ: u64 = 293;
 pub const SYMLINKAT: u64 = 36;
 pub const LINKAT: u64 = 37;
 pub const RENAMEAT: u64 = 38;
+pub const UMOUNT2: u64 = 39;
+pub const MOUNT: u64 = 40;
+pub const PIVOT_ROOT: u64 = 41;
 pub const STATFS: u64 = 43;
 pub const FSTATFS: u64 = 44;
 pub const TRUNCATE: u64 = 45;
 pub const FTRUNCATE: u64 = 46;
 pub const FALLOCATE: u64 = 47;
 pub const FCHDIR: u64 = 50;
+pub const CHROOT: u64 = 51;
 pub const FCHMOD: u64 = 52;
 pub const FCHMODAT: u64 = 53;
 pub const FCHOWNAT: u64 = 54;
@@ -294,6 +299,11 @@ mod tests {
             (PERSONALITY, "personality"),
             (GETCPU, "getcpu"),
             (OPENAT2, "openat2"),
+            (UMOUNT2, "umount2"),
+            (MOUNT, "mount"),
+            (PIVOT_ROOT, "pivot_root"),
+            (CHROOT, "chroot"),
+            (MOUNT_SETATTR, "mount_setattr"),
             (EXECVEAT, "execveat"),
             (SHMGET, "shmget"),
             (SHMCTL, "shmctl"),

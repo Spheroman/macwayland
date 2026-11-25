@@ -14,6 +14,7 @@ pub mod host_threads;
 pub mod hostinfo;
 pub mod identity;
 pub mod mem_model;
+pub mod mount;
 pub mod memory;
 pub mod nr;
 mod proc;

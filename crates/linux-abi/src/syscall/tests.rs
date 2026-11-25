@@ -12,6 +12,8 @@ use crate::{
     nr,
 };
 
+mod mounts;
+
 const BASE: u64 = 0x10000;
 const FDCWD: u64 = at::FDCWD as u64;
 const O_RDONLY: u64 = 0;

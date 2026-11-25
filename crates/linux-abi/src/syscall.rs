@@ -17,6 +17,7 @@ mod kernel;
 mod kfd;
 mod mem;
 mod misc;
+mod mount;
 mod net;
 mod path;
 pub(crate) mod pidfd;
@@ -778,6 +779,11 @@ fn dispatch_call<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &M, 
         nr::GETCWD => path::getcwd(p, mem, a0, a1),
         nr::CHDIR => path::chdir(p, mem, a0),
         nr::FCHDIR => path::fchdir(p, a0),
+        nr::MOUNT => mount::mount(p, mem, a0, a1, a2, a3, a4),
+        nr::UMOUNT2 => mount::umount2(p, mem, a0, a1),
+        nr::PIVOT_ROOT => mount::pivot_root(p, mem, a0, a1),
+        nr::CHROOT => mount::chroot(p, mem, a0),
+        nr::MOUNT_SETATTR => mount::mount_setattr(p, mem, a0, a1, a2, a3, a4),
         nr::UMASK => Ok(p.set_umask(a0 as u32) as i64),
 
         nr::SOCKET => net::socket(p, a0, a1, a2),

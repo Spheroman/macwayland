@@ -36,6 +36,37 @@ fn host_only(r: Resolved) -> Result<CString, i64> {
     }
 }
 
+/// `r`, unless it's on a read-only mount (EROFS).
+fn changing(r: Resolved) -> Result<Resolved, i64> {
+    if r.read_only { Err(errno::EROFS) } else { Ok(r) }
+}
+
+/// `r`, to be created: on a read-only mount, only if it's there already
+/// (the call says EEXIST, as Linux does, rather than EROFS).
+fn creating(r: Resolved) -> Result<Resolved, i64> {
+    match &r.target {
+        Target::Host(h) if r.read_only && crate::fs::host_lstat(h).is_err() => Err(errno::EROFS),
+        _ => Ok(r),
+    }
+}
+
+/// Opening `r` with `flags` on a read-only mount: EROFS for writing to (or
+/// truncating) a file, directory or link, or creating one; a device, FIFO or
+/// socket can still be written to, as on Linux.
+fn open_writable(r: &Resolved, flags: u64) -> Result<(), i64> {
+    let Target::Host(h) = &r.target else { return Ok(()) };
+    if !r.read_only {
+        return Ok(());
+    }
+    let writes = flags & o::ACCMODE != 0 || flags & o::TRUNC != 0;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::stat(h.as_ptr(), &mut st) } < 0 {
+        return if flags & o::CREAT != 0 { Err(errno::EROFS) } else { Ok(()) };
+    }
+    let data = matches!(st.st_mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR | libc::S_IFLNK);
+    if writes && data { Err(errno::EROFS) } else { Ok(()) }
+}
+
 fn write_stat<M: GuestMemory + ?Sized>(mem: &M, buf: u64, st: &libc::stat) -> Result<i64, i64> {
     mem.write_pod(buf, &Stat::from_darwin(st))?;
     Ok(0)
@@ -187,6 +218,7 @@ fn open_path<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd: u64, path: &[
         shm::ShmFile::of(fd.as_raw_fd()).ok_or(errno::EIO)?.write_at(0, &extended)?;
         return Ok(p.fds.insert(FdEntry::new(fd).path(r.guest).cloexec(flags & o::CLOEXEC != 0)));
     }
+    open_writable(&r, flags)?;
     let mut tty = false;
     let entry = match r.target {
         Target::Host(h) => {
@@ -209,7 +241,15 @@ fn open_path<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd: u64, path: &[
             let guest = if p.fs.is_host_root() { host_fd_path(fd).unwrap_or(r.guest) } else { r.guest };
             FdEntry::new(unsafe { OwnedFd::from_raw_fd(fd) }).path(guest)
         }
-        Target::Proc(rest) => proc::open(p, &ByRef(mem), &rest)?,
+        Target::Proc(rest) => {
+            // Named where it's mounted (a `/proc` may be mounted anywhere).
+            let mut entry = proc::open(p, &ByRef(mem), &rest)?;
+            let at_proc = if rest.is_empty() { b"/proc".to_vec() } else { [b"/proc/", rest.as_slice()].concat() };
+            if entry.path.as_deref() == Some(at_proc.as_slice()) {
+                entry.path = Some(r.guest);
+            }
+            entry
+        }
         Target::Dev(path) => crate::drm::open(&path, r.guest)?,
         Target::Shm(name) => {
             let darwin = abi::open_flags_to_darwin(flags);
@@ -462,7 +502,7 @@ pub(super) fn faccessat<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd: u6
 }
 
 pub(super) fn mkdirat<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd: u64, path: u64, mode: u64) -> Result<i64, i64> {
-    let h = host_only(resolve(p, mem, dirfd, path, false)?)?;
+    let h = host_only(creating(resolve(p, mem, dirfd, path, false)?)?)?;
     ok(unsafe { libc::mkdir(h.as_ptr(), (mode as u32 & !p.umask()) as libc::mode_t) } as i64).map(|_| 0)
 }
 
@@ -474,7 +514,7 @@ pub(super) fn mknodat<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd: u64,
     const S_IFREG: u32 = 0o100000;
     const S_IFSOCK: u32 = 0o140000;
     let perm = (mode as u32 & 0o7777 & !p.umask()) as libc::mode_t;
-    let h = host_only(resolve(p, mem, dirfd, path, false)?)?;
+    let h = host_only(creating(resolve(p, mem, dirfd, path, false)?)?)?;
     let r = match mode as u32 & S_IFMT {
         S_IFIFO => unsafe { libc::mkfifo(h.as_ptr(), perm) },
         0 | S_IFREG | S_IFSOCK => {
@@ -493,7 +533,7 @@ pub(super) fn unlinkat<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd: u64
     if flags & !at::REMOVEDIR != 0 {
         return Err(errno::EINVAL);
     }
-    let r = resolve(p, mem, dirfd, path, false)?;
+    let r = changing(resolve(p, mem, dirfd, path, false)?)?;
     if let Target::Shm(name) = &r.target {
         return if flags & at::REMOVEDIR != 0 { Err(errno::ENOTDIR) } else { shm::unlink_named(name).map(|()| 0) };
     }
@@ -506,7 +546,7 @@ pub(super) fn unlinkat<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd: u64
 /// followed.
 pub(super) fn symlinkat<M: GuestMemory + ?Sized>(p: &Process, mem: &M, target: u64, dirfd: u64, path: u64) -> Result<i64, i64> {
     let target = CString::new(path_arg(mem, target)?).map_err(|_| errno::EINVAL)?;
-    let h = host_only(resolve(p, mem, dirfd, path, false)?)?;
+    let h = host_only(creating(resolve(p, mem, dirfd, path, false)?)?)?;
     ok(unsafe { libc::symlink(target.as_ptr(), h.as_ptr()) } as i64).map(|_| 0)
 }
 
@@ -516,7 +556,7 @@ pub(super) fn linkat<M: GuestMemory + ?Sized>(p: &Process, mem: &M, olddir: u64,
     }
     let follow = flags & at::SYMLINK_FOLLOW != 0;
     let old = host_only(resolve(p, mem, olddir, old, follow)?)?;
-    let new = host_only(resolve(p, mem, newdir, new, false)?)?;
+    let new = host_only(creating(resolve(p, mem, newdir, new, false)?)?)?;
     // With a host root the path is unresolved, so the host must follow.
     let hf = if follow { libc::AT_SYMLINK_FOLLOW } else { 0 };
     ok(unsafe { libc::linkat(libc::AT_FDCWD, old.as_ptr(), libc::AT_FDCWD, new.as_ptr(), hf) } as i64).map(|_| 0)
@@ -529,13 +569,13 @@ pub(super) fn renameat2<M: GuestMemory + ?Sized>(p: &Process, mem: &M, olddir: u
         fcntl::RENAME_EXCHANGE => libc::RENAME_SWAP,
         _ => return Err(errno::EINVAL),
     };
-    let old = host_only(resolve(p, mem, olddir, old, false)?)?;
-    let new = host_only(resolve(p, mem, newdir, new, false)?)?;
+    let old = host_only(changing(resolve(p, mem, olddir, old, false)?)?)?;
+    let new = host_only(changing(resolve(p, mem, newdir, new, false)?)?)?;
     ok(unsafe { libc::renamex_np(old.as_ptr(), new.as_ptr(), host_flags) } as i64).map(|_| 0)
 }
 
 pub(super) fn fchmodat<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd: u64, path: u64, mode: u64) -> Result<i64, i64> {
-    let h = host_only(resolve(p, mem, dirfd, path, true)?)?;
+    let h = host_only(changing(resolve(p, mem, dirfd, path, true)?)?)?;
     ok(unsafe { libc::chmod(h.as_ptr(), mode as libc::mode_t) } as i64).map(|_| 0)
 }
 
@@ -545,7 +585,7 @@ pub(super) fn fchmod(p: &Process, fd: u64, mode: u64) -> Result<i64, i64> {
 
 pub(super) fn fchownat<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd: u64, path: u64, uid: u64, gid: u64, flags: u64) -> Result<i64, i64> {
     let follow = flags & at::SYMLINK_NOFOLLOW == 0;
-    let h = host_only(resolve(p, mem, dirfd, path, follow)?)?;
+    let h = host_only(changing(resolve(p, mem, dirfd, path, follow)?)?)?;
     let f = if follow { libc::chown } else { libc::lchown };
     ok(unsafe { f(h.as_ptr(), uid as u32, gid as u32) } as i64).map(|_| 0)
 }
@@ -574,7 +614,7 @@ pub(super) fn utimensat<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd: u6
         return ok(unsafe { libc::futimens(p.fds.host(dirfd)?, ts_ptr) } as i64).map(|_| 0);
     }
     let follow = flags & at::SYMLINK_NOFOLLOW == 0;
-    let h = host_only(resolve(p, mem, dirfd, path, follow)?)?;
+    let h = host_only(changing(resolve(p, mem, dirfd, path, follow)?)?)?;
     let hf = if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
     ok(unsafe { libc::utimensat(libc::AT_FDCWD, h.as_ptr(), ts_ptr, hf) } as i64).map(|_| 0)
 }
@@ -583,7 +623,7 @@ pub(super) fn truncate<M: GuestMemory + ?Sized>(p: &Process, mem: &M, path: u64,
     if (len as i64) < 0 {
         return Err(errno::EINVAL);
     }
-    let h = host_only(resolve(p, mem, at::FDCWD as u64, path, true)?)?;
+    let h = host_only(changing(resolve(p, mem, at::FDCWD as u64, path, true)?)?)?;
     ok(unsafe { libc::truncate(h.as_ptr(), len as i64) } as i64).map(|_| 0)
 }
 

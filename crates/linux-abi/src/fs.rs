@@ -7,7 +7,7 @@ use std::{
         fd::{AsRawFd, OwnedFd, RawFd},
         unix::ffi::{OsStrExt, OsStringExt},
     },
-    path::{Path, PathBuf},
+    path::PathBuf,
     cell::RefCell,
     sync::{
         atomic::AtomicU64,
@@ -18,6 +18,7 @@ use std::{
 use crate::{
     abi::at,
     errno,
+    mount::{Source, Special, Table},
     wire::{Decoder, Encoder, Truncated},
 };
 
@@ -496,31 +497,35 @@ pub enum Target {
 pub struct Resolved {
     pub guest: Vec<u8>,
     pub target: Target,
+    /// It's on a read-only mount: what would change it is EROFS.
+    pub read_only: bool,
 }
 
 /// Where guest paths land on the host.
 ///
-/// With a separate guest root, paths are resolved here, component by
-/// component, so symlinks behave as they would on Linux with `root` as `/` (an
-/// absolute link target stays inside the root). When the root is the host's
-/// `/`, macOS resolves paths itself with the same semantics, so they're passed
-/// through untouched — the per-component walk costs ~15x a native `stat`.
-/// Either way, some paths are special: `/proc` is emulated, `/dev`
-/// entries are the host's devices, and what's in `/dev/shm` (where
-/// `shm_open` puts shared memory) is shared memory objects.
+/// Paths go through the process's mount table ([`crate::mount`]): to
+/// begin with, a host directory as `/`, the emulated `/proc` and the
+/// host's devices on `/dev`, and any `--bind`s; then whatever the process
+/// mounts. With a separate guest root, paths are resolved here, component
+/// by component, so symlinks behave as they would on Linux with `root` as
+/// `/` (an absolute link target stays inside the root). When the root is
+/// the host's `/` and nothing has been mounted, macOS resolves paths itself
+/// with the same semantics, so they're passed through untouched — the
+/// per-component walk costs ~15x a native `stat`. Either way, some paths
+/// are special: `/proc` is emulated, `/dev` entries are the host's devices,
+/// and what's in `/dev/shm` (where `shm_open` puts shared memory) is shared
+/// memory objects, whatever is mounted on `/dev`.
 ///
 /// This is a compatibility mapping, not a sandbox: the guest runs with the
 /// user's own permissions and `..` or `*at()` tricks can reach host files.
 #[derive(Debug)]
 pub struct Filesystem {
-    root: PathBuf,
     /// Guest working directory, absolute and resolved (shared by threads).
     cwd: RwLock<Vec<u8>>,
     /// Host directory for runtime-private files (`/dev/shm`, abstract sockets).
     private: PathBuf,
-    /// Bind mounts: (guest path, host path), both absolute and without a
-    /// trailing slash, longest guest path first.
-    binds: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The mount table (shared by threads; a fork gets a copy).
+    table: RwLock<Table>,
 }
 
 fn components(path: &[u8]) -> impl DoubleEndedIterator<Item = &[u8]> {
@@ -537,13 +542,6 @@ fn join(parts: &[Vec<u8>]) -> Vec<u8> {
         out.push(b'/');
     }
     out
-}
-
-/// The part of `path` below `dir` ("" for `dir` itself, else starting with
-/// `/`), if `path` is `dir` or inside it.
-fn below<'a>(path: &'a [u8], dir: &[u8]) -> Option<&'a [u8]> {
-    let rest = path.strip_prefix(dir)?;
-    (rest.is_empty() || rest.starts_with(b"/") || dir == b"/").then_some(rest)
 }
 
 fn nonblocking(file: &OpenFile) -> bool {
@@ -579,21 +577,42 @@ pub fn host_readlink(path: &CString) -> Result<Vec<u8>, i64> {
     Ok(buf)
 }
 
+/// What [`Filesystem::special`] makes of a component.
+enum Step {
+    /// The path is resolved.
+    Done(Resolved),
+    /// Go on to the next component without looking at this one.
+    Skip,
+    /// An ordinary component: look at it on the host.
+    Walk,
+}
+
 impl Filesystem {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         let uid = unsafe { libc::getuid() };
+        let root: PathBuf = root.into();
         Filesystem {
-            root: root.into(),
             cwd: RwLock::new(b"/".to_vec()),
             private: std::env::temp_dir().join(format!("macwl-{uid}")),
-            binds: Vec::new(),
+            table: RwLock::new(Table::new(root.as_os_str().as_bytes())),
         }
+    }
+
+    /// The mount table.
+    pub fn mounts(&self) -> std::sync::RwLockReadGuard<'_, Table> {
+        self.table.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The mount table, to change.
+    pub fn mounts_mut(&self) -> std::sync::RwLockWriteGuard<'_, Table> {
+        self.table.write().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Make the host directory `host` appear at `guest` (absolute), like a
     /// bind mount: paths below it go to the host, and a symlink in there with
     /// an absolute target is resolved from the guest's `/`. As on Linux, the
-    /// mount point must exist in the root; it's created if it doesn't.
+    /// mount point must exist in the root; it's created if it doesn't. Binds
+    /// nest by their paths, whatever order they're made in.
     pub fn bind(&mut self, guest: &[u8], host: impl Into<PathBuf>) -> std::io::Result<()> {
         let guest = normalize(guest);
         if self.is_host_root() || guest == b"/" {
@@ -604,42 +623,48 @@ impl Filesystem {
         std::fs::create_dir_all(std::ffi::OsStr::from_bytes(mount_point.as_bytes()))?;
         let host = host.as_os_str().as_encoded_bytes();
         let host = if host.len() > 1 { host.strip_suffix(b"/").unwrap_or(host) } else { host };
-        self.binds.retain(|(g, _)| *g != guest);
-        self.binds.push((guest, host.to_vec()));
-        self.binds.sort_by_key(|(g, _)| std::cmp::Reverse(g.len()));
+        let t = self.table.get_mut().unwrap_or_else(|e| e.into_inner());
+        let pristine = t.pristine;
+        let is_bind = |m: &crate::mount::Mount| m.parent != 0 && matches!(m.source, Source::Host(_)) && m.fstype.is_empty();
+        let mut binds: Vec<(Vec<u8>, Vec<u8>)> = t
+            .mounts
+            .iter()
+            .filter(|m| is_bind(m) && m.point != guest)
+            .filter_map(|m| if let Source::Host(h) = &m.source { Some((m.point.clone(), h.clone())) } else { None })
+            .collect();
+        binds.push((guest, host.to_vec()));
+        binds.sort_by_key(|(g, _)| g.len());
+        t.mounts.retain(|m| !is_bind(m));
+        for (g, h) in binds {
+            t.mount(&g, Source::Host(h), 0, b"", b"").map_err(|_| std::io::ErrorKind::InvalidInput)?;
+        }
+        t.pristine = pristine;
         Ok(())
     }
 
     pub fn encode(&self, e: &mut Encoder) {
-        e.bytes(self.root.as_os_str().as_bytes()).bytes(&self.cwd()).bytes(self.private.as_os_str().as_bytes());
-        e.u64(self.binds.len() as u64);
-        for (guest, host) in &self.binds {
-            e.bytes(guest).bytes(host);
-        }
+        e.bytes(&self.cwd()).bytes(self.private.as_os_str().as_bytes());
+        self.mounts().encode(e);
     }
 
     pub fn decode(d: &mut Decoder) -> Result<Self, Truncated> {
-        let path = |b: Vec<u8>| PathBuf::from(std::ffi::OsString::from_vec(b));
-        let (root, cwd, private) = (path(d.bytes()?), d.bytes()?, path(d.bytes()?));
-        let n = d.count(16)?;
-        let binds = (0..n).map(|_| Ok((d.bytes()?, d.bytes()?))).collect::<Result<_, Truncated>>()?;
-        Ok(Filesystem { root, cwd: RwLock::new(cwd), private, binds })
+        let (cwd, private) = (d.bytes()?, PathBuf::from(std::ffi::OsString::from_vec(d.bytes()?)));
+        let table = Table::decode(d)?;
+        Ok(Filesystem { cwd: RwLock::new(cwd), private, table: RwLock::new(table) })
     }
 
-    pub fn root(&self) -> &Path {
-        &self.root
+    /// The host directory the guest's `/` started as (or is, after a
+    /// `pivot_root`, if it's one).
+    pub fn root(&self) -> PathBuf {
+        match &self.mounts().mounts[0].source {
+            Source::Host(h) => PathBuf::from(std::ffi::OsStr::from_bytes(h)),
+            Source::Special(..) => PathBuf::new(),
+        }
     }
 
-    /// Where the guest's `/` and each bind come from: (guest, host) pairs.
-    pub fn mounts(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
-        let mut out = vec![(b"/".to_vec(), self.root.as_os_str().as_encoded_bytes().to_vec())];
-        out.extend(self.binds.iter().rev().cloned());
-        out
-    }
-
-    /// Whether the guest sees the host's own `/`.
+    /// Whether the guest sees the host's own `/` (and nothing mounted).
     pub fn is_host_root(&self) -> bool {
-        self.root == Path::new("/")
+        self.mounts().host_root()
     }
 
     pub fn cwd(&self) -> Vec<u8> {
@@ -648,6 +673,27 @@ impl Filesystem {
 
     pub fn set_cwd(&self, guest_abs: Vec<u8>) {
         *self.cwd.write().unwrap_or_else(|e| e.into_inner()) = guest_abs;
+    }
+
+    /// `pivot_root` of two resolved guest directories (see
+    /// [`Table::pivot_root`]), the working directory moving with it.
+    pub fn pivot_root(&self, new: &[u8], old: &[u8]) -> Result<(), i64> {
+        let mut t = self.mounts_mut();
+        let (new, old) = (t.ns(new), t.ns(old));
+        let rebase = t.pivot_root(&new, &old)?;
+        let cwd = t.ns(&self.cwd());
+        self.set_cwd(rebase(&cwd));
+        Ok(())
+    }
+
+    /// `chroot` to a resolved guest directory. The working directory stays
+    /// where it is: inside the new root, it's named from it; outside, it's
+    /// taken as the root.
+    pub fn chroot(&self, guest: &[u8]) {
+        let mut t = self.mounts_mut();
+        let (root, cwd) = (t.ns(guest), t.ns(&self.cwd()));
+        t.chroot(&root);
+        self.set_cwd(t.guest(&cwd).unwrap_or_else(|| b"/".to_vec()));
     }
 
     /// Absolute, normalised guest path for `path` relative to the guest cwd
@@ -665,41 +711,38 @@ impl Filesystem {
 
     /// Host path for an absolute guest path, taken literally.
     pub fn host_path(&self, guest_abs: &[u8]) -> Result<CString, i64> {
-        for (guest, host) in &self.binds {
-            if let Some(rest) = below(guest_abs, guest) {
-                let mut out = host.clone();
-                out.extend_from_slice(rest);
-                return cstring(out);
-            }
+        let t = self.mounts();
+        match Self::host_in(&t, &normalize(guest_abs))? {
+            Some((host, _)) => Ok(host),
+            None => Err(errno::EINVAL),
         }
-        let mut host = self.root.as_os_str().as_encoded_bytes().to_vec();
-        if host.last() == Some(&b'/') {
-            host.pop();
+    }
+
+    /// The host path of a (normalised) guest path, and whether its mount is
+    /// read-only; None if it's in an emulated tree.
+    fn host_in(t: &Table, guest: &[u8]) -> Result<Option<(CString, bool)>, i64> {
+        match t.source_of(&t.ns(guest)).ok_or(errno::ENOENT)? {
+            (Source::Host(h), ro) => Ok(Some((cstring(h)?, ro))),
+            (Source::Special(..), _) => Ok(None),
         }
-        host.extend_from_slice(guest_abs);
-        cstring(host)
     }
 
     /// The guest's name for a host path (for socket addresses the host hands
-    /// back): inside the root, the path below it; otherwise the host path.
+    /// back): inside a mounted host directory, the path below its mount
+    /// point (the most specific one: a root kept inside a bound directory,
+    /// say /tmp, is still the guest's `/`); otherwise the host path.
     pub fn guest_path_of_host(&self, host: &[u8]) -> Vec<u8> {
-        let root = self.root.as_os_str().as_encoded_bytes();
-        let root = if root.len() > 1 { root.strip_suffix(b"/").unwrap_or(root) } else { root };
-        // The most specific match wins: a root kept inside a bound directory
-        // (say /tmp) is still the guest's `/`.
-        let best = self
-            .binds
+        let t = self.mounts();
+        t.mounts
             .iter()
-            .map(|(g, h)| (g.as_slice(), h.as_slice()))
-            .chain([(&b""[..], root)])
-            .filter_map(|(g, h)| below(host, h).map(|rest| (h.len(), g, rest)))
-            .max_by_key(|&(len, ..)| len);
-        match best {
-            Some((_, b"", _)) if root == b"/" => host.to_vec(),
-            Some((_, b"", b"")) => b"/".to_vec(),
-            Some((_, guest, rest)) => [guest, rest].concat(),
-            None => host.to_vec(),
-        }
+            .enumerate()
+            .filter_map(|(i, m)| {
+                let Source::Host(h) = &m.source else { return None };
+                let rest = crate::mount::below(host, h)?;
+                Some(((h.len(), i), crate::mount::under(&t.guest(&m.point)?, rest)))
+            })
+            .max_by_key(|(key, _)| *key)
+            .map_or_else(|| host.to_vec(), |(_, guest)| guest)
     }
 
     /// A host directory under the runtime's private directory, created on
@@ -731,7 +774,8 @@ impl Filesystem {
         } else {
             fds.get(dirfd)?.path.clone().ok_or(errno::ENOTDIR)?
         };
-        if self.is_host_root() {
+        let t = self.mounts();
+        if t.host_root() {
             // The host resolves the path as Linux would. `guest` is only
             // lexical here (`..` after a symlink may differ); callers that
             // keep it refine it from the host (see `openat`, `chdir`).
@@ -743,7 +787,7 @@ impl Filesystem {
             let guest = normalize(&joined);
             let special = |prefix: &[u8]| guest == prefix || guest.strip_prefix(prefix).is_some_and(|r| r.starts_with(b"/"));
             if !special(b"/proc") && !special(b"/dev") && !(crate::drm::enabled() && special(b"/sys")) {
-                return Ok(Resolved { target: Target::Host(cstring(joined)?), guest });
+                return Ok(Resolved { target: Target::Host(cstring(joined)?), guest, read_only: false });
             }
         }
         let mut todo: VecDeque<Vec<u8>> = components(&base).chain(components(path)).map(<[u8]>::to_vec).collect();
@@ -758,19 +802,16 @@ impl Filesystem {
                 }
                 _ => done.push(c),
             }
-            if let Some(special) = self.special(&done, &todo, follow)? {
-                return Ok(special);
-            }
-            // `/dev` is the host's whatever the root holds; the next
-            // component decides (see `special`).
-            if matches!(done.as_slice(), [d] if d == b"dev") {
-                continue;
+            match self.special(&t, &done, &todo, follow)? {
+                Step::Done(r) => return Ok(r),
+                Step::Skip => continue,
+                Step::Walk => {}
             }
             let last = todo.is_empty();
             if last && !follow {
                 break;
             }
-            let host = self.host_path(&join(&done))?;
+            let Some((host, _)) = Self::host_in(&t, &join(&done))? else { continue };
             let st = match host_lstat(&host) {
                 Ok(st) => st,
                 // The last component may be about to be created.
@@ -798,85 +839,121 @@ impl Filesystem {
             }
         }
         let guest = join(&done);
-        Ok(Resolved { target: Target::Host(self.host_path(&guest)?), guest })
+        match t.source_of(&t.ns(&guest)).ok_or(errno::ENOENT)? {
+            (Source::Host(h), read_only) => Ok(Resolved { target: Target::Host(cstring(h)?), guest, read_only }),
+            (Source::Special(kind, sub), read_only) => {
+                let target = self.special_target(kind, components(&sub).map(<[u8]>::to_vec).collect(), follow)?;
+                Ok(Resolved { target, guest, read_only })
+            }
+        }
     }
 
-    /// `/proc` and `/dev` handling, checked as each component is resolved.
-    fn special(&self, done: &[Vec<u8>], todo: &VecDeque<Vec<u8>>, follow: bool) -> Result<Option<Resolved>, i64> {
-        // The rest of the path, taken lexically (nothing below is a guest symlink).
+    /// The emulated trees, checked as each component is resolved: the GPU's
+    /// and `/dev/shm` at their own paths, and mounts of `/proc`, devices
+    /// and devpts wherever they are.
+    fn special(&self, t: &Table, done: &[Vec<u8>], todo: &VecDeque<Vec<u8>>, follow: bool) -> Result<Step, i64> {
+        // The rest of the path, taken lexically (nothing below is a guest
+        // symlink); None if a `..` leaves the tree.
         let rest = || {
             let mut parts: Vec<Vec<u8>> = Vec::new();
             for c in todo {
                 match c.as_slice() {
                     b"." => {}
                     b".." => {
-                        parts.pop();
+                        parts.pop()?;
                     }
                     _ => parts.push(c.clone()),
                 }
             }
-            parts
+            Some(parts)
         };
-        let resolved = |guest: Vec<Vec<u8>>, target| Ok(Some(Resolved { guest: join(&guest), target }));
-        // The GPU's render node and sysfs, while it's on.
-        let in_tree = matches!(done, [s] if s == b"sys") || matches!(done, [d, r] if d == b"dev" && r == b"dri");
-        if in_tree && crate::drm::enabled() {
+        let done_with = |below: &[Vec<u8>], target, read_only| {
             let mut guest = done.to_vec();
-            guest.extend(rest());
-            let path = join(&guest);
-            return resolved(guest, Target::Dev(crate::drm::vfs::resolve(&path, follow)?));
-        }
-        match done {
-            [d] if d == b"dev" && todo.is_empty() => resolved(done.to_vec(), Target::Host(cstring(b"/dev".to_vec())?)),
-            [p] if p == b"proc" => {
-                let below = rest();
-                let mut guest = vec![b"proc".to_vec()];
-                guest.extend(below.iter().cloned());
-                resolved(guest, Target::Proc(join(&below)[1..].to_vec()))
-            }
-            [d, name] if d == b"dev" => {
-                let below = rest();
-                let fd_link = |n: &[u8]| {
-                    let mut p = b"self/fd/".to_vec();
-                    p.extend_from_slice(n);
-                    Target::Proc(p)
-                };
-                let target = match name.as_slice() {
-                    b"stdin" => fd_link(b"0"),
-                    b"stdout" => fd_link(b"1"),
-                    b"stderr" => fd_link(b"2"),
-                    b"fd" if !below.is_empty() => fd_link(&below[0]),
-                    // Linux's pseudo-terminal slaves are macOS's /dev/ttysNNN.
-                    b"pts" => match below.as_slice() {
-                        [] => Target::Host(cstring(b"/dev".to_vec())?),
-                        [n] => {
-                            let n: u32 = std::str::from_utf8(n).ok().and_then(|n| n.parse().ok()).ok_or(errno::ENOENT)?;
-                            Target::Host(cstring(format!("/dev/ttys{n:03}").into_bytes())?)
-                        }
-                        _ => return Err(errno::ENOTDIR),
-                    },
-                    // The directory itself is an empty private one; what's in
-                    // it lives in RAM, not in files.
-                    b"shm" => match below.as_slice() {
-                        [] => Target::Host(cstring(self.private_dir("shm")?.into_os_string().into_encoded_bytes())?),
-                        [name] => Target::Shm(name.clone()),
-                        _ => return Err(errno::ENOTDIR),
-                    },
-                    _ => {
-                        let mut host = b"/dev/".to_vec();
-                        host.extend_from_slice(name);
-                        if !below.is_empty() {
-                            host.extend(join(&below));
-                        }
-                        Target::Host(cstring(host)?)
-                    }
-                };
+            guest.extend(below.iter().cloned());
+            Ok(Step::Done(Resolved { guest: join(&guest), target, read_only }))
+        };
+        // The GPU's render node and sysfs, while it's on; shared memory.
+        let drm = matches!(done, [s] if s == b"sys") || matches!(done, [d, r] if d == b"dev" && r == b"dri");
+        let shm = matches!(done, [d, s] if d == b"dev" && s == b"shm");
+        if (drm && crate::drm::enabled()) || shm {
+            let Some(below) = rest() else { return Ok(Step::Skip) };
+            let target = if shm {
+                let comps: Vec<Vec<u8>> = [b"shm".to_vec()].into_iter().chain(below.iter().cloned()).collect();
+                self.dev_target(&comps, follow)?
+            } else {
                 let mut guest = done.to_vec();
-                guest.extend(below);
-                resolved(guest, target)
-            }
-            _ => Ok(None),
+                guest.extend(below.iter().cloned());
+                Target::Dev(crate::drm::vfs::resolve(&join(&guest), follow)?)
+            };
+            return done_with(&below, target, false);
         }
+        let ns = t.ns(&join(done));
+        if let Some(m) = t.special_at(&ns) {
+            let Source::Special(kind, sub) = &m.source else { unreachable!() };
+            let (kind, read_only) = (*kind, m.flags & crate::mount::ms::RDONLY != 0);
+            let mut comps: Vec<Vec<u8>> = components(sub).map(<[u8]>::to_vec).collect();
+            let Some(below) = rest() else { return Ok(Step::Skip) };
+            comps.extend(below.iter().cloned());
+            return done_with(&below, self.special_target(kind, comps, follow)?, read_only);
+        }
+        Ok(Step::Walk)
+    }
+
+    /// Where a path in an emulated tree is.
+    fn special_target(&self, kind: Special, mut comps: Vec<Vec<u8>>, follow: bool) -> Result<Target, i64> {
+        match kind {
+            Special::Proc => Ok(Target::Proc(join(&comps)[1..].to_vec())),
+            Special::Dev => self.dev_target(&comps, follow),
+            Special::Devpts => {
+                comps.insert(0, b"pts".to_vec());
+                self.dev_target(&comps, follow)
+            }
+        }
+    }
+
+    /// Where a path in `/dev` is (its components below `/dev`).
+    fn dev_target(&self, comps: &[Vec<u8>], follow: bool) -> Result<Target, i64> {
+        let Some((name, below)) = comps.split_first() else { return Ok(Target::Host(cstring(b"/dev".to_vec())?)) };
+        let fd_link = |n: &[u8]| {
+            let mut p = b"self/fd/".to_vec();
+            p.extend_from_slice(n);
+            Target::Proc(p)
+        };
+        Ok(match name.as_slice() {
+            b"dri" if crate::drm::enabled() => {
+                let path: Vec<Vec<u8>> = [b"dev".to_vec()].into_iter().chain(comps.iter().cloned()).collect();
+                Target::Dev(crate::drm::vfs::resolve(&join(&path), follow)?)
+            }
+            b"stdin" => fd_link(b"0"),
+            b"stdout" => fd_link(b"1"),
+            b"stderr" => fd_link(b"2"),
+            b"fd" if !below.is_empty() => fd_link(&below[0]),
+            // Linux's pseudo-terminal slaves are macOS's /dev/ttysNNN.
+            b"pts" => match below {
+                [] => Target::Host(cstring(b"/dev".to_vec())?),
+                [n] if n == b"ptmx" => Target::Host(cstring(b"/dev/ptmx".to_vec())?),
+                [n] => {
+                    let n: u32 = std::str::from_utf8(n).ok().and_then(|n| n.parse().ok()).ok_or(errno::ENOENT)?;
+                    Target::Host(cstring(format!("/dev/ttys{n:03}").into_bytes())?)
+                }
+                _ => return Err(errno::ENOTDIR),
+            },
+            // The directory itself is an empty private one; what's in
+            // it lives in RAM, not in files.
+            b"shm" => match below {
+                [] => Target::Host(cstring(self.private_dir("shm")?.into_os_string().into_encoded_bytes())?),
+                [name] => Target::Shm(name.clone()),
+                _ => return Err(errno::ENOTDIR),
+            },
+            _ => {
+                let mut host = b"/dev/".to_vec();
+                host.extend_from_slice(name);
+                if !below.is_empty() {
+                    host.extend(join(below));
+                }
+                Target::Host(cstring(host)?)
+            }
+        })
     }
 }
 
