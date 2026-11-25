@@ -495,12 +495,22 @@ from a static Linux binary.
     vendor file and GBM backends; unwrapped Firefox needs libglvnd, libgbm
     and pciutils on `LD_LIBRARY_PATH` (as nixpkgs' wrapper sets).
     Tests `gtk4_draws_with_gl_and_vulkan`,
-    `firefoxs_gpu_probe_finds_zink_on_venus`. Not yet: dma-bufs between
-    Firefox's processes (every GBM allocation fails: Zink's exportable
-    images need images in host memory, which KosmicKrisp can't do; WebGL
-    frames are copied instead). Its `about:support` hung on audio: an
-    eventfd written twice woke an edge-triggered epoll once (mio's waker,
-    in Firefox's audio IPC server); fixed, each write is an edge.
+    `firefoxs_gpu_probe_finds_zink_on_venus`. Its `about:support` hung on
+    audio: an eventfd written twice woke an edge-triggered epoll once
+    (mio's waker, in Firefox's audio IPC server); fixed, each write is an
+    edge. **GBM dma-bufs** (2026-11-24): Firefox's WebGL frames are
+    dma-bufs it allocates with GBM, and every allocation failed. Now
+    linear ones allocate, export and import, between processes too (test
+    `gbm_dma_bufs_between_processes`, `gpu/gbmshare.c`): virglrenderer
+    offers `VK_EXT_queue_family_foreign` (Zink's condition for dma-bufs),
+    takes dma-buf images as host allocations, and imports shm blobs (this
+    context's or another's) as host memory; KosmicKrisp renders to linear
+    images (our patch); the node keeps PRIME handles on an fd without a
+    context (a GBM device's); the compositor offers the implicit modifier
+    alone, so Firefox asks GBM for linear buffers (with LINEAR offered,
+    Zink ignored it and made a buffer it couldn't export). Non-linear
+    GBM buffers still can't be exported (Zink wants DRM format modifiers,
+    which would change the guest WSI's presenting path).
 13. **Mach-O passthrough.** Let Linux programs run native Mac binaries, as
     WSL runs Windows ones, so a shell in foot can run macOS tools (`open`,
     `pbcopy`, `git`, Xcode's) next to Linux ones. **Works** (tested

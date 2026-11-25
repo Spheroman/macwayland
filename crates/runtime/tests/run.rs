@@ -571,6 +571,28 @@ fn firefoxs_gpu_probe_finds_zink_on_venus() {
     assert!(!text.contains("ERROR"), "{report}");
 }
 
+/// GBM's dma-bufs between processes (docs/gpu.md, "Real apps"), as Firefox
+/// shares its WebGL frames: `gpu/gbmshare.c` makes a linear buffer
+/// (`GBM_BO_USE_LINEAR`; Zink makes it only with VK_EXT_queue_family_foreign,
+/// which virglrenderer offers, and KosmicKrisp renders to linear images
+/// only with our patch), writes a pattern into it, and sends its fd to a
+/// child on a GBM device of its own (an fd with no GPU context: PRIME
+/// imports there too), which imports it (the blob another context made:
+/// host memory over the same pages) and reads the pattern back.
+#[test]
+#[ignore = "needs nix and gpu/build.sh (virglrenderer, KosmicKrisp)"]
+fn gbm_dma_bufs_between_processes() {
+    let gpu = gpu_setup();
+    let mesa = std::path::PathBuf::from(linux_package("mesa"));
+    let out = gpu()
+        .env("MACWL_ENV_GBM_BACKENDS_PATH", mesa.join("lib/gbm"))
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/gpu/gbmshare-linux"))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.starts_with("gbmshare ok"), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+}
+
 /// GTK 4 on the GPU (docs/gpu.md, "Real apps"): nixpkgs' widget factory
 /// draws its window with GSK's GL renderer (EGL, Zink on Venus) and with its
 /// Vulkan renderer (Venus), each frame a GPU blob shared with the

@@ -103,6 +103,19 @@ if [ ! -x "$out/fencebench-linux" ] || [ "$here/fencebench.c" -nt "$out/fenceben
         -L "$(readlink "$out/roots/vulkan-loader")/lib" -lvulkan -Wl,-rpath,"$(readlink "$out/roots/vulkan-loader")/lib" \
         -o "$out/drawbench-mac"
 fi
+# gbmshare (docs/gpu.md, "Real apps"): a GBM dma-buf between two processes.
+if [ ! -x "$out/gbmshare-linux" ] || [ "$here/gbmshare.c" -nt "$out/gbmshare-linux" ]; then
+    root linux-glibc --max-jobs 0 "nixpkgs#legacyPackages.aarch64-linux.glibc^out,dev"
+    root linux-libgbm --max-jobs 0 "nixpkgs#legacyPackages.aarch64-linux.libgbm^out"
+    root lld nixpkgs#llvmPackages.lld
+    gl=$(readlink "$out/roots/linux-glibc")
+    gbm=$(readlink "$out/roots/linux-libgbm")
+    clang --target=aarch64-unknown-linux-gnu -O2 -nostdinc -isystem "$(readlink "$out/roots/linux-glibc-dev")/include" \
+        -isystem "$(clang -print-resource-dir)/include" -c "$here/gbmshare.c" -o "$out/gbmshare.o"
+    "$(readlink "$out/roots/lld")/bin/ld.lld" -o "$out/gbmshare-linux" --dynamic-linker="$gl/lib/ld-linux-aarch64.so.1" \
+        -rpath "$gl/lib" -rpath "$gbm/lib" "$gl/lib/crt1.o" "$gl/lib/crti.o" "$out/gbmshare.o" -L"$gl/lib" -L"$gbm/lib" \
+        -lgbm -lc "$gl/lib/crtn.o"
+fi
 kk=$(readlink "$out/roots/kk-main")
 loader=$(readlink "$out/roots/vulkan-loader")
 echo "export MACWL_GPU=$(cd "$out/bin" && pwd)"

@@ -556,8 +556,9 @@ to an optimal image, then copies it on the GPU into a linear buffer
 exported as a dma-buf, which it presents with `zwp_linux_dmabuf_v1`. Here
 that buffer is a GPU blob, shared memory, which the shell maps and draws
 from as it does a `wl_shm` pool (`Host::frame_dmabuf`); other hosts get a
-copy. (Linear *images* on host memory, the other way, KosmicKrisp can't
-do; buffers it can.) Fable traced what selects the path in Mesa's WSI and
+copy. (Rendering to linear *images* on host memory, the other way,
+KosmicKrisp couldn't do then: it took them only as textures. Our patch
+allows it since 2026-11-24, "Real apps".) Fable traced what selects the path in Mesa's WSI and
 what virglrenderer needed:
 
 - virglrenderer (`gpu/virglrenderer-macos.patch`): advertises
@@ -907,25 +908,79 @@ whether WebRender may use the GPU) then says vendor 1af4, device 1050,
 | WebGL 1 and 2 Driver Renderer | Mesa -- zink Vulkan 1.4(Virtio-GPU Venus ...), OpenGL ES 3.1 |
 | Window Protocol | wayland |
 | WEBRENDER_COMPOSITOR | blocklisted by Firefox itself (FEATURE_FAILURE_WEBRENDER_COMPOSITOR_DISABLED) |
-| DMABUF | available (with libgbm; without it FEATURE_FAILURE_NO_LIBGBM) |
+| DMABUF | available (with libgbm; without it FEATURE_FAILURE_NO_LIBGBM), and used: WebGL frames are GBM dma-bufs |
 
 A test page (gradients, rounded translucent boxes with shadows, a spinning
 conic gradient, a WebGL 2 canvas) draws right; its window's frames are
 GPU blobs.
 
-**No dma-bufs between Firefox's processes yet.** Firefox shares WebGL
-and canvas frames between its content and main processes as dma-bufs it
-allocates with GBM, and every GBM allocation fails on our node
-(`gbm_bo_create`, with or without LINEAR or modifiers; a small test
-program shows it): Zink makes such a buffer as an exportable image, which
-would have to be an image in host-shared memory, and KosmicKrisp can't
-place an image there (step 4: linear *buffers* only). Firefox logs
+**Dma-bufs from GBM.** Firefox shares WebGL and canvas frames as
+dma-bufs it allocates with GBM (`DMABufSurfaceRGBA::CreateGBM`), and at
+first every GBM allocation failed on our node, so Firefox logged
 "SurfaceFactory_DMABUF::Create() failed, fallback to SW buffers" and
-copies the frames through shared memory instead; it works, at a copy a
-frame. Making exportable images work (a linear `MTLTexture` over the
-memory's `MTLBuffer` in KosmicKrisp, or such images faked in
-virglrenderer) is the next thing for Firefox, GBM clients (nested
-compositors) and GDK's dma-buf textures.
+copied frames through shared memory. Five things stood in the way, found
+one after the other with a small GBM program, Mesa's source and the
+LunarG `api_dump` layer in the guest:
+
+1. **Zink offers dma-bufs only with `VK_EXT_queue_family_foreign`**
+   (with `external_memory_fd` and `external_memory_dma_buf`:
+   `caps.dmabuf`, `zink_screen.c`); without it GBM falls back on dumb
+   buffers, which a render node has none of. KosmicKrisp lacks it, so
+   Venus didn't pass it on. virglrenderer now offers it (and takes it out
+   of the device it makes): KosmicKrisp has one GPU and ignores queue
+   family indices in barriers, so an ownership transfer is a plain
+   barrier.
+2. **A dma-buf image is a linear image in host memory**, which
+   KosmicKrisp can make (a linear `MTLTexture` over the memory's
+   `MTLBuffer`; step 4's "linear images on host memory" was wrong: optimal
+   ones are what it can't) but wouldn't let be a **color attachment**, as
+   input attachments are made 2D arrays and Metal has no linear arrays.
+   Our KosmicKrisp patch (`gpu/kosmickrisp-macwl/0002`) allows linear
+   color attachments; a linear image keeps a plain 2D texture and has no
+   input attachment view (read as one, it's a null image). Zink asks for
+   input attachment usage on images it imports.
+3. **virglrenderer translates the handle type**: an image format query or
+   `vkCreateImage` with a dma-buf (or opaque fd) handle type asks the
+   driver about a host allocation instead, and the guest is told it can
+   export and import it (its fd the blob's), as buffers already were.
+4. **Imports of shm blobs**: Venus imports a dma-buf by its resource id,
+   and virglrenderer could import only dma-buf and opaque fds. An shm
+   resource (a blob of this context or, by PRIME, another's) is now
+   imported as host memory too, through a mapping of its own of the same
+   pages (`mach_vm_remap`), so it outlives the resource if the guest
+   closes that before its `vkFreeMemory` reaches the worker. (A resource
+   made from exportable memory held an fd where every other shm resource
+   holds its mapping; it's mapped now too.)
+5. **PRIME on an fd with no context**: Zink turns each dma-buf it exports
+   into a GEM handle on the GBM device's fd, which never has a Venus
+   context; the node kept handles only in the context and said EINVAL.
+   An fd now has handles of its own until it makes a context, which takes
+   them (`drm/node.rs`, `drm/virgl.rs`).
+
+And one in the compositor: it offered XRGB/ARGB with the LINEAR modifier
+as well as INVALID. Firefox asks GBM for the compositor's modifiers
+first; without `VK_EXT_image_drm_format_modifier` Zink ignores an
+explicit LINEAR and makes an optimal image it can't export, and Firefox
+gave up (it falls back only if the allocation itself fails). The
+compositor now offers INVALID alone (the implicit layout, which here is
+always linear), so Mesa refuses the modifier allocation and Firefox takes
+its fallback, `GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR`, which works.
+Mesa's prime buffers say INVALID, so presenting is as before. (Offering
+`VK_EXT_image_drm_format_modifier` instead would also work for Firefox
+but moves the guest WSI from its prime blit to rendering into linear
+images, which the drawable path, "Drawing into the drawable", hooks
+into; not done.)
+
+Now Firefox's WebGL frames are dma-bufs: `CreateGBM`, `Serialize`,
+`ImportSurfaceDescriptor` and `CreateTexture` in its `Dmabuf` log, no
+fallback, the test page's WebGL 2 triangle right. Firefox 160 without a
+GPU process runs WebGL in the main process (remote canvas), so these
+cross between two of its GL contexts, not processes; between processes
+is test `gbm_dma_bufs_between_processes` (`gpu/gbmshare.c`: a linear
+buffer written in one process, imported and read in another). GBM
+allocations without `GBM_BO_USE_LINEAR` still make images that can't be
+exported (Zink needs modifiers for that), and dumb buffers
+(`GBM_BO_USE_WRITE`) fail as on any render node.
 
 Found on the way, not about the GPU:
 
@@ -1015,6 +1070,6 @@ for draws that don't capture.
 - Whether the shell should sample the client's buffer directly or a
   helper-made IOSurface for full-screen clients (spike 4).
 - GBM: Mesa's GBM on a virtio-gpu node without a display (render node
-  only) is what nested Hyprland would use. Tried (2026-11-24, "Real
-  apps"): the device opens, every buffer allocation fails (exportable
-  images).
+  only) is what nested Hyprland would use. Since 2026-11-24 ("Real
+  apps") linear buffers allocate, export and import, between processes
+  too; others can't be exported without DRM format modifiers.

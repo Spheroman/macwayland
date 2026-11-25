@@ -1,0 +1,98 @@
+From d62697e031c4e1a2124bfe2482c6c7a2d96519c7 Mon Sep 17 00:00:00 2001
+From: Jack Wen <noreply@example.invalid>
+Date: Tue, 24 Nov 2026 21:52:48 -0800
+Subject: [PATCH] kk: Let linear images be color attachments
+
+Rendered to through the texture over their memory's buffer. Zink renders
+to linear dma-bufs that way: GBM_BO_USE_LINEAR buffers, and the EGL
+images another process imports (for macwl, Firefox's WebGL and canvas
+frames shared between its processes; docs/gpu.md, "Real apps").
+
+Zink gives an imported one input attachment usage too. Input attachments
+are made 2D arrays, which Metal doesn't allow for linear textures, so a
+linear image stays 2D and has no input attachment view: read as an input
+attachment, it's a null image.
+---
+ src/kosmickrisp/vulkan/kk_image.c        | 22 ++++++++++++----------
+ src/kosmickrisp/vulkan/kk_image_layout.c |  6 ++++--
+ src/kosmickrisp/vulkan/kk_image_view.c   |  5 ++++-
+ 3 files changed, 20 insertions(+), 13 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_image.c b/src/kosmickrisp/vulkan/kk_image.c
+index e5e3b7a..899d9e4 100644
+--- a/src/kosmickrisp/vulkan/kk_image.c
++++ b/src/kosmickrisp/vulkan/kk_image.c
+@@ -107,9 +107,10 @@ kk_get_image_plane_format_features(struct kk_physical_device *pdev,
+       features |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT;
+    }
+ 
+-   /* We disable A8 format due to lower blend pass issues */
+-   if (va_format->color && tiling != VK_IMAGE_TILING_LINEAR &&
+-       vk_format != VK_FORMAT_A8_UNORM) {
++   /* We disable A8 format due to lower blend pass issues. Linear images can
++    * be color attachments too, but never input attachments (see
++    * kk_GetPhysicalDeviceImageFormatProperties2). */
++   if (va_format->color && vk_format != VK_FORMAT_A8_UNORM) {
+       features |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT;
+       features |= VK_FORMAT_FEATURE_2_BLIT_DST_BIT;
+       // TODO_KOSMICKRISP Support snorm formats once the following spec issue is
+@@ -322,15 +323,16 @@ kk_GetPhysicalDeviceImageFormatProperties2(
+        pImageFormatInfo->type == VK_IMAGE_TYPE_3D)
+       return VK_ERROR_FORMAT_NOT_SUPPORTED;
+ 
+-   /* TODO_KOSMICKRISP Linear images cannot be used as color attachments as long
+-    * as input attachments are changed to arrays. Vulkan specifies that any
+-    * image format supporting the color attachment feature also supports being
+-    * used as an input attachment, and Metal disallows arrays for linear
+-    * textures.
++   /* Linear images can be color attachments, rendered to through a texture
++    * over their memory's buffer. Zink renders to linear dma-bufs so
++    * (GBM_BO_USE_LINEAR, and the EGL images another process imports, which
++    * it gives input attachment usage as well). Input attachments are made
++    * arrays (kk_image_layout.c), which Metal disallows for linear textures:
++    * a linear image stays 2D and has no input attachment view, so reading
++    * it as one reads a null image (kk_image_view.c).
+     */
+    if (pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR &&
+-       (all_usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+-                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)))
++       (all_usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+       return VK_ERROR_FORMAT_NOT_SUPPORTED;
+ 
+    if (ycbcr_info && pImageFormatInfo->type != VK_IMAGE_TYPE_2D)
+diff --git a/src/kosmickrisp/vulkan/kk_image_layout.c b/src/kosmickrisp/vulkan/kk_image_layout.c
+index e31bd92..5458652 100644
+--- a/src/kosmickrisp/vulkan/kk_image_layout.c
++++ b/src/kosmickrisp/vulkan/kk_image_layout.c
+@@ -25,8 +25,10 @@ vk_image_to_mtl_texture_type(const struct vk_image *image,
+    switch (image->image_type) {
+    case VK_IMAGE_TYPE_1D:
+    case VK_IMAGE_TYPE_2D:
+-      /* We require input attachments to be arrays */
+-      if (array_layers > 1 || (usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT))
++      /* We require input attachments to be arrays (but Metal has no linear
++       * arrays: a linear image has no input attachment view) */
++      if (array_layers > 1 || ((usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) &&
++                               image->tiling == VK_IMAGE_TILING_OPTIMAL))
+          return samples > 1u ? MTL_TEXTURE_TYPE_2D_ARRAY_MULTISAMPLE
+                              : MTL_TEXTURE_TYPE_2D_ARRAY;
+       return samples > 1u ? MTL_TEXTURE_TYPE_2D_MULTISAMPLE
+diff --git a/src/kosmickrisp/vulkan/kk_image_view.c b/src/kosmickrisp/vulkan/kk_image_view.c
+index d878258..77a807e 100644
+--- a/src/kosmickrisp/vulkan/kk_image_view.c
++++ b/src/kosmickrisp/vulkan/kk_image_view.c
+@@ -220,7 +220,10 @@ kk_image_view_init(struct kk_device *dev, struct kk_image_view *view,
+           * 0, 1) for d/s attachments and render targets cannot have swizzle
+           * according to Metal...
+           */
+-         if (view->vk.usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) {
++         /* (None for a linear image: Metal has no linear arrays. Read as
++          * an input attachment, it's a null image.) */
++         if ((view->vk.usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) &&
++             !plane->layout.linear) {
+             VkImageViewType original_type = view_layout.view_type;
+             bool requires_subresource =
+                view_layout.base_array_layer != 0 || view_layout.base_level != 0;
+-- 
+2.55.0
+

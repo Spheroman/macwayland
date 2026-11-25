@@ -1283,11 +1283,17 @@ pub fn run_with(host: Box<dyn Host>, options: Options) -> Result<(), Box<dyn std
     output.set_preferred(mode);
     let (copies, copied) = channel::channel::<String>();
     let (releases, released) = channel::channel::<wl_buffer::WlBuffer>();
-    // linux-dmabuf: linear XRGB and ARGB, rendered on the guests' node.
+    // linux-dmabuf: XRGB and ARGB, rendered on the guests' node, with the
+    // implicit modifier (INVALID) alone: the GPU's buffers are linear
+    // whatever they say, and its GBM (Zink without modifiers) ignores an
+    // explicit LINEAR, making a buffer it can't export. Offered LINEAR,
+    // Firefox asked for it, got that, and gave up on dma-bufs; offered
+    // INVALID alone, it asks for GBM_BO_USE_LINEAR (docs/gpu.md, "Real
+    // apps"). Mesa's prime buffers say INVALID.
     let mut dmabuf_state = DmabufState::new();
     let formats: Vec<DrmFormat> = [Fourcc::Xrgb8888, Fourcc::Argb8888]
         .into_iter()
-        .flat_map(|code| [Modifier::Linear, Modifier::Invalid].map(|modifier| DrmFormat { code, modifier }))
+        .map(|code| DrmFormat { code, modifier: Modifier::Invalid })
         .collect();
     let feedback = DmabufFeedbackBuilder::new(RENDER_NODE as libc::dev_t, formats).build()?;
     let dmabuf_global = dmabuf_state.create_global_with_default_feedback::<App>(&dh, &feedback);

@@ -328,9 +328,30 @@ pub struct ContextState {
 }
 
 #[derive(Debug, Default)]
-struct Bos {
+pub struct Bos {
     by_handle: HashMap<u32, Arc<Resource>>,
     next: u32,
+}
+
+impl Bos {
+    /// A handle for `r`: the one it has, or a new one.
+    fn add(&mut self, r: Arc<Resource>) -> u32 {
+        if let Some((&h, _)) = self.by_handle.iter().find(|(_, b)| Arc::ptr_eq(b, &r)) {
+            return h;
+        }
+        self.next += 1;
+        self.by_handle.insert(self.next, r);
+        self.next
+    }
+}
+
+/// The blob GEM handle `handle` of the node's fd names (its context's, or
+/// its own without one).
+fn handle_bo(node: &Node, handle: u32) -> Result<Arc<Resource>, i64> {
+    node.handles(|ctx, loose| match ctx {
+        Some(ctx) => ctx.bo(handle),
+        None => loose.by_handle.get(&handle).cloned().ok_or(errno::ENOENT),
+    })
 }
 
 impl Drop for ContextState {
@@ -359,14 +380,7 @@ impl Context {
     }
 
     fn add(&self, r: Arc<Resource>) -> u32 {
-        let mut bos = self.0.bos.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((&h, _)) = bos.by_handle.iter().find(|(_, b)| Arc::ptr_eq(b, &r)) {
-            return h;
-        }
-        bos.next += 1;
-        let h = bos.next;
-        bos.by_handle.insert(h, r);
-        h
+        self.0.bos.lock().unwrap_or_else(|e| e.into_inner()).add(r)
     }
 
     fn bo(&self, handle: u32) -> Result<Arc<Resource>, i64> {
@@ -461,8 +475,19 @@ pub fn ioctl(node: &Arc<Node>, p: &Process, t: &Thread, mem: &dyn GuestMemory, n
             if r != 0 {
                 return Err(errno::ENOMEM);
             }
-            let ctx = Context(Arc::new(ContextState { id, next_fence: AtomicU64::new(1), bos: Mutex::default() }));
-            node.set_context(ctx).map_err(|_| errno::EEXIST)?;
+            // It takes the handles the fd had without it (imports).
+            node.set_context(|bos| {
+                gpu.call(|l| unsafe {
+                    for r in bos.by_handle.values() {
+                        (l.ctx_attach_resource)(id as c_int, r.id as c_int);
+                    }
+                });
+                Ok(Context(Arc::new(ContextState { id, next_fence: AtomicU64::new(1), bos: Mutex::new(bos) })))
+            })
+            .map_err(|_| {
+                gpu.call(|l| unsafe { (l.context_destroy)(id) });
+                errno::EEXIST
+            })?;
             Ok(0)
         }
         // RESOURCE_CREATE_BLOB { u32 blob_mem, blob_flags, bo_handle (out), res_handle (out);
@@ -513,7 +538,7 @@ pub fn ioctl(node: &Arc<Node>, p: &Process, t: &Thread, mem: &dyn GuestMemory, n
         // RESOURCE_INFO { u32 bo_handle; u32 res_handle (out); u32 size (out); u32 blob_mem (out) }
         0x45 => {
             let handle: u32 = mem.read_pod(arg)?;
-            let r = node.context()?.bo(handle)?;
+            let r = handle_bo(node, handle)?;
             mem.write_pod(arg + 4, &[r.id, r.size.min(u32::MAX as u64) as u32, r.blob_mem])?;
             Ok(0)
         }
@@ -529,15 +554,22 @@ pub fn ioctl(node: &Arc<Node>, p: &Process, t: &Thread, mem: &dyn GuestMemory, n
         // GEM_CLOSE { u32 handle; u32 pad }
         0x09 => {
             let handle: u32 = mem.read_pod(arg)?;
-            let ctx = node.context()?;
-            let r = ctx.0.bos.lock().unwrap_or_else(|e| e.into_inner()).by_handle.remove(&handle).ok_or(errno::EINVAL)?;
-            gpu()?.call(|l| unsafe { (l.ctx_detach_resource)(ctx.0.id as c_int, r.id as c_int) });
+            let (r, ctx) = node.handles(|ctx, loose| -> Result<_, i64> {
+                let bos = |b: &mut Bos| b.by_handle.remove(&handle).ok_or(errno::EINVAL);
+                match ctx {
+                    Some(ctx) => Ok((bos(&mut ctx.0.bos.lock().unwrap_or_else(|e| e.into_inner()))?, Some(ctx.0.id))),
+                    None => Ok((bos(loose)?, None)),
+                }
+            })?;
+            if let Some(id) = ctx {
+                gpu()?.call(|l| unsafe { (l.ctx_detach_resource)(id as c_int, r.id as c_int) });
+            }
             Ok(0)
         }
         // PRIME_HANDLE_TO_FD { u32 handle; u32 flags; s32 fd (out) }
         0x2d => {
             let [handle, flags]: [u32; 2] = mem.read_pod(arg)?;
-            let r = node.context()?.bo(handle)?;
+            let r = handle_bo(node, handle)?;
             let dup = unsafe { libc::fcntl(r.fd(), libc::F_DUPFD_CLOEXEC, 3) };
             if dup < 0 {
                 return Err(crate::syscall::last_errno());
@@ -554,7 +586,6 @@ pub fn ioctl(node: &Arc<Node>, p: &Process, t: &Thread, mem: &dyn GuestMemory, n
         0x2e => {
             let fd: i32 = mem.read_pod(arg + 8)?;
             let host = p.fds.host(fd as u64)?;
-            let ctx = node.context()?;
             let gpu = gpu()?;
             let known = identity(host).and_then(|id| gpu.exported.lock().unwrap_or_else(|e| e.into_inner()).get(&id).and_then(Weak::upgrade));
             let r = match known {
@@ -584,8 +615,13 @@ pub fn ioctl(node: &Arc<Node>, p: &Process, t: &Thread, mem: &dyn GuestMemory, n
                 }
             };
             let id = r.id;
-            let handle = ctx.add(r);
-            gpu.call(|l| unsafe { (l.ctx_attach_resource)(ctx.0.id as c_int, id as c_int) });
+            let (handle, ctx) = node.handles(|ctx, loose| match ctx {
+                Some(ctx) => (ctx.add(r), Some(ctx.0.id)),
+                None => (loose.add(r), None),
+            });
+            if let Some(ctx) = ctx {
+                gpu.call(|l| unsafe { (l.ctx_attach_resource)(ctx as c_int, id as c_int) });
+            }
             mem.write_pod(arg, &handle)?;
             Ok(0)
         }

@@ -79,6 +79,11 @@ struct State {
     syncobjs: HashMap<u32, Arc<Syncobj>>,
     next_handle: u32,
     pub(super) gpu: Option<super::virgl::Context>,
+    /// GEM handles while the fd has no context: an fd opened only to
+    /// import and export buffers (a GBM device's: Zink turns each dma-buf
+    /// it exports into a handle on it), which Linux allows without one.
+    /// A context made later takes them.
+    loose: super::virgl::Bos,
 }
 
 impl Node {
@@ -103,13 +108,22 @@ impl Node {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).gpu.clone().ok_or(errno::EINVAL)
     }
 
-    pub(super) fn set_context(&self, c: super::virgl::Context) -> Result<(), i64> {
+    /// Make the fd's context with `make`, which is given the handles it had
+    /// without one.
+    pub(super) fn set_context(&self, make: impl FnOnce(super::virgl::Bos) -> Result<super::virgl::Context, i64>) -> Result<(), i64> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.gpu.is_some() {
             return Err(errno::EBUSY);
         }
-        st.gpu = Some(c);
+        st.gpu = Some(make(std::mem::take(&mut st.loose))?);
         Ok(())
+    }
+
+    /// The fd's GEM handles: its context's, or its own before it has one.
+    pub(super) fn handles<R>(&self, f: impl FnOnce(Option<&super::virgl::Context>, &mut super::virgl::Bos) -> R) -> R {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let State { gpu, loose, .. } = &mut *st;
+        f(gpu.as_ref(), loose)
     }
 }
 
