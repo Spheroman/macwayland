@@ -326,6 +326,30 @@ beta 3).
 - **D3DMetal 4.0b3**: `d3d12-atomic64` still fails as with 3.0 (64-bit
   atomics give 0). No timestamp or pipeline-statistics queries.
 
+**In macwl** (2026-11-25): the same DLLs, unchanged, in Steam's x86-64 Proton
+under FEX in `macwl-run`, inside the Steam Linux Runtime container, with the
+broker on the host (`mwd-helper --broker /tmp/mwd-macwl/sock`;
+`MWD_SOCKET` and `WINEDLLOVERRIDES=d3d11,dxgi=n,b` in the game's
+environment). TCP to 127.0.0.1 and the shared files in `/tmp` work as they
+are. The triangle renders (read back through GDI), and at 1280×720:
+
+| | Whisky's D3DMetal (in process, Mac) | Proxy, Mac host | Proxy, macwl (Proton + FEX) |
+|---|---|---|---|
+| 10k draws, Map + Draw, offscreen | 676–776 fps | 566–619 | 480–502 |
+| 10k draws, Draw only, offscreen | 1373–1377 | 1061–1302 | 1019 |
+| 1k draws, Map + Draw, offscreen | 4330 | 3278 | 2992 |
+| 10k draws, Map + Draw, presented | 120 (display-paced) | 516–544 | 421 |
+| 10 draws, presented | 120 (display-paced) | 2300–4000 (640×480) | 1444 |
+
+So FEX's emulation of the game's side costs 10–20% here; presenting
+through GDI, winex11 and Xwayland (MIT-SHM) costs about 0.2 ms a frame.
+"Presented" in macwl is to the headless compositor. One trap on the way:
+System V shared memory belongs to one `macwl-run` (its processes share
+it, another `macwl-run`'s don't), so an X client started in a second
+`macwl-run` against the first one's Xwayland can't use MIT-SHM, and Wine
+then waits ~250 ms a frame for the image. Games started by Steam are in
+Steam's `macwl-run`.
+
 ## Tests
 
 - The helper replays recorded command streams (a test program's capture)
