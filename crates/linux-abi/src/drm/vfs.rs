@@ -4,9 +4,10 @@
 //! subsystem, uevent, vendor, device, ...}`), as a virtio-gpu on PCI
 //! (1af4:1050), which is what Mesa's Venus looks for.
 //!
-//! Only while the GPU is on (`super::enabled`). `/sys` is then this tree
-//! alone: there's no other sysfs on the host's root, and a distribution's
-//! root has an empty directory there.
+//! Only while the GPU is on (`super::enabled`). `/sys` and its `dev`,
+//! `class` and `bus` are then this tree's; anything else below `/sys` is
+//! the root's own (a distribution's root has an empty directory there; a
+//! Steam root, the CPU topology arm64 Wine reads).
 
 /// The render node's device number.
 pub const MAJOR: u32 = 226;

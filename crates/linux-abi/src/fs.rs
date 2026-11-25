@@ -903,7 +903,14 @@ impl Filesystem {
             Ok(Step::Done(Resolved { guest: join(&guest), target, read_only }))
         };
         // The GPU's render node and sysfs, while it's on; shared memory.
-        let drm = matches!(done, [s] if s == b"sys") || matches!(done, [d, r] if d == b"dev" && r == b"dri");
+        // Below `/sys`, only the GPU tree's own directories are its: the
+        // rest is the root's (a Steam root has the CPU topology there,
+        // which arm64 Wine reads).
+        let gpu_sys = |todo: &VecDeque<Vec<u8>>| match todo.iter().find(|c| c.as_slice() != b".") {
+            None => true,
+            Some(c) => crate::drm::vfs::lookup(&[&b"/sys/"[..], c].concat()).is_some(),
+        };
+        let drm = (matches!(done, [s] if s == b"sys") && gpu_sys(todo)) || matches!(done, [d, r] if d == b"dev" && r == b"dri");
         let shm = matches!(done, [d, s] if d == b"dev" && s == b"shm");
         if (drm && crate::drm::enabled()) || shm {
             let Some(below) = rest() else { return Ok(Step::Skip) };

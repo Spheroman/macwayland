@@ -359,6 +359,31 @@ fn gpu_setup() -> impl Fn() -> std::process::Command {
     }
 }
 
+/// With the GPU on, its sysfs (`/sys/dev`, `/sys/class`, `/sys/bus`) leaves
+/// the rest of the root's `/sys` alone: a Steam root has the CPU topology
+/// in `/sys/devices/system/cpu`, which arm64 Wine builds the registry's
+/// processor keys from (FEX's ARM64EC layer stops without them).
+#[test]
+#[ignore = "needs nix and gpu/build.sh (virglrenderer, KosmicKrisp)"]
+fn the_gpus_sysfs_leaves_the_roots_own() {
+    let gpu = gpu_setup();
+    let cat = std::path::PathBuf::from(linux_package("coreutils")).join("bin/cat");
+    let root = tempfile::tempdir().unwrap();
+    let cpu = root.path().join("sys/devices/system/cpu");
+    std::fs::create_dir_all(&cpu).unwrap();
+    std::fs::write(cpu.join("online"), "0-3\n").unwrap();
+    let out = gpu()
+        .arg("--root")
+        .arg(root.path())
+        .args(["--bind", "/nix:/nix"])
+        .arg(&cat)
+        .args(["/sys/devices/system/cpu/online", "/sys/dev/char/226:128/device/vendor", "/sys/bus/pci/devices/0000:00:02.0/device"])
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout, "0-3\n0x1af4\n0x1050\n", "stderr: {stderr}");
+}
+
 /// A GPU context's worker dying (Metal aborts a process on misuse: why it's
 /// a process of its own) is a lost device to the guest, at once: a
 /// program waiting on fences gets VK_ERROR_DEVICE_LOST rather than hang
