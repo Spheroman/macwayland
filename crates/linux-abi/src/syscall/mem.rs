@@ -70,6 +70,36 @@ pub(super) fn madvise<M: GuestMemory + ?Sized>(p: &Process, mem: &M, addr: u64, 
     }
 }
 
+/// `mincore`: every mapped page is in memory (nothing here is paged out
+/// to the guest's knowledge); a hole in the range is ENOMEM. What it's used
+/// for is that: libglvnd and Mesa ask it whether the pointer given to
+/// `eglGetDisplay` can be read, to tell a `wl_display` from other
+/// platforms' displays, and take any error as no.
+pub(super) fn mincore<M: GuestMemory + ?Sized>(mem: &M, addr: u64, len: u64, vec: u64) -> Result<i64, i64> {
+    const PAGE: u64 = 4096;
+    if !addr.is_multiple_of(PAGE) {
+        return Err(errno::EINVAL);
+    }
+    let end = addr.checked_add(len.next_multiple_of(PAGE)).ok_or(errno::ENOMEM)?;
+    // Covered from addr to end, region after region with no gap.
+    let mut at = addr;
+    for r in mem.regions() {
+        if r.end <= at {
+            continue;
+        }
+        if r.start > at || at >= end {
+            break;
+        }
+        at = r.end;
+    }
+    if at < end {
+        return Err(errno::ENOMEM);
+    }
+    let pages = ((end - addr) / PAGE) as usize;
+    mem.write(vec, &vec![1u8; pages]).map_err(|_| errno::EFAULT)?;
+    Ok(0)
+}
+
 /// The files mapped where, for `/proc/self/maps` (and for naming where a
 /// fault was): start to (end, guest path, offset in the file).
 #[derive(Debug, Default)]

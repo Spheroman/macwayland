@@ -168,6 +168,7 @@ pub const SIGALTSTACK: u64 = 132;
 pub const GETTIMEOFDAY: u64 = 169;
 pub const SYSINFO: u64 = 179;
 pub const MADVISE: u64 = 233;
+pub const MINCORE: u64 = 232;
 pub const CLOCK_NANOSLEEP: u64 = 115;
 pub const CAPGET: u64 = 90;
 pub const TIMES: u64 = 153;

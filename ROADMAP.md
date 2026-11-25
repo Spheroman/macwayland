@@ -395,7 +395,8 @@ from a static Linux binary.
     commits at once, the shell's GPU waits for the client's fence, told by
     macwl-run over a socket) ~0.5 ms (key → GPU done p50; docs/gpu.md);
     for a full-screen client, ~0.4 ms with its frames drawn by the GPU
-    worker straight into the shell's drawable (~1.1 composited).
+    worker straight into the shell's drawable (~1.1 composited). Step 5
+    under way (2026-11-24): GTK 4 and Firefox on the GPU (item 12).
 12. **Real apps.** In progress. Done: `epoll` (on kqueue; a fork child gets
     its own kqueue watching the same fds), `eventfd` and `timerfd` (kqueue
     based, so epoll can watch them), pseudo-terminals (`/dev/ptmx` with
@@ -466,15 +467,40 @@ from a static Linux binary.
     - fontconfig had no `Sans` (GTK's default), so "Sans" was Hiragino;
     - `flock`, `readahead`, `getpriority` and the `sched_get*` queries.
     Still unimplemented, not in the way yet: `quotactl`, `ioprio_get`,
-    `pidfd_open`, `capget`, `prctl(PR_SET_TIMERSLACK)`. One process
-    ends with "unexpected VM exit: reason 3" when the run is killed (not
-    looked at yet). Its sandbox
+    `pidfd_open`, `capget`, `prctl(PR_SET_TIMERSLACK)`. "Unexpected VM
+    exit: reason 3" (Hypervisor.framework's unknown exit) killed it at
+    startup in most early runs on 2026-11-24, at ordinary instructions in
+    libxul right after a page fault there; running the vCPU again carries
+    on, so macwl-run does (docs/gpu.md, "Real apps"; the cause is still
+    unknown). Its sandbox
     needs seccomp-bpf (the dispatcher can enforce filters itself, SIGSYS
     included); namespaces and `chroot` it can do without.
     Diagnostics added for it: `MACWL_FAULTS=1` (each fault that becomes a
     signal: pc, address, and the files and offsets of the frame-pointer
     chain), `/proc/self/maps` names mapped files, and a thread that gets no
     vCPU says so.
+    **On the GPU** (2026-11-24, docs/gpu.md "Real apps"): GTK 4's widget
+    factory draws with GSK's GL renderer (`GSK_RENDERER=gl`, and by
+    default: EGL, Zink on Venus) and its Vulkan renderer
+    (`GSK_RENDERER=vulkan`), and Firefox 160 with WebRender on the GPU
+    (`gfx.webrender.software=false`, hardware WebRender forced by pref;
+    `about:support`: Compositing
+    WebRender, GPU zink on Venus, WebGL 1 and 2 on it), in macwl-shell.
+    The runtime needed: Zink picked for Mesa's loader when the GPU is on
+    (`MESA_LOADER_DRIVER_OVERRIDE=zink`: Mesa took the virgl driver for a
+    virtio-gpu node, which found no virgl context and fell back to llvmpipe
+    without a word), `mincore` (libglvnd and Mesa tell a `wl_display` from
+    other displays with it), and the GPU on `/sys/bus/pci/devices` (libpci,
+    Firefox's GPU probe). `gpu/run.sh` gives guests nixpkgs Mesa's EGL
+    vendor file and GBM backends; unwrapped Firefox needs libglvnd, libgbm
+    and pciutils on `LD_LIBRARY_PATH` (as nixpkgs' wrapper sets).
+    Tests `gtk4_draws_with_gl_and_vulkan`,
+    `firefoxs_gpu_probe_finds_zink_on_venus`. Not yet: dma-bufs between
+    Firefox's processes (every GBM allocation fails: Zink's exportable
+    images need images in host memory, which KosmicKrisp can't do; WebGL
+    frames are copied instead), and `about:support` hangs unless
+    `media.cubeb.force_null_context` (audio: Firefox's main thread spins
+    after starting its audio IPC server).
 13. **Mach-O passthrough.** Let Linux programs run native Mac binaries, as
     WSL runs Windows ones, so a shell in foot can run macOS tools (`open`,
     `pbcopy`, `git`, Xcode's) next to Linux ones. **Works** (tested

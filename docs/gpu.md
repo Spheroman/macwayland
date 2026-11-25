@@ -3,7 +3,8 @@
 Status: steps 1 to 4 done (2026-11-14, below; step 4's latency within
 its target, to confirm on an idle machine): Linux Vulkan and GLES
 programs under macwl-run draw on the Mac's GPU through the runtime's own
-render node. ROADMAP item 11. Costs below are still estimates from measured ones (`docs/processes.md`,
+render node. Step 5 under way (2026-11-24, "Real apps"): GTK 4 (GL and
+Vulkan renderers) and Firefox (WebRender, WebGL) draw on the GPU. ROADMAP item 11. Costs below are still estimates from measured ones (`docs/processes.md`,
 `docs/mn-threads.md`, `docs/d3dmetal-proton.md`). Worked out with a
 second model as design partner, against Mesa main (`c9ce420e`,
 2026-11-14) and upstream virglrenderer (`01637fc`, 2026-11-11).
@@ -363,7 +364,8 @@ ms per pipeline the first time, ~1 ms from Metal's cache.
    Fail: IOSurfaces over a Mach-port channel to the shell, and
    `MTLSharedEvent` ordering.
 5. **Apps**: GTK 4's GL renderer, Firefox with WebRender on GL, Gazebo
-   (GL, then `--render-engine-api-backend vulkan`), DXVK.
+   (GL, then `--render-engine-api-backend vulkan`), DXVK. GTK 4 and
+   Firefox done (2026-11-24, "Real apps").
 
 ## Step 1, 2026-11-14
 
@@ -841,6 +843,113 @@ three drawables fixed 11.78 / 12.86, composited 14.50 / 13.45, native
 11.31; at 1× (never direct) direct on and off alike (11.33 / 13.02). To
 measure again on mains power.
 
+## Real apps, 2026-11-24
+
+GTK 4 and Firefox draw on the GPU, in the headless compositor and in
+macwl-shell, each confirmed by its own renderer report. Nothing in Venus,
+Zink or virglrenderer needed changing; the runtime did:
+
+- **Mesa picked llvmpipe for GL.** Its loader maps the `virtio_gpu`
+  kernel driver to the virgl Gallium driver, which finds no virgl context
+  on our node (Venus only: "No virgl contexts available on host") and
+  falls back to software without a word, for EGL, GLX and GBM alike.
+  `MESA_LOADER_DRIVER_OVERRIDE=zink` picks Zink; macwl-run now sets it
+  for guests when the GPU is on (`MACWL_ENV_MESA_LOADER_DRIVER_OVERRIDE`
+  overrides). GTK 4 got by without it (it refuses GL on llvmpipe, "Not
+  using GL: renderer is llvmpipe", and takes Vulkan); Firefox doesn't.
+- **`mincore`**, unimplemented, is how libglvnd and Mesa tell what
+  `eglGetDisplay` was given (`_eglPointerIsDereferenceable`: can the
+  pointer be read, so is it a `wl_display`?). ENOSYS meant no: the wrong
+  platform, and Firefox's probe reported "libEGL no display". Now every
+  mapped page is resident, a hole is ENOMEM (`linux-abi` `syscall/mem.rs`;
+  `guest/mm.c`).
+- **`/sys/bus/pci/devices`**: libpci (Firefox's probe asks it for the
+  GPU's PCI ids) exits on "Cannot open /sys/bus/pci/devices". The node's
+  sysfs (`drm/vfs.rs`) now lists the GPU there (`0000:00:02.0`, a link to
+  its device directory, with the `irq` and `resource` files libpci reads).
+- `gpu/run.sh` now gives the guest nixpkgs Mesa's EGL vendor file
+  (`__EGL_VENDOR_LIBRARY_FILENAMES`, for libglvnd) and GBM backends
+  (`GBM_BACKENDS_PATH`), which NixOS keeps in `/run/opengl-driver`.
+
+**GTK 4** (nixpkgs' 4.24 `gtk4-widget-factory`, under bash: it's a
+wrapper script; the session's env: icon themes, the SVG pixbuf loader,
+GStreamer's plugins): with `GSK_DEBUG=renderer`, `GSK_RENDERER=gl` says
+"Using renderer 'GskGLRenderer'" (GLES 3.1 through EGL on Wayland, Zink
+on Venus: `eglinfo -B -p wayland` names `zink Vulkan 1.4(Virtio-GPU Venus
+(Apple M5 Pro) (MESA_KOSMICKRISP))`), `GSK_RENDERER=vulkan` "Using renderer
+'GskVulkanRenderer'" (Venus is the guest's only Vulkan device), and
+without `GSK_RENDERER` it takes GL. (`ngl` is now `gl`.) Each frame is a
+GPU blob shared with the compositor (a dma-buf: whole 16 KiB pages), and
+the window draws right in both (checked by eye in macwl-shell, and in the
+headless dumps). GDK's Vulkan "dmabuf" feature (importing dma-bufs) is off:
+it wants `VK_EXT_image_drm_format_modifier`, which virglrenderer hides
+(step 4). Test `gtk4_draws_with_gl_and_vulkan`.
+
+**Firefox** (nixpkgs' 160, `firefox-unwrapped`, sandboxes off with the
+`MOZ_DISABLE_*_SANDBOX` variables as before; in its profile
+`gfx.webrender.software=false`, and hardware WebRender forced with
+`gfx.webrender.all` and `layers.acceleration.force-enabled`, though its
+decision log says both were "available" by default anyway: untried
+without). The unwrapped binary `dlopen`s `libEGL.so.1`, `libgbm.so.1`
+and `libpci.so.3` by name, which nixpkgs' wrapper puts on its
+`LD_LIBRARY_PATH`: libglvnd, libgbm (a package of its own) and pciutils
+here. Its GPU probe (`gfxtest glx -w`, a child process that decides
+whether WebRender may use the GPU) then says vendor 1af4, device 1050,
+`DRI_DRIVER zink`, renderer Zink on Venus, render device
+`/dev/dri/renderD128` (test `firefoxs_gpu_probe_finds_zink_on_venus`), and
+`about:support` (dumped with Marionette, `--marionette` and
+`MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1`, in macwl-shell):
+
+| | |
+|---|---|
+| Compositing | WebRender (not "WebRender (Software)") |
+| GPU #1 | zink Vulkan 1.4(Virtio-GPU Venus (Apple M5 Pro) (MESA_KOSMICKRISP)), 0x1af4 / 0x1050, mesa/zink 26.3.0 |
+| WebGL 1 and 2 Driver Renderer | Mesa -- zink Vulkan 1.4(Virtio-GPU Venus ...), OpenGL ES 3.1 |
+| Window Protocol | wayland |
+| WEBRENDER_COMPOSITOR | blocklisted by Firefox itself (FEATURE_FAILURE_WEBRENDER_COMPOSITOR_DISABLED) |
+| DMABUF | available (with libgbm; without it FEATURE_FAILURE_NO_LIBGBM) |
+
+A test page (gradients, rounded translucent boxes with shadows, a spinning
+conic gradient, a WebGL 2 canvas) draws right; its window's frames are
+GPU blobs.
+
+**No dma-bufs between Firefox's processes yet.** Firefox shares WebGL
+and canvas frames between its content and main processes as dma-bufs it
+allocates with GBM, and every GBM allocation fails on our node
+(`gbm_bo_create`, with or without LINEAR or modifiers; a small test
+program shows it): Zink makes such a buffer as an exportable image, which
+would have to be an image in host-shared memory, and KosmicKrisp can't
+place an image there (step 4: linear *buffers* only). Firefox logs
+"SurfaceFactory_DMABUF::Create() failed, fallback to SW buffers" and
+copies the frames through shared memory instead; it works, at a copy a
+frame. Making exportable images work (a linear `MTLTexture` over the
+memory's `MTLBuffer` in KosmicKrisp, or such images faked in
+virglrenderer) is the next thing for Firefox, GBM clients (nested
+compositors) and GDK's dma-buf textures.
+
+Found on the way, not about the GPU:
+
+- **`about:support` never loads** with audio on: its media section asks
+  for the audio backend (`windowUtils.currentAudioBackend`), which starts
+  cubeb through Firefox's audio IPC server, and the main thread then makes
+  no system call again (spinning in the guest, it seems) while the
+  server's thread waits in `epoll_pwait`. With
+  `media.cubeb.force_null_context=true` it loads. To look at: audio.
+- **`HV_EXIT_REASON_UNKNOWN`** (exit reason 3, "unexpected VM exit"):
+  Firefox's main process died of it in 6 of the session's first 7 runs
+  (with the GPU or not; then none in 4 under `MACWL_STRACE`)
+  (the ROADMAP's "reason 3", item 12), at ordinary instructions in libxul
+  (a load, a store pair, an `adrp`) at a different place each time, most
+  right after a page fault there had been handled (`ESR_EL1` an
+  instruction or data abort at that pc, `ELR_EL1` the pc). Then three more
+  in child processes over the next few runs, and none in 11 after that,
+  as if it happens only while a mapped file's pages are cold on the host
+  (unconfirmed: making them cold needs root). Running the vCPU again
+  carried on correctly every time, so macwl-run now does that, up to 16
+  times in a row at one pc before giving up with the full report (the
+  pc's file and offset, its instruction); `MACWL_UNKNOWN_TRACE=1` logs
+  each one.
+
 ## Transform feedback in KosmicKrisp, 2026-11-14
 
 `gpu/kosmickrisp-transform-feedback/` (ours, ten commits on Mesa
@@ -899,4 +1008,6 @@ for draws that don't capture.
 - Whether the shell should sample the client's buffer directly or a
   helper-made IOSurface for full-screen clients (spike 4).
 - GBM: Mesa's GBM on a virtio-gpu node without a display (render node
-  only) is what nested Hyprland would use; untested.
+  only) is what nested Hyprland would use. Tried (2026-11-24, "Real
+  apps"): the device opens, every buffer allocation fails (exportable
+  images).

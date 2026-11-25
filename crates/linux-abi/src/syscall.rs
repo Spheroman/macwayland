@@ -662,6 +662,7 @@ fn dispatch_call<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &M, 
         nr::MUNMAP => mem::munmap(p, mem, a0, a1),
         nr::MPROTECT => neg(mem.mprotect(a0, a1, a2)),
         nr::MADVISE => mem::madvise(p, mem, a0, a1, a2),
+        nr::MINCORE => mem::mincore(mem, a0, a1, a2),
 
         nr::READ => io::read(p, t, mem, a0, a1, a2),
         nr::WRITE => io::write(p, t, mem, a0, a1, a2),

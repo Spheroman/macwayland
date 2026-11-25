@@ -13,6 +13,7 @@ pub const MEMORY_EXEC: u64 = 1 << 2;
 pub const EXIT_REASON_CANCELED: u32 = 0;
 pub const EXIT_REASON_EXCEPTION: u32 = 1;
 pub const EXIT_REASON_VTIMER_ACTIVATED: u32 = 2;
+pub const EXIT_REASON_UNKNOWN: u32 = 3;
 
 /// General registers (`hv_reg_t`): X0–X30 are 0–30.
 pub mod reg {

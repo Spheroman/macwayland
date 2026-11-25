@@ -497,6 +497,145 @@ fn venus_through_the_render_node() {
     assert!(!passed.contains(" 0/"), "{passed}");
 }
 
+/// macwl-compositor, headless, in `dir` (its frames dumped there as
+/// `frame-N.ppm`, its log in `compositor.log`), for GPU clients.
+fn headless_compositor(dir: &std::path::Path) -> std::process::Child {
+    use std::time::{Duration, Instant};
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let built = std::process::Command::new("cargo").args(["build", "-q", "-p", "macwl-compositor"]).current_dir(root).status().unwrap();
+    assert!(built.success());
+    let log = std::fs::File::create(dir.join("compositor.log")).unwrap();
+    let compositor = std::process::Command::new(format!("{root}/target/debug/macwl-compositor"))
+        .current_dir(dir)
+        .env("XDG_RUNTIME_DIR", dir)
+        .env("RUST_LOG", "info")
+        .stderr(std::process::Stdio::null())
+        .stdout(log)
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !dir.join("wayland-mac").exists() {
+        assert!(start.elapsed() < Duration::from_secs(10), "no compositor");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    compositor
+}
+
+/// A package's other output (`dev`, say), as [`linux_package`].
+fn linux_package_output(name: &str, output: &str) -> std::path::PathBuf {
+    let out = std::process::Command::new("nix")
+        .args(["build", &format!("nixpkgs#legacyPackages.aarch64-linux.{name}.{output}"), "--max-jobs", "0", "--no-link", "--print-out-paths"])
+        .output()
+        .expect("nix");
+    assert!(out.status.success(), "nix build {name}.{output}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap().trim().into()
+}
+
+/// GL through the GPU as real apps find it (docs/gpu.md, "Real apps"):
+/// Firefox's GPU probe (`gfxtest glx -w`, what it decides WebRender's
+/// hardware path by) gets EGL on Wayland with Zink on Venus, not llvmpipe
+/// (macwl-run picks Zink for Mesa's loader: Mesa's choice for a virtio-gpu
+/// node, virgl, finds no virgl context), the GPU as a PCI device
+/// (`/sys/bus/pci`: libpci exits without it), and the render node.
+/// `eglGetDisplay` on a `wl_display` works only with `mincore`, which
+/// libglvnd and Mesa use to tell platforms apart.
+#[test]
+#[ignore = "needs nix and gpu/build.sh (virglrenderer, KosmicKrisp)"]
+fn firefoxs_gpu_probe_finds_zink_on_venus() {
+    let gpu = gpu_setup();
+    let dir = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(dir.path()).unwrap();
+    let mut compositor = headless_compositor(&dir);
+    let firefox = std::path::PathBuf::from(linux_package("firefox-unwrapped"));
+    let mesa = std::path::PathBuf::from(linux_package("mesa"));
+    let libs = ["libglvnd", "pciutils"].map(|p| std::path::PathBuf::from(linux_package(p)).join("lib").display().to_string()).join(":");
+    let out = gpu()
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env("WAYLAND_DISPLAY", "wayland-mac")
+        // What nixpkgs' wrapper (or NixOS's /run/opengl-driver) would give it.
+        .env("MACWL_ENV_LD_LIBRARY_PATH", libs)
+        .env("MACWL_ENV___EGL_VENDOR_LIBRARY_FILENAMES", mesa.join("share/glvnd/egl_vendor.d/50_mesa.json"))
+        .arg(firefox.join("lib/firefox/gfxtest"))
+        .args(["glx", "-w"])
+        .output()
+        .unwrap();
+    let _ = compositor.kill();
+    let _ = compositor.wait();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let report = format!("{text}\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{report}");
+    assert!(text.contains("PCI_VENDOR_ID\n0x1af4\nPCI_DEVICE_ID\n0x1050"), "{report}");
+    assert!(text.contains("DRI_DRIVER\nzink"), "{report}");
+    assert!(text.lines().any(|l| l.starts_with("zink Vulkan") && l.contains("Virtio-GPU Venus")), "{report}");
+    assert!(text.contains("DRM_RENDERDEVICE\n/dev/dri/renderD128"), "{report}");
+    assert!(!text.contains("ERROR"), "{report}");
+}
+
+/// GTK 4 on the GPU (docs/gpu.md, "Real apps"): nixpkgs' widget factory
+/// draws its window with GSK's GL renderer (EGL, Zink on Venus) and with its
+/// Vulkan renderer (Venus), each frame a GPU blob shared with the
+/// compositor (a dma-buf: whole 16 KiB pages), and the frame has the
+/// widgets in it (not one colour).
+#[test]
+#[ignore = "needs nix and gpu/build.sh (virglrenderer, KosmicKrisp)"]
+fn gtk4_draws_with_gl_and_vulkan() {
+    use std::time::{Duration, Instant};
+    let gpu = gpu_setup();
+    let bash = std::path::PathBuf::from(linux_package("bash"));
+    let factory = linux_package_output("gtk4", "dev").join("bin/gtk4-widget-factory");
+    let mesa = std::path::PathBuf::from(linux_package("mesa"));
+    // What GTK apps expect NixOS to have set (as scripts/session.sh).
+    let data = ["adwaita-icon-theme", "hicolor-icon-theme"].map(|p| std::path::PathBuf::from(linux_package(p)).join("share").display().to_string()).join(":");
+    let pixbuf = std::path::PathBuf::from(linux_package("librsvg")).join("lib/gdk-pixbuf-2.0/2.10.0/loaders.cache");
+    let gst = std::path::PathBuf::from(linux_package("gst_all_1.gst-plugins-base")).join("lib/gstreamer-1.0");
+    for (renderer, name) in [("gl", "GskGLRenderer"), ("vulkan", "GskVulkanRenderer")] {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(dir.path()).unwrap();
+        let mut compositor = headless_compositor(&dir);
+        let mut app = gpu()
+            .env("XDG_RUNTIME_DIR", &dir)
+            .env("WAYLAND_DISPLAY", "wayland-mac")
+            .env("MACWL_ENV___EGL_VENDOR_LIBRARY_FILENAMES", mesa.join("share/glvnd/egl_vendor.d/50_mesa.json"))
+            .env("MACWL_ENV_XDG_DATA_DIRS", &data)
+            .env("MACWL_ENV_GDK_PIXBUF_MODULE_FILE", &pixbuf)
+            .env("MACWL_ENV_GST_PLUGIN_SYSTEM_PATH_1_0", &gst)
+            .env("MACWL_ENV_GSK_RENDERER", renderer)
+            .env("MACWL_ENV_GSK_DEBUG", "renderer")
+            .arg(bash.join("bin/bash"))
+            .arg(&factory)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(dir.join("app.err")).unwrap())
+            .spawn()
+            .unwrap();
+        // Until it has drawn a few frames (or 60 s).
+        let start = Instant::now();
+        while !dir.join("frame-2.ppm").exists() && start.elapsed() < Duration::from_secs(60) && app.try_wait().unwrap().is_none() {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        unsafe { libc::kill(app.id() as i32, libc::SIGTERM) };
+        let start = Instant::now();
+        while app.try_wait().unwrap().is_none() {
+            if start.elapsed() > Duration::from_secs(10) {
+                let _ = app.kill();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = compositor.kill();
+        let _ = compositor.wait();
+        let err = std::fs::read_to_string(dir.join("app.err")).unwrap();
+        let log = std::fs::read_to_string(dir.join("compositor.log")).unwrap();
+        assert!(err.contains(&format!("Using renderer '{name}'")), "{renderer}: {err}");
+        let frame = std::fs::read(dir.join("frame-2.ppm")).unwrap_or_else(|e| panic!("{renderer}: no frames: {e}\n{err}"));
+        // PPM: three header lines, then RGB.
+        let px = frame.splitn(4, |&b| b == b'\n').nth(3).unwrap();
+        let colours: std::collections::HashSet<&[u8]> = px.chunks(3).collect();
+        assert!(colours.len() > 100, "{renderer}: {} colours", colours.len());
+        let lens: Vec<usize> = log.lines().filter_map(|l| l.split("pool_len=").nth(1)?.trim().parse().ok()).collect();
+        assert!(!lens.is_empty() && lens.iter().all(|l| l % 16384 == 0), "{renderer}: {lens:?}");
+    }
+}
+
 /// B2: the unmodified Rust Wayland client, built for Linux, opens a window on
 /// macwl-compositor (running here on a thread) and its frames arrive intact.
 #[test]

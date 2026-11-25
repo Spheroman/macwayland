@@ -1024,8 +1024,12 @@ fn run_loop<'scope, 'env>(
 ) -> Result<Next, Error> {
     let process = &proc.abi;
     let mut last_fault = (u64::MAX, 0);
+    // Unknown exits in a row, and where.
+    let mut unknown_exits = (u64::MAX, 0u32);
     // MACWL_FAULTS=1 describes each fault that becomes a signal.
     let faults = std::env::var_os("MACWL_FAULTS").is_some_and(|v| v != "0");
+    // MACWL_UNKNOWN_TRACE=1 describes each unknown exit run again.
+    let unknown_trace = std::env::var_os("MACWL_UNKNOWN_TRACE").is_some_and(|v| v != "0");
     loop {
         // Another thread is ending the process, or exec'ing.
         if process.exiting() {
@@ -1089,7 +1093,7 @@ fn run_loop<'scope, 'env>(
         proc.cpu.left_guest(slot, since);
         let exit = exit?;
         match exit.reason {
-            hv::EXIT_REASON_EXCEPTION => {}
+            hv::EXIT_REASON_EXCEPTION => unknown_exits = (u64::MAX, 0),
             // Kicked by a host signal: handled at the top of the loop. (If it
             // caught the vCPU on its way into the vector, the hvc comes first.)
             // Or by the ticker: the task's slice is used, and others wait. It
@@ -1104,12 +1108,35 @@ fn run_loop<'scope, 'env>(
             }
             // Nothing arms the timer yet; just resume.
             hv::EXIT_REASON_VTIMER_ACTIVATED => continue,
+            // Hypervisor.framework's unknown exit: seen at ordinary loads
+            // and stores in a freshly mapped library (Firefox's libxul),
+            // just after their page fault was handled, rarely and never
+            // twice in a row; nothing has run, and running the vCPU again
+            // carries on (docs/gpu.md, "Real apps"). Again at one pc too
+            // many times, it's reported as before.
+            hv::EXIT_REASON_UNKNOWN if unknown_exits.1 < MAX_UNKNOWN_EXITS => {
+                let pc = vcpu.reg(reg::PC)?;
+                unknown_exits = (pc, if unknown_exits.0 == pc { unknown_exits.1 + 1 } else { 1 });
+                if unknown_trace {
+                    let (elr, esr, far) = (vcpu.sys_reg(sys_reg::ELR_EL1)?, vcpu.sys_reg(sys_reg::ESR_EL1)?, vcpu.sys_reg(sys_reg::FAR_EL1)?);
+                    eprintln!(
+                        "macwl-run: pid {} tid {}: unknown exit at pc {}, cpsr {:#x}, ELR_EL1 {elr:#x}, ESR_EL1 {esr:#x}, FAR_EL1 {far:#x} (#{}): running it again",
+                        process.pid,
+                        thread.tid,
+                        describe_pc(space, process, pc),
+                        vcpu.reg(reg::CPSR)?,
+                        unknown_exits.1
+                    );
+                }
+                continue;
+            }
             other => {
                 let (pc, cpsr) = (vcpu.reg(reg::PC)?, vcpu.reg(reg::CPSR)?);
                 let (elr, esr) = (vcpu.sys_reg(sys_reg::ELR_EL1)?, vcpu.sys_reg(sys_reg::ESR_EL1)?);
                 return Err(Error::Unexpected(format!(
-                    "reason {other}, syndrome {:#x}, pc {pc:#x}, cpsr {cpsr:#x}, ELR_EL1 {elr:#x}, ESR_EL1 {esr:#x}",
-                    exit.exception.syndrome
+                    "reason {other}, syndrome {:#x}, pc {}, cpsr {cpsr:#x}, ELR_EL1 {elr:#x}, ESR_EL1 {esr:#x}",
+                    exit.exception.syndrome,
+                    describe_pc(space, process, pc)
                 )));
             }
         }
@@ -1471,6 +1498,18 @@ fn offload<'scope, 'env>(sh: &'scope Host<'env>, scope: &'scope Scope<'scope, 'e
         }
         Offloaded::Dropped(task) => sh.thread_gone(&task.proc, task.thread.tid),
     }
+}
+
+/// How many unknown exits in a row at one pc are run again.
+const MAX_UNKNOWN_EXITS: u32 = 16;
+
+/// A guest pc for a report: the address, the file mapped there and the
+/// offset in it, and the instruction.
+fn describe_pc(space: &Space, process: &Process, pc: u64) -> String {
+    let at = process.mapped_file(pc).map_or(String::new(), |(path, off)| format!(" ({}+{off:#x})", String::from_utf8_lossy(&path)));
+    let mut insn = [0u8; 4];
+    let insn = linux_abi::GuestMemory::read(space, pc, &mut insn).map_or_else(|_| "?".into(), |_| format!("{:#010x}", u32::from_le_bytes(insn)));
+    format!("{pc:#x}{at}, instruction {insn}")
 }
 
 /// Describe a fault on stderr: where (and in which file, at what offset), the
