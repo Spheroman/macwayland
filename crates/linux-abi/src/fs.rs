@@ -928,6 +928,9 @@ impl Filesystem {
             b"stdout" => fd_link(b"1"),
             b"stderr" => fd_link(b"2"),
             b"fd" if !below.is_empty() => fd_link(&below[0]),
+            // macOS has none: one that reads as zeros (bubblewrap's --dev
+            // binds it). Writes succeed rather than fill up.
+            b"full" if below.is_empty() => Target::Host(cstring(b"/dev/zero".to_vec())?),
             // Linux's pseudo-terminal slaves are macOS's /dev/ttysNNN.
             b"pts" => match below {
                 [] => Target::Host(cstring(b"/dev".to_vec())?),

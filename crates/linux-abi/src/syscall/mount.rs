@@ -20,10 +20,10 @@ use crate::{
     mount::{ms, Source, Special},
 };
 
-/// Whether the process may change its mounts.
-fn may_mount(_p: &Process) -> Result<(), i64> {
-    // MERGE(user namespaces): `if !p.may_admin_mounts() { return Err(errno::EPERM) }`.
-    Ok(())
+/// Whether the process may change its mounts (or its root): as on Linux,
+/// with CAP_SYS_ADMIN in a user namespace of its own (`syscall::ns`).
+fn may_mount(p: &Process) -> Result<(), i64> {
+    if p.may_admin_mounts() { Ok(()) } else { Err(errno::EPERM) }
 }
 
 /// The fd a `/proc` path is a link to (`self/fd/N`), if it's one.
@@ -174,6 +174,7 @@ pub(super) fn pivot_root<M: GuestMemory + ?Sized>(p: &Process, mem: &M, new: u64
 
 /// `chroot(path)`.
 pub(super) fn chroot<M: GuestMemory + ?Sized>(p: &Process, mem: &M, path: u64) -> Result<i64, i64> {
+    may_mount(p)?;
     let r = p.fs.resolve(&p.fds, at::FDCWD as u64, &path_arg(mem, path)?, true)?;
     let Target::Host(h) = &r.target else { return Err(errno::ENOTDIR) };
     let mut st: libc::stat = unsafe { std::mem::zeroed() };

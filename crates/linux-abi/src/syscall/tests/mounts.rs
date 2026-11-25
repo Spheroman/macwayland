@@ -10,6 +10,14 @@ const O_WRONLY: u64 = 1;
 const MNT_DETACH: u64 = 2;
 
 impl T {
+    /// A process that may mount: root in a user namespace of its own, with
+    /// a mount namespace (as `unshare -Urm`).
+    fn with_mounts() -> T {
+        let mut t = T::new();
+        t.ok(nr::UNSHARE, &[CLONE_NEWUSER | CLONE_NEWNS]);
+        t
+    }
+
     fn mount(&mut self, source: Option<&str>, target: &str, fstype: Option<&str>, flags: u64) -> i64 {
         let s = source.map_or(0, |s| self.s(s));
         let d = self.s(target);
@@ -32,7 +40,7 @@ impl T {
         self.call(nr::OPENAT, &[FDCWD, p, flags, 0o644])
     }
 
-    fn read_file(&mut self, path: &str) -> String {
+    fn read_whole(&mut self, path: &str) -> String {
         let fd = self.open(path, O_RDONLY);
         let s = String::from_utf8(self.read_n(fd, 1 << 16)).unwrap();
         self.ok(nr::CLOSE, &[fd]);
@@ -57,7 +65,7 @@ impl T {
 
     /// `/proc/self/mountinfo`'s lines as (id, parent, mount point, options).
     fn mountinfo(&mut self) -> Vec<(u64, u64, String, String)> {
-        self.read_file("/proc/self/mountinfo")
+        self.read_whole("/proc/self/mountinfo")
             .lines()
             .map(|l| {
                 let f: Vec<&str> = l.split(' ').collect();
@@ -68,13 +76,27 @@ impl T {
 }
 
 const BIND: u64 = 4096;
+const CLONE_NEWNS: u64 = 0x20000;
+const CLONE_NEWUSER: u64 = 0x1000_0000;
 const REC: u64 = 16384;
 const RDONLY: u64 = 1;
 const REMOUNT: u64 = 32;
 
 #[test]
-fn bind_mounts_directories_and_files() {
+fn mounts_need_a_user_namespace() {
     let mut t = T::new();
+    t.mkdir("/a");
+    assert_eq!(t.mount(Some("/"), "/a", None, BIND), -errno::EPERM);
+    assert_eq!(t.mount(Some("tmpfs"), "/a", Some("tmpfs"), 0), -errno::EPERM);
+    assert_eq!(t.umount("/proc", 0), -errno::EPERM);
+    assert_eq!(t.path_call(nr::CHROOT, "/a"), -errno::EPERM);
+    t.ok(nr::UNSHARE, &[CLONE_NEWUSER]);
+    assert_eq!(t.mount(Some("/"), "/a", None, BIND), 0);
+}
+
+#[test]
+fn bind_mounts_directories_and_files() {
+    let mut t = T::with_mounts();
     let elsewhere = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(elsewhere.path().join("d/sub")).unwrap();
     std::fs::write(elsewhere.path().join("d/sub/f"), "deep").unwrap();
@@ -85,12 +107,12 @@ fn bind_mounts_directories_and_files() {
     t.p.fs = fs;
     t.mkdir("/a");
     assert_eq!(t.mount(Some("/host/d"), "/a", None, BIND), 0);
-    assert_eq!(t.read_file("/a/sub/f"), "deep");
+    assert_eq!(t.read_whole("/a/sub/f"), "deep");
     // A file onto a file; the target must exist.
     std::fs::write(t.root().join("resolv.conf"), "").unwrap();
     assert_eq!(t.mount(Some("/host/conf"), "/nope", None, BIND), -errno::ENOENT);
     assert_eq!(t.mount(Some("/host/conf"), "/resolv.conf", None, BIND), 0);
-    assert_eq!(t.read_file("/resolv.conf"), "nameserver 1.1.1.1\n");
+    assert_eq!(t.read_whole("/resolv.conf"), "nameserver 1.1.1.1\n");
     assert!(std::fs::read(t.root().join("resolv.conf")).unwrap().is_empty(), "the file under it is untouched");
     // Writes go to the bound file.
     let fd = t.open("/a/new", O_CREAT | O_RDWR);
@@ -105,20 +127,20 @@ fn bind_mounts_directories_and_files() {
     assert_eq!(t.try_open("/c/b/f", O_RDONLY), -errno::ENOENT, "not recursive: /b's mount isn't under /c");
     assert_eq!(t.umount("/c", 0), 0);
     assert_eq!(t.mount(Some("/"), "/c", None, BIND | REC), 0);
-    assert_eq!(t.read_file("/c/b/f"), "deep");
-    assert_eq!(t.read_file("/c/proc/self/comm").is_empty(), false, "/proc came too");
+    assert_eq!(t.read_whole("/c/b/f"), "deep");
+    assert_eq!(t.read_whole("/c/proc/self/comm").is_empty(), false, "/proc came too");
     // Unmounting: not a mount point is EINVAL; one with mounts on it is
     // EBUSY unless detached, which takes them along.
     assert_eq!(t.umount("/c/b/f", 0), -errno::EINVAL);
     assert_eq!(t.umount("/c", 0), -errno::EBUSY);
     assert_eq!(t.umount("/c", MNT_DETACH), 0);
     assert_eq!(t.try_open("/c/b/f", O_RDONLY), -errno::ENOENT);
-    assert_eq!(t.read_file("/b/f"), "deep");
+    assert_eq!(t.read_whole("/b/f"), "deep");
 }
 
 #[test]
 fn tmpfs_and_read_only_mounts() {
-    let mut t = T::new();
+    let mut t = T::with_mounts();
     std::fs::create_dir_all(t.root().join("usr/lib")).unwrap();
     std::fs::write(t.root().join("usr/lib/x"), "x").unwrap();
     // A tmpfs is empty, and its own.
@@ -129,12 +151,12 @@ fn tmpfs_and_read_only_mounts() {
     let fd = t.open("/tmp/new", O_CREAT | O_RDWR);
     t.write_str(fd, "in tmpfs");
     assert!(!t.root().join("tmp/new").exists());
-    assert_eq!(t.read_file("/tmp/new"), "in tmpfs");
+    assert_eq!(t.read_whole("/tmp/new"), "in tmpfs");
     assert_eq!(t.mount(None, "/tmp", Some("ext4"), 0), -errno::ENODEV);
     // A read-only bind: reading works, changing doesn't.
     assert_eq!(t.mount(Some("/usr"), "/usr", None, BIND | REC), 0);
     assert_eq!(t.mount(Some("none"), "/usr", None, BIND | REMOUNT | RDONLY), 0);
-    assert_eq!(t.read_file("/usr/lib/x"), "x");
+    assert_eq!(t.read_whole("/usr/lib/x"), "x");
     assert_eq!(t.try_open("/usr/lib/x", O_RDWR), -errno::EROFS);
     assert_eq!(t.try_open("/usr/lib/x", O_WRONLY | 0o1000), -errno::EROFS);
     assert_eq!(t.try_open("/usr/lib/y", O_CREAT | O_RDWR), -errno::EROFS);
@@ -166,7 +188,7 @@ fn tmpfs_and_read_only_mounts() {
 
 #[test]
 fn pivot_root_and_chroot() {
-    let mut t = T::new();
+    let mut t = T::with_mounts();
     std::fs::create_dir_all(t.root().join("new/etc")).unwrap();
     std::fs::write(t.root().join("new/etc/os"), "new").unwrap();
     std::fs::create_dir_all(t.root().join("new/old")).unwrap();
@@ -177,16 +199,24 @@ fn pivot_root_and_chroot() {
     t.ok(nr::CHDIR, &[c]);
     assert_eq!(t.pivot_root("/new", "/new/old"), 0);
     assert_eq!(t.getcwd(), "/");
-    assert_eq!(t.read_file("/etc/os"), "new");
-    assert_eq!(t.read_file("/old/marker"), "old");
-    assert_eq!(t.read_file("/old/proc/self/comm").is_empty(), false);
+    assert_eq!(t.read_whole("/etc/os"), "new");
+    assert_eq!(t.read_whole("/old/marker"), "old");
+    assert_eq!(t.read_whole("/old/proc/self/comm").is_empty(), false);
     assert_eq!(t.umount("/old", MNT_DETACH), 0);
     assert_eq!(t.try_open("/old/marker", O_RDONLY), -errno::ENOENT);
     // chroot: paths are from there on.
     std::fs::create_dir_all(t.root().join("new/jail/bin")).unwrap();
+    t.mkdir("/jail/proc");
+    assert_eq!(t.mount(Some("proc"), "/jail/proc", Some("proc"), 0), 0);
     assert_eq!(t.path_call(nr::CHROOT, "/jail"), 0);
     assert_eq!(t.stat_mode("/bin", 0) & 0o170000, 0o040000);
     assert_eq!(t.try_open("/etc/os", O_RDONLY), -errno::ENOENT);
+    // /proc/self/root is the root, as pressure-vessel opens it.
+    assert_eq!(t.readlink("/proc/self/root"), b"/");
+    let fd = t.open("/proc/self/root", O_DIRECTORY);
+    let bin = t.s("bin");
+    let b = t.buf(128);
+    t.ok(nr::NEWFSTATAT, &[fd, bin, b, 0]);
 }
 
 /// What bubblewrap 0.13 does (bubblewrap.c, `main` and `setup_newroot`)
@@ -196,7 +226,7 @@ fn pivot_root_and_chroot() {
 /// through mountinfo, and the second pivot with `pivot_root(".", ".")`.
 #[test]
 fn a_bubblewrap_container() {
-    let mut t = T::new();
+    let mut t = T::with_mounts();
     std::fs::create_dir_all(t.root().join("usr/lib")).unwrap();
     std::fs::write(t.root().join("usr/lib/libc.so"), "libc").unwrap();
     std::fs::create_dir_all(t.root().join("etc")).unwrap();
@@ -286,9 +316,9 @@ fn a_bubblewrap_container() {
     t.ok(nr::CHDIR, &[root]);
     // The container.
     assert_eq!(t.getcwd(), "/");
-    assert_eq!(t.read_file("/usr/lib/libc.so"), "libc");
+    assert_eq!(t.read_whole("/usr/lib/libc.so"), "libc");
     assert_eq!(t.try_open("/usr/lib/libc.so", O_RDWR), -errno::EROFS);
-    assert_eq!(t.read_file("/etc/resolv.conf"), "nameserver 9.9.9.9\n");
+    assert_eq!(t.read_whole("/etc/resolv.conf"), "nameserver 9.9.9.9\n");
     assert_eq!(t.try_open("/etc/secret", O_RDONLY), -errno::ENOENT);
     assert_eq!(t.try_open("/newroot", O_RDONLY), -errno::ENOENT);
     assert_eq!(t.try_open("/oldroot", O_RDONLY), -errno::ENOENT);

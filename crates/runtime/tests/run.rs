@@ -916,6 +916,47 @@ fn user_namespaces() {
     assert!(err.contains("Operation not permitted"), "{err}");
 }
 
+/// bubblewrap (as Steam's pressure-vessel runs it) builds a container in a
+/// guest root: a user namespace, its tmpfs root and the two pivots, binds
+/// of directories and a file, read-only ones (EROFS), `--dev`, `--proc` and
+/// a `--tmpfs`, and its mountinfo; the root outside is left as it was.
+#[test]
+#[ignore = "needs nix"]
+fn bubblewrap_builds_a_container() {
+    let bwrap = std::path::PathBuf::from(linux_package("bubblewrap")).join("bin/bwrap");
+    let cu = std::path::PathBuf::from(linux_package("coreutils")).join("bin");
+    let sh = std::path::PathBuf::from(linux_package("bash")).join("bin/bash");
+    let root = tempfile::tempdir().unwrap();
+    let r = root.path();
+    for dir in ["tmp", "etc", "nix", "usr/lib"] {
+        std::fs::create_dir_all(r.join(dir)).unwrap();
+    }
+    std::fs::write(r.join("usr/lib/f"), "in usr\n").unwrap();
+    std::fs::write(r.join("etc/resolv.conf"), "nameserver 1.1.1.1\n").unwrap();
+    std::fs::write(r.join("etc/secret"), "").unwrap();
+    let script = format!(
+        "export PATH={}; pwd; cat lib/f /etc/resolv.conf; ls /etc; echo x > /usr/lib/g || echo erofs; echo y > /tmp/y && cat /tmp/y; echo z > /dev/null && echo null; ls /dev/pts >/dev/null && echo pts; readlink /proc/self/root; cut -d' ' -f5 /proc/self/mountinfo | tr '\\n' ' '",
+        cu.display()
+    );
+    let out = macwl_run()
+        .arg("--root")
+        .arg(r)
+        .args(["--bind", "/nix:/nix"])
+        .arg(&bwrap)
+        .args(["--unshare-user", "--ro-bind", "/usr", "/usr", "--ro-bind", "/nix", "/nix", "--bind", "/etc/resolv.conf", "/etc/resolv.conf"])
+        .args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--chdir", "/usr"])
+        .arg(&sh)
+        .args(["-c", &script])
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    let want = "/usr\nin usr\nnameserver 1.1.1.1\nresolv.conf\nerofs\ny\nnull\npts\n/\n/ /usr /nix /etc/resolv.conf /dev /dev/null /dev/zero /dev/full /dev/random /dev/urandom /dev/tty /dev/pts /proc /tmp ";
+    assert_eq!(stdout, want, "stderr: {stderr}");
+    assert!(stderr.contains("Read-only file system"), "{stderr}");
+    assert!(!r.join("tmp/y").exists() && !r.join("usr/lib/g").exists());
+}
+
 /// User reads of the ID registers, emulated as Linux does (HWCAP_CPUID):
 /// FEX asks the CPU what it has so. See guest/cpuid.c.
 #[test]

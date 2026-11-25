@@ -184,12 +184,14 @@ memory have no test of their own yet (Steam is the only one so far).
   `/proc/bus/pci`, NETLINK sockets, a D-Bus session and system bus.
 - **Games and the container**: Steam runs native Linux games, and Proton,
   inside the Steam Linux Runtime container (pressure-vessel on
-  bubblewrap), which needs user and mount namespaces. What it takes at
-  least: `unshare`/`clone` with `CLONE_NEWUSER | CLONE_NEWNS` accepted for
-  an unprivileged process (uid/gid maps written to `/proc/self/*_map`),
-  bind mounts (`mount(MS_BIND)`, `MS_REC`, read-only remounts) and
-  `pivot_root` in a per-process mount table, which `--root`/`--bind`
-  already are for a whole host; plus `/proc/self/mountinfo` to match.
+  bubblewrap), which needs user and mount namespaces. Both are there now:
+  `unshare`/`clone` with `CLONE_NEWUSER` (uid/gid maps, capabilities in
+  the namespace), and a mount table per process (`crates/linux-abi/src/mount.rs`):
+  `mount` (binds, `MS_REC`, read-only remounts, tmpfs, proc, devpts),
+  `mount_setattr`, `umount2`, `pivot_root` and `chroot`, with
+  `/proc/self/mountinfo` listing it. nixpkgs' bubblewrap 0.13 builds a
+  container in a guest root (`bubblewrap_builds_a_container`). Not tried
+  yet: pressure-vessel itself.
   The alternative is to start games outside the container
   (`STEAM_RUNTIME=0`-style launch options, or a compatibility tool that
   runs the game directly in our root), which may be enough for arm64

@@ -42,6 +42,8 @@ enum Of {
     TaskDir,
     Exe,
     Cwd,
+    /// Its root directory: always `/` as it sees it.
+    Root,
     Fd(u64),
     Maps,
     Stat,
@@ -78,7 +80,7 @@ enum Generated {
 }
 
 /// The files of a process's directory (and of a thread's, under `task/`).
-const PID_FILES: [(&[u8], Of); 11] = [
+const PID_FILES: [(&[u8], Of); 12] = [
     (b"stat", Of::Stat),
     (b"status", Of::Status),
     (b"statm", Of::Statm),
@@ -88,6 +90,7 @@ const PID_FILES: [(&[u8], Of); 11] = [
     (b"maps", Of::Maps),
     (b"exe", Of::Exe),
     (b"cwd", Of::Cwd),
+    (b"root", Of::Root),
     (b"mounts", Of::Mounts),
     (b"mountinfo", Of::MountInfo),
 ];
@@ -309,6 +312,7 @@ pub(crate) fn readlink(p: &Process, mem: &dyn GuestMemory, rest: &[u8]) -> Resul
     match parse(p, mem, rest)? {
         Node::Pid { pid, what: Of::Exe, .. } => with(p, mem, pid, |q, _| q.exe()).or_else(|_| remote(p, pid).map(|r| r.exe))?.pipe_nonempty(),
         Node::Pid { pid, what: Of::Cwd, .. } => with(p, mem, pid, |q, _| q.fs.cwd()).or_else(|_| remote(p, pid).map(|r| r.cwd)),
+        Node::Pid { what: Of::Root, .. } => Ok(b"/".to_vec()),
         // Another host's process: as the reader's own (a session's
         // processes are in one set of namespaces, as a rule).
         Node::Pid { pid, what: Of::Ns(kind), .. } => Ok(with(p, mem, pid, |q, _| ns::ns_link(q, kind)).unwrap_or_else(|_| ns::ns_link(p, kind))),
@@ -347,7 +351,7 @@ pub(crate) fn stat(p: &Process, mem: &dyn GuestMemory, rest: &[u8], follow: bool
     if !follow {
         let parts: Vec<&[u8]> = rest.split(|&b| b == b'/').filter(|c| !c.is_empty()).collect();
         let link = matches!(parts.as_slice(), [b"self"] | [b"thread-self"])
-            || matches!(parse(p, mem, rest)?, Node::Pid { what: Of::Exe | Of::Cwd | Of::Fd(_) | Of::Ns(_), .. });
+            || matches!(parse(p, mem, rest)?, Node::Pid { what: Of::Exe | Of::Cwd | Of::Root | Of::Fd(_) | Of::Ns(_), .. });
         if link {
             st.st_mode = libc::S_IFLNK | 0o777;
             st.st_nlink = 1;
@@ -392,7 +396,7 @@ pub(crate) fn stat(p: &Process, mem: &dyn GuestMemory, rest: &[u8], follow: bool
         }
         // Like Linux's, these are empty to stat: their size is known only
         // once read.
-        Node::Info(_) | Node::Pid { .. } if !matches!(node, Node::Pid { what: Of::Exe | Of::Cwd | Of::Fd(_), .. }) => {
+        Node::Info(_) | Node::Pid { .. } if !matches!(node, Node::Pid { what: Of::Exe | Of::Cwd | Of::Root | Of::Fd(_), .. }) => {
             st.st_mode = libc::S_IFREG | 0o444;
             st.st_nlink = 1;
             st.st_uid = unsafe { libc::getuid() };
@@ -401,11 +405,12 @@ pub(crate) fn stat(p: &Process, mem: &dyn GuestMemory, rest: &[u8], follow: bool
         }
         // Another host's process's: its paths, as this process sees them
         // (hosts of a session share the filesystem's view).
-        Node::Pid { pid, what: what @ (Of::Exe | Of::Cwd | Of::Fd(_)), .. } if with(p, mem, pid, |_, _| ()).is_err() => {
+        Node::Pid { pid, what: what @ (Of::Exe | Of::Cwd | Of::Root | Of::Fd(_)), .. } if with(p, mem, pid, |_, _| ()).is_err() => {
             let r = remote(p, pid)?;
             let path = match what {
                 Of::Exe => r.exe,
                 Of::Cwd => r.cwd,
+                Of::Root => b"/".to_vec(),
                 Of::Fd(n) => r.fds.into_iter().find(|&(m, _)| m == n).map(|(_, l)| l).filter(|l| l.starts_with(b"/")).ok_or(errno::ENOENT)?,
                 _ => unreachable!(),
             };
@@ -413,6 +418,7 @@ pub(crate) fn stat(p: &Process, mem: &dyn GuestMemory, rest: &[u8], follow: bool
         }
         Node::Pid { pid, what: Of::Exe, .. } => with(p, mem, pid, |q, _| -> Result<i32, i64> { Ok(unsafe { libc::stat(host_of(q, &q.exe())?.as_ptr(), &mut st) }) })??,
         Node::Pid { pid, what: Of::Cwd, .. } => with(p, mem, pid, |q, _| -> Result<i32, i64> { Ok(unsafe { libc::stat(host_of(q, &q.fs.cwd())?.as_ptr(), &mut st) }) })??,
+        Node::Pid { what: Of::Root, .. } => unsafe { libc::stat(host_of(p, b"/")?.as_ptr(), &mut st) },
         Node::Pid { pid, what: Of::Fd(n), .. } => with(p, mem, pid, |q, _| -> Result<i32, i64> {
             let host = q.fds.get(n)?.host.as_raw_fd();
             let r = unsafe { libc::fstat(host, &mut st) };
@@ -506,6 +512,7 @@ pub(crate) fn open(p: &Process, mem: &dyn GuestMemory, rest: &[u8]) -> Result<Fd
         }
         Of::Exe => with(p, mem, pid, |q, _| open_host(q, &q.exe())).or_else(|_| remote(p, pid).map(|r| open_host(p, &r.exe)))?,
         Of::Cwd => with(p, mem, pid, |q, _| open_host(q, &q.fs.cwd())).or_else(|_| remote(p, pid).map(|r| open_host(p, &r.cwd)))?,
+        Of::Root => with(p, mem, pid, |q, _| open_host(q, b"/")).unwrap_or_else(|_| open_host(p, b"/")),
         // Linux reopens the file; sharing the open file is close enough.
         Of::Fd(n) => with(p, mem, pid, |q, _| -> Result<FdEntry, i64> {
             let entry = q.fds.get(n)?;

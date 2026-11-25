@@ -235,6 +235,16 @@ fn open_path<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd: u64, path: &[
                 Err(errno::ENOENT) if flags & 3 == 0 && let Some(contents) = stand_in(p, &r.guest) => {
                     return Ok(p.fds.insert(proc::generated(contents.as_bytes())?.path(r.guest).cloexec(flags & o::CLOEXEC != 0)));
                 }
+                // O_PATH doesn't open a device on Linux, so one that won't
+                // open (/dev/tty without a controlling terminal, as
+                // bubblewrap's --dev binds it) still gives an fd naming it:
+                // /dev/null's, which stats as a device too.
+                Err(errno::ENXIO | errno::ENODEV | errno::EBUSY)
+                    if flags & o::PATH != 0 && crate::fs::host_lstat(&h).is_ok_and(|st| matches!(st.st_mode & libc::S_IFMT, libc::S_IFCHR | libc::S_IFBLK)) =>
+                {
+                    let fd = ok(unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) } as i64)? as i32;
+                    return Ok(p.fds.insert(FdEntry::new(unsafe { OwnedFd::from_raw_fd(fd) }).path(r.guest).cloexec(flags & o::CLOEXEC != 0)));
+                }
                 Err(e) => return Err(e),
             };
             super::tty::slave_opened(p, h.as_bytes(), fd);
@@ -244,8 +254,8 @@ fn open_path<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd: u64, path: &[
         Target::Proc(rest) => {
             // Named where it's mounted (a `/proc` may be mounted anywhere).
             let mut entry = proc::open(p, &ByRef(mem), &rest)?;
-            let at_proc = if rest.is_empty() { b"/proc".to_vec() } else { [b"/proc/", rest.as_slice()].concat() };
-            if entry.path.as_deref() == Some(at_proc.as_slice()) {
+            let at_proc = [b"/proc/", rest.as_slice()].concat();
+            if entry.path.as_deref().is_some_and(|path| path == at_proc || (rest.is_empty() && path == b"/proc")) {
                 entry.path = Some(r.guest);
             }
             entry
@@ -502,7 +512,17 @@ pub(super) fn faccessat<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd: u6
 }
 
 pub(super) fn mkdirat<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd: u64, path: u64, mode: u64) -> Result<i64, i64> {
-    let h = host_only(creating(resolve(p, mem, dirfd, path, false)?)?)?;
+    let r = creating(resolve(p, mem, dirfd, path, false)?)?;
+    // What's in an emulated tree (a /proc mounted there, say) exists.
+    let exists = match &r.target {
+        Target::Proc(rest) => proc::exists(p, &ByRef(mem), rest).is_ok(),
+        Target::Dev(path) => crate::drm::exists(path).is_ok(),
+        Target::Host(_) | Target::Shm(_) => false,
+    };
+    if exists {
+        return Err(errno::EEXIST);
+    }
+    let h = host_only(r)?;
     ok(unsafe { libc::mkdir(h.as_ptr(), (mode as u32 & !p.umask()) as libc::mode_t) } as i64).map(|_| 0)
 }
 
