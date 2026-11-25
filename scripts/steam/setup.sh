@@ -24,14 +24,24 @@ MANIFEST=steam_client_publicbeta_linuxarm64
 mkdir -p "$S/pkg" "$S/roots" "$S/home/bin"
 py() { python3 -I "$here/steamroot.py" "$@"; }
 
-# From nixpkgs (aarch64-linux, from the binary cache): Xwayland, Mesa, xrdb.
+# From nixpkgs (aarch64-linux, from the binary cache): Xwayland, Mesa, xrdb,
+# and Python for Valve's FEX compatibility layer (a Python script, which
+# on other systems runs with the host's).
 root() {
-    [ -e "$S/roots/$1" ] || nix build --max-jobs 0 --out-link "$S/roots/$1" "nixpkgs#legacyPackages.aarch64-linux.$2" >&2
-    readlink "$S/roots/$1"
+    # (Nix names a non-default output's link LINK-OUTPUT.)
+    for l in "$S/roots/$1" "$S/roots/$1"-*; do
+        if [ -e "$l" ]; then readlink "$l"; return; fi
+    done
+    nix build --max-jobs 0 --out-link "$S/roots/$1" "nixpkgs#legacyPackages.aarch64-linux.$2" >&2
+    for l in "$S/roots/$1" "$S/roots/$1"-*; do
+        if [ -e "$l" ]; then readlink "$l"; return; fi
+    done
 }
 xwayland=$(root xwayland xwayland)
 mesa=$(root mesa mesa.out)
 xrdb=$(root xrdb xorg.xrdb)
+python=$(root python3 python3)
+glibc_bin=$(root glibc glibc.bin)
 glibc=$(nix-store -q --references "$mesa" | grep -E -- '-glibc-[0-9.]+(-[0-9]+)?$' | head -1)
 
 # The client's packages, from Valve's CDN, checked.
@@ -73,6 +83,15 @@ if [ ! -e "$steam/steam.sh" ]; then
     ln -sfn "$steam" "$S/home/.steam/steam"
     ln -sfn "$steam" "$S/home/.steam/root"
 fi
+ln -sfn "$python/bin/python3" "$S/root/usr/bin/python3"
+# The library cache: nixpkgs' Mesa's newer dependencies first, then the
+# runtime's (ldconfig keeps the first of a name).
+echo /usr/lib/macwl-mesa > "$S/root/etc/ld.so.conf.d/00-macwl-mesa.conf"
+py ldcache "$S/root/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
+(cd "$S" && HOME=$S/home "$here/../../target/debug/macwl-run" --root "$S/root" "$glibc_bin/bin/ldconfig" -X -f /etc/ld.so.conf -C /etc/ld.so.cache)
+# Where Steam looks for its arm64 launch wrapper (steam-launch-wrapper) when
+# it starts a game.
+ln -sfn "$steam/linuxarm64" "$S/home/.steam/sdkarm64"
 
 # The guest's root: the Steam Runtime platform Steam ships.
 r=$S/root
@@ -100,6 +119,9 @@ if [ ! -e "$r/usr/lib/macwl-mesa" ]; then
         chmod 755 "$lib/$f"
     done
     ln -sfn aarch64-linux-gnu/ld-linux-aarch64.so.1 "$r/usr/lib/ld-linux-aarch64.so.1"
+    # Its loader reads /etc/ld.so.cache, as a distribution's does: programs
+    # started without our LD_LIBRARY_PATH (Steam's games) find the libraries.
+    py ldcache "$lib/ld-linux-aarch64.so.1"
     # Mesa's GL vendor libraries (glvnd's) in place of the runtime's 20.3,
     # which ships without drivers; their dependencies ahead of the
     # runtime's older ones.
