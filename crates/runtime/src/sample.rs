@@ -27,6 +27,8 @@ struct Call {
     call: String,
     since: Instant,
     word: Option<(std::sync::Arc<crate::memory::Space>, u64, u32)>,
+    /// For a read: the file, to see whether it has something to read.
+    file: Option<std::sync::Arc<linux_abi::fs::OpenFile>>,
 }
 
 /// The calls that may block under way, by thread.
@@ -38,8 +40,14 @@ fn calls() -> std::sync::MutexGuard<'static, HashMap<i64, Call>> {
 /// Thread `tid` of process `pid` makes a call that may block (`call`
 /// describes it; `word`, a futex wait's address and expected value).
 /// Made again after it parked, it keeps its start.
-pub fn enter(pid: i64, tid: i64, call: impl FnOnce() -> String, word: Option<(std::sync::Arc<crate::memory::Space>, u64, u32)>) {
-    calls().entry(tid).or_insert_with(|| Call { pid, call: call(), since: Instant::now(), word });
+pub fn enter(
+    pid: i64,
+    tid: i64,
+    call: impl FnOnce() -> String,
+    word: Option<(std::sync::Arc<crate::memory::Space>, u64, u32)>,
+    file: Option<std::sync::Arc<linux_abi::fs::OpenFile>>,
+) {
+    calls().entry(tid).or_insert_with(|| Call { pid, call: call(), since: Instant::now(), word, file });
 }
 
 /// Thread `tid`'s call returned.
@@ -62,7 +70,14 @@ fn list_blocked() {
                     Err(_) => ", word unreadable".into(),
                 }
             });
-            (c.pid, tid, c.call.clone(), c.since.elapsed().as_secs(), word)
+            // A read blocked on a file that has something to read: the
+            // same.
+            let ready = c.file.as_ref().map_or(String::new(), |f| {
+                let mut n: libc::c_int = 0;
+                let fd = std::os::fd::AsRawFd::as_raw_fd(&f.host);
+                if unsafe { libc::ioctl(fd, libc::FIONREAD, &mut n) } == 0 && n > 0 { format!(", {n} bytes to read (READY)") } else { String::new() }
+            });
+            (c.pid, tid, c.call.clone(), c.since.elapsed().as_secs(), word + &ready)
         })
         .collect();
     blocked.sort();
