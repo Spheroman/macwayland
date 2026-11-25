@@ -247,6 +247,11 @@ evaluator finishes. What it took:
 - **POLLHUP whatever was asked**: FEXServer waits for its watch pipe to
   close with `POLLPRI | POLLRDHUP` alone, and Darwin reports a hang-up only
   to a read; it outlived the game and Steam's reaper waited on it.
+- **Reads and writes of regular files are whole**, however long: Wine
+  loads a DLL whose sections aren't page-aligned in the file with one
+  `pread` per section and doesn't check the count. Cut at 16 MiB, Blue
+  Prince's `UnityPlayer.dll` (a 27 MB `.text`) ran zeros, which FEX ran as
+  `add [rax], al`: an access violation in its TLS callback.
 
 To debug a launch outside Steam, the environment `fex-compat-tool` logs
 (`/tmp/fex-compat-tool-PID.log`) and the command line from

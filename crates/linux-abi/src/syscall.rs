@@ -68,9 +68,10 @@ use crate::{
 /// Linux's IOV_MAX.
 const IOV_MAX: u64 = 1024;
 
-/// Largest single read or write we stage through a host buffer. Longer ones
-/// come back short, which Linux allows, so a bogus guest length can't make the
-/// host allocate without bound.
+/// Largest single read or write we stage through a host buffer, so a bogus
+/// guest length can't make the host allocate without bound. Longer ones come
+/// back short, which Linux allows, but of regular files, which it doesn't cut
+/// short: those are made a buffer at a time (`io::whole`).
 const MAX_IO: u64 = 16 << 20;
 
 /// The tids of threads other than a process's first ([`Process::new_tid`]):

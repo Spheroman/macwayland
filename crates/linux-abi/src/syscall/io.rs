@@ -107,17 +107,86 @@ fn write_host(p: &Process, t: &Thread, fd: u64, data: &[u8], off: Option<u64>) -
     }
 }
 
-pub(super) fn read<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, fd: u64, buf: u64, len: u64) -> Result<i64, i64> {
+/// Linux's MAX_RW_COUNT: the most one read or write moves.
+const MAX_RW: u64 = 0x7fff_f000;
+
+/// Whether a read or write of `fd` longer than [`MAX_IO`] is made whole, a
+/// piece at a time: a regular file's or a shared memory file's, which Linux
+/// never cuts short but at the end of the file. Wine reads each section of
+/// a DLL that isn't page-aligned in the file with one pread, and doesn't
+/// look at the count (a Unity game's 27 MB .text came back 16 MB and
+/// zeros). Pipes, sockets and devices may come back short, as on Linux.
+fn whole(p: &Process, fd: u64) -> bool {
+    let Ok(entry) = p.fds.get(fd) else { return false };
+    if !matches!(entry.kind, FileKind::Plain) {
+        return false;
+    }
+    let host = entry.host.as_raw_fd();
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    ShmFile::of(host).is_some() || unsafe { libc::fstat(host, &mut st) == 0 && st.st_mode & libc::S_IFMT == libc::S_IFREG }
+}
+
+/// `read`, or `pread` at `off`: into guest memory at `buf`, through a host
+/// buffer of at most [`MAX_IO`] (filled again for a file read [`whole`]).
+/// A fault or error after some was read ends it with what was.
+fn read_into<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, fd: u64, buf: u64, len: u64, off: Option<u64>) -> Result<i64, i64> {
+    let len = len.min(MAX_RW);
+    let pieces = len > MAX_IO && whole(p, fd);
     let mut data = vec![0u8; len.min(MAX_IO) as usize];
-    let n = read_host(p, t, fd, &mut data, None)?;
-    mem.write(buf, &data[..n as usize])?;
-    Ok(n)
+    let mut done = 0;
+    loop {
+        let want = (len - done).min(MAX_IO) as usize;
+        let n = match read_host(p, t, fd, &mut data[..want], off.map(|o| o + done)) {
+            Ok(n) => n as u64,
+            Err(e) if done == 0 => return Err(e),
+            Err(_) => break,
+        };
+        match mem.write(buf.wrapping_add(done), &data[..n as usize]) {
+            Ok(()) => {}
+            Err(f) if done == 0 => return Err(f.into()),
+            Err(_) => break,
+        }
+        done += n;
+        if !pieces || n < want as u64 || done == len {
+            break;
+        }
+    }
+    Ok(done as i64)
+}
+
+/// `write`, or `pwrite` at `off`: from guest memory at `buf`, as
+/// [`read_into`] reads.
+fn write_from<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, fd: u64, buf: u64, len: u64, off: Option<u64>) -> Result<i64, i64> {
+    let len = len.min(MAX_RW);
+    let pieces = len > MAX_IO && whole(p, fd);
+    let mut data = vec![0u8; len.min(MAX_IO) as usize];
+    let mut done = 0;
+    loop {
+        let want = (len - done).min(MAX_IO) as usize;
+        match mem.read(buf.wrapping_add(done), &mut data[..want]) {
+            Ok(()) => {}
+            Err(f) if done == 0 => return Err(f.into()),
+            Err(_) => break,
+        }
+        let n = match write_host(p, t, fd, &data[..want], off.map(|o| o + done)) {
+            Ok(n) => n as u64,
+            Err(e) if done == 0 => return Err(e),
+            Err(_) => break,
+        };
+        done += n;
+        if !pieces || n < want as u64 || done == len {
+            break;
+        }
+    }
+    Ok(done as i64)
+}
+
+pub(super) fn read<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, fd: u64, buf: u64, len: u64) -> Result<i64, i64> {
+    read_into(p, t, mem, fd, buf, len, None)
 }
 
 pub(super) fn write<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, fd: u64, buf: u64, len: u64) -> Result<i64, i64> {
-    let mut data = vec![0u8; len.min(MAX_IO) as usize];
-    mem.read(buf, &mut data)?;
-    write_host(p, t, fd, &data, None)
+    write_from(p, t, mem, fd, buf, len, None)
 }
 
 pub(super) fn readv<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, fd: u64, iov: u64, count: u64) -> Result<i64, i64> {
@@ -139,19 +208,14 @@ pub(super) fn pread<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, f
     if (off as i64) < 0 {
         return Err(errno::EINVAL);
     }
-    let mut data = vec![0u8; len.min(MAX_IO) as usize];
-    let n = read_host(p, t, fd, &mut data, Some(off))?;
-    mem.write(buf, &data[..n as usize])?;
-    Ok(n)
+    read_into(p, t, mem, fd, buf, len, Some(off))
 }
 
 pub(super) fn pwrite<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, fd: u64, buf: u64, len: u64, off: u64) -> Result<i64, i64> {
     if (off as i64) < 0 {
         return Err(errno::EINVAL);
     }
-    let mut data = vec![0u8; len.min(MAX_IO) as usize];
-    mem.read(buf, &mut data)?;
-    write_host(p, t, fd, &data, Some(off))
+    write_from(p, t, mem, fd, buf, len, Some(off))
 }
 
 pub(super) fn lseek(p: &Process, fd: u64, off: i64, whence: u64) -> Result<i64, i64> {
