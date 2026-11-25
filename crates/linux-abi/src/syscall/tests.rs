@@ -1048,6 +1048,22 @@ fn epoll_on_pipes() {
     assert_eq!(wait(&mut t), 1);
     assert_eq!(t.u32_at(out) & HUP, HUP);
 
+    // Edge-triggered, data arriving between an ADD and a MOD (Xwayland
+    // does both for each new client): the MOD looks again, and the wait
+    // reports it, as on Linux.
+    const ET: u32 = 1 << 31;
+    t.ok(nr::EPOLL_CTL, &[ep, 2, r, 0]);
+    t.ok(nr::CLOSE, &[r]);
+    t.ok(nr::PIPE2, &[fds, 0]);
+    let (r, w) = (t.u32_at(fds) as u64, t.u32_at(fds + 4) as u64);
+    let e = ev(&mut t, IN | ET, 9);
+    t.ok(nr::EPOLL_CTL, &[ep, 1, r, e]);
+    t.write_str(w, "y");
+    t.ok(nr::EPOLL_CTL, &[ep, 3, r, e]);
+    assert_eq!(wait(&mut t), 1, "ready at the MOD");
+    assert_eq!((t.u32_at(out), u64_at(&t, out + 8)), (IN, 9));
+    assert_eq!(wait(&mut t), 0, "edge-triggered: once");
+
     // Regular files can't be watched (they're always ready), as on Linux.
     std::fs::write(t.root().join("f"), b"").unwrap();
     let f = t.open("/f", O_RDONLY);

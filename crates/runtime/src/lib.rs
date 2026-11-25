@@ -381,6 +381,7 @@ impl Host<'_> {
         // Threads that ended without passing `thread_gone` (taken off the
         // run queue as the process ended): their robust futexes now.
         proc.abi.release_all_robust(&*proc.space());
+        proc.abi.release_ipc();
         host::finished(self, &self.table, proc);
     }
 }
@@ -686,6 +687,7 @@ fn run_task<'scope, 'env>(
                 stop_other_threads(sh, &proc);
                 // A new program starts with the default memory model.
                 thread.tso = false;
+                process.release_ipc_at_exec();
                 // Its robust futexes are the old program's: Linux lets them
                 // go at `execve`.
                 process.release_robust(thread.tid, &*space);

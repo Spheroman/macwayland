@@ -21,7 +21,9 @@ mod net;
 mod path;
 pub(crate) mod pidfd;
 mod process;
+mod sem;
 mod signal;
+mod sysvshm;
 mod signalfd;
 mod timer;
 pub mod tty;
@@ -89,6 +91,10 @@ pub struct Process {
     no_new_privs: AtomicBool,
     /// Its private futexes' number, in the futex table's keys.
     futexes: futex::Futexes,
+    /// Its System V semaphore adjustments (`SEM_UNDO`), undone when it ends.
+    sem_undo: sem::Undo,
+    /// Its System V shared memory attachments.
+    sysv_shm: sysvshm::Attached,
     /// Each thread's robust futex list (`set_robust_list`), by tid: what
     /// the core lets go of as the thread ends ([`Process::release_robust`]).
     robust: Mutex<HashMap<i64, u64>>,
@@ -241,6 +247,8 @@ impl Process {
             dumpable: AtomicBool::new(true),
             no_new_privs: AtomicBool::new(false),
             futexes: futex::Futexes::default(),
+            sem_undo: sem::Undo::default(),
+            sysv_shm: sysvshm::Attached::default(),
             robust: Mutex::default(),
             exiting: AtomicBool::new(false),
             tids: std::sync::atomic::AtomicI64::new(0),
@@ -430,6 +438,19 @@ impl Process {
         }
     }
 
+    /// The process has ended: its System V semaphore adjustments
+    /// (`SEM_UNDO`) are undone.
+    pub fn release_ipc(&self) {
+        sem::exit(self);
+        sysvshm::detach_all(self);
+    }
+
+    /// It's replacing its program (`execve`): its System V shared memory
+    /// attachments go with the old program's memory.
+    pub fn release_ipc_at_exec(&self) {
+        sysvshm::detach_all(self);
+    }
+
     /// The process has ended: every thread's robust futexes still held,
     /// as for [`Process::release_robust`].
     pub fn release_all_robust<M: GuestMemory + ?Sized>(&self, mem: &M) {
@@ -578,7 +599,9 @@ fn dispatch_call<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &M, 
         // SCHED_FIFO and SCHED_RR are 1 to 99; the others only 0.
         nr::SCHED_GET_PRIORITY_MAX => sched_priority(a0, 99),
         nr::SCHED_GET_PRIORITY_MIN => sched_priority(a0, 1),
-        nr::FLOCK => p.fds.host(a0).and_then(|host| ok(unsafe { libc::flock(host, a1 as i32) } as i64)),
+        // Linux locks any file; a host file that can't be locked (what
+        // stands in for a /proc file, a pipe) is one nothing else locks.
+        nr::FLOCK => p.fds.host(a0).and_then(|host| ok(unsafe { libc::flock(host, a1 as i32) } as i64)).or_else(|e| if e == errno::EOPNOTSUPP { Ok(0) } else { Err(e) }),
         // Restartable sequences need the kernel to notice preemption; without
         // them glibc falls back on atomics, as on kernels before 4.18.
         nr::RSEQ => Err(errno::ENOSYS),
@@ -601,6 +624,15 @@ fn dispatch_call<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &M, 
         // Linux xattr names ("user.", "security."...) don't map onto Darwin's;
         // until they do, files look like they're on a filesystem without them.
         nr::SETXATTR..=nr::FREMOVEXATTR => Err(errno::EOPNOTSUPP),
+        nr::SEMGET => sem::semget(a0, a1, a2),
+        nr::SEMCTL => sem::semctl(p, mem, a0, a1, a2, a3),
+        nr::SEMOP => sem::semtimedop(p, t, mem, a0, a1, a2, 0),
+        nr::SEMTIMEDOP => sem::semtimedop(p, t, mem, a0, a1, a2, a3),
+        nr::SHMGET => sysvshm::shmget(a0, a1, a2),
+        nr::SHMAT => sysvshm::shmat(p, mem, a0, a1, a2),
+        nr::SHMDT => sysvshm::shmdt(p, mem, a0),
+        nr::SHMCTL => sysvshm::shmctl(mem, a0, a1, a2),
+        nr::MKNODAT => path::mknodat(p, mem, a0, a1, a2, a3),
         nr::FUTEX => {
             let r = futex::futex(p, t, mem, a0, a1, a2, a3, a4, a5);
             // What glibc takes as fatal ("The futex facility returned an

@@ -354,6 +354,29 @@ pub(super) fn mkdirat<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd: u64,
     ok(unsafe { libc::mkdir(h.as_ptr(), (mode as u32 & !p.umask()) as libc::mode_t) } as i64).map(|_| 0)
 }
 
+/// `mknodat`: FIFOs and regular files (and sockets, as files nothing
+/// listens on); devices need privileges nothing here has.
+pub(super) fn mknodat<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd: u64, path: u64, mode: u64, _dev: u64) -> Result<i64, i64> {
+    const S_IFMT: u32 = 0o170000;
+    const S_IFIFO: u32 = 0o010000;
+    const S_IFREG: u32 = 0o100000;
+    const S_IFSOCK: u32 = 0o140000;
+    let perm = (mode as u32 & 0o7777 & !p.umask()) as libc::mode_t;
+    let h = host_only(resolve(p, mem, dirfd, path, false)?)?;
+    let r = match mode as u32 & S_IFMT {
+        S_IFIFO => unsafe { libc::mkfifo(h.as_ptr(), perm) },
+        0 | S_IFREG | S_IFSOCK => {
+            let fd = unsafe { libc::open(h.as_ptr(), libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_CLOEXEC, perm as libc::c_uint) };
+            if fd >= 0 {
+                unsafe { libc::close(fd) };
+            }
+            fd.min(0)
+        }
+        _ => return Err(errno::EPERM),
+    };
+    ok(r as i64).map(|_| 0)
+}
+
 pub(super) fn unlinkat<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd: u64, path: u64, flags: u64) -> Result<i64, i64> {
     if flags & !at::REMOVEDIR != 0 {
         return Err(errno::EINVAL);

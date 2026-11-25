@@ -90,7 +90,13 @@ fn register(kq: RawFd, host: RawFd, fd: i32, events: Option<u32>) -> Result<(), 
             _ => changes.push(kevent_for(host, filter, libc::EV_DELETE, fd)),
         }
     }
-    for change in changes {
+    for mut change in changes {
+        // A receipt for the change, not an event: kevent otherwise fills
+        // the slot with one that's pending, which is then gone (with
+        // EV_CLEAR, for good): Xwayland adds a client's socket, then
+        // modifies it, and what the client sent in between was never
+        // reported; each waited for the other for ever.
+        change.flags |= libc::EV_RECEIPT;
         let mut result = change;
         let n = super::kfd::now(kq, &[change], std::slice::from_mut(&mut result));
         // Deleting a filter that wasn't there is fine.

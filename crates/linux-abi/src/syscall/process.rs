@@ -129,6 +129,7 @@ impl Process {
         child.signals = thread_signals;
         child.comm = t.comm.clone();
         child.tso = t.tso;
+        p.sysv_shm = self.sysv_shm.fork(pid);
         (p, child)
     }
 

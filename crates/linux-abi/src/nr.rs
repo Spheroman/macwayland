@@ -19,6 +19,7 @@ pub const INOTIFY_ADD_WATCH: u64 = 27;
 pub const INOTIFY_RM_WATCH: u64 = 28;
 pub const IOCTL: u64 = 29;
 pub const FLOCK: u64 = 32;
+pub const MKNODAT: u64 = 33;
 pub const MKDIRAT: u64 = 34;
 pub const UNLINKAT: u64 = 35;
 pub const FACCESSAT: u64 = 48;
@@ -93,6 +94,14 @@ pub const GETEUID: u64 = 175;
 pub const GETGID: u64 = 176;
 pub const GETEGID: u64 = 177;
 pub const GETTID: u64 = 178;
+pub const SEMGET: u64 = 190;
+pub const SEMCTL: u64 = 191;
+pub const SEMTIMEDOP: u64 = 192;
+pub const SEMOP: u64 = 193;
+pub const SHMGET: u64 = 194;
+pub const SHMCTL: u64 = 195;
+pub const SHMAT: u64 = 196;
+pub const SHMDT: u64 = 197;
 pub const SOCKET: u64 = 198;
 pub const CONNECT: u64 = 203;
 pub const SENDMSG: u64 = 211;
@@ -273,6 +282,15 @@ mod tests {
             (INOTIFY_ADD_WATCH, "inotify_add_watch"),
             (INOTIFY_RM_WATCH, "inotify_rm_watch"),
             (IOCTL, "ioctl"),
+            (MKNODAT, "mknodat"),
+            (SEMGET, "semget"),
+            (SEMCTL, "semctl"),
+            (SEMTIMEDOP, "semtimedop"),
+            (SEMOP, "semop"),
+            (SHMGET, "shmget"),
+            (SHMCTL, "shmctl"),
+            (SHMAT, "shmat"),
+            (SHMDT, "shmdt"),
             (FLOCK, "flock"),
             (MKDIRAT, "mkdirat"),
             (UNLINKAT, "unlinkat"),
