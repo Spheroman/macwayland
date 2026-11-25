@@ -1,0 +1,138 @@
+"""Helpers for scripts/steam/setup.sh (docs/steam.md). Run with python3 -I.
+
+  steamroot.py fixpaths DIR
+      Steam's packages are zips whose paths use backslashes; make them
+      directories, as Steam's bootstrapper does.
+  steamroot.py mtree MTREE.gz FILES DEST
+      Build DEST (a /usr) from a Steam Runtime depot: FILES holds its files,
+      deduplicated (some by content hash, `contents=`), and the mtree lists
+      the layout: directories, files with their modes, and symlinks (none
+      of which the depot ships). pressure-vessel does the same.
+  steamroot.py closure OUTDIR LIB...
+      Symlink into OUTDIR every shared library the LIBs need, recursively
+      through each one's RUNPATH (glibc's own aside): what a Nix-built GL
+      driver needs ahead of the runtime's older copies.
+"""
+import gzip
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+
+def fixpaths(root):
+    def merge(src, dst):
+        if os.path.isdir(src) and not os.path.islink(src):
+            os.makedirs(dst, exist_ok=True)
+            for n in os.listdir(src):
+                merge(os.path.join(src, n), os.path.join(dst, n))
+            os.rmdir(src)
+        else:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            os.replace(src, dst)
+
+    changed = True
+    while changed:
+        changed = False
+        for dirpath, dirnames, filenames in os.walk(root):
+            for n in dirnames + filenames:
+                if "\\" in n:
+                    merge(os.path.join(dirpath, n), os.path.join(dirpath, *n.split("\\")))
+                    changed = True
+            if changed:
+                break
+
+
+def unescape(s):
+    raw = re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m.group(1), 8)]), s.encode("latin-1"))
+    return raw.decode("utf-8", "surrogateescape")
+
+
+def mtree(mtree_path, files, dest):
+    counts = {"dir": 0, "file": 0, "link": 0}
+    os.makedirs(dest, exist_ok=True)
+    for line in gzip.open(mtree_path, "rt", encoding="latin-1"):
+        line = line.rstrip("\n")
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(" ")
+        path = unescape(parts[0])
+        kv = dict(p.split("=", 1) for p in parts[1:] if "=" in p)
+        kind = kv.get("type")
+        out = os.path.join(dest, path)
+        if kind == "dir":
+            os.makedirs(out, exist_ok=True)
+        elif kind == "link":
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            if os.path.lexists(out):
+                os.remove(out)
+            os.symlink(unescape(kv["link"]), out)
+        elif kind == "file":
+            src = os.path.join(files, unescape(kv["contents"]) if "contents" in kv else path)
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            if os.path.lexists(out):
+                os.remove(out)
+            if os.path.exists(src):
+                shutil.copyfile(src, out)
+            elif kv.get("size") == "0":
+                open(out, "w").close()
+            else:
+                sys.exit(f"mtree: {path} is missing from the depot")
+            os.chmod(out, int(kv.get("mode", "644"), 8))
+        else:
+            continue
+        counts[kind] += 1
+    print(f"{dest}: {counts['dir']} directories, {counts['file']} files, {counts['link']} links")
+
+
+GLIBC = {"libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0", "librt.so.1", "ld-linux-aarch64.so.1",
+         "libresolv.so.2", "libutil.so.1", "libanl.so.1", "libmvec.so.1"}
+
+
+def dynamic(path):
+    """NEEDED entries and RUNPATH directories of an ELF file (macOS objdump reads ELF)."""
+    text = subprocess.run(["objdump", "-p", path], capture_output=True, text=True).stdout
+    fields = [line.split() for line in text.splitlines()]
+    needed = [f[1] for f in fields if len(f) > 1 and f[0] == "NEEDED"]
+    paths = [f[1] for f in fields if len(f) > 1 and f[0] in ("RUNPATH", "RPATH")]
+    dirs = [d.replace("$ORIGIN", os.path.dirname(path)) for p in paths for d in p.split(":")]
+    return needed, dirs
+
+
+def closure(out, libs):
+    found = {}
+    todo = [os.path.realpath(lib) for lib in libs]
+    while todo:
+        path = todo.pop()
+        needed, dirs = dynamic(path)
+        for name in needed:
+            if name in GLIBC or name in found:
+                continue
+            for d in dirs:
+                candidate = os.path.join(d, name)
+                if os.path.exists(candidate):
+                    found[name] = candidate
+                    todo.append(os.path.realpath(candidate))
+                    break
+            else:
+                print(f"closure: {name} (for {path}) not found", file=sys.stderr)
+    os.makedirs(out, exist_ok=True)
+    for name, target in sorted(found.items()):
+        link = os.path.join(out, name)
+        if os.path.lexists(link):
+            os.remove(link)
+        os.symlink(target, link)
+    print(f"{out}: {len(found)} libraries")
+
+
+if __name__ == "__main__":
+    cmd, args = sys.argv[1], sys.argv[2:]
+    if cmd == "fixpaths":
+        fixpaths(*args)
+    elif cmd == "mtree":
+        mtree(*args)
+    elif cmd == "closure":
+        closure(args[0], args[1:])
+    else:
+        sys.exit(__doc__)

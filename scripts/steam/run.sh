@@ -1,0 +1,51 @@
+#!/bin/sh
+# Run Steam (set up by scripts/steam/setup.sh) in macwl-shell, full screen:
+#
+#   scripts/steam/run.sh [STEAM ARGS...]
+#
+# Cmd+Q quits the shell, and Steam with it. For tests and screenshots,
+# STEAM_HEADLESS=DIR runs it against the headless compositor instead
+# (frames dumped in DIR, which must be short: the Wayland socket's path must
+# fit sun_path), and STEAM_SECONDS=N stops it after N seconds.
+# Run it under `caffeinate -d` when unattended (docs/steam.md).
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
+S=${MACWL_STEAM:-$HOME/Documents/macwayland-steam}
+[ -x "$S/home/bin/steam-guest.sh" ] || { echo "run scripts/steam/setup.sh first" >&2; exit 1; }
+cd "$root"
+if [ -n "${STEAM_HEADLESS:-}" ]; then compositor=macwl-compositor; else compositor=macwl-shell; fi
+cargo build -q -p macwl-runtime
+cargo build -q --release -p $compositor
+scripts/sign-hv.sh target/debug/macwl-run >/dev/null 2>&1
+
+dir=${STEAM_HEADLESS:-/tmp/macwl-steam-$(id -u)}
+rm -rf "$dir"
+mkdir -p "$dir"
+chmod 700 "$dir"
+if [ $compositor = macwl-compositor ]; then
+    (cd "$dir" && XDG_RUNTIME_DIR=$dir exec "$root/target/release/$compositor" > "$dir/compositor.log" 2>&1) &
+else
+    XDG_RUNTIME_DIR=$dir target/release/$compositor > "$dir/shell.log" 2>&1 &
+fi
+shell=$!
+trap 'kill $shell 2>/dev/null' EXIT
+while [ ! -S "$dir/wayland-mac" ]; do
+    kill -0 $shell 2>/dev/null || { echo "the compositor didn't start" >&2; exit 1; }
+    sleep 0.05
+done
+
+# The guest's HOME is Steam's own; LD_LIBRARY_PATH reaches the runtime's
+# libraries (nixpkgs' glibc has no ld.so.cache to find them by).
+export XDG_RUNTIME_DIR=$dir WAYLAND_DISPLAY=wayland-mac HOME=$S/home
+export MACWL_ENV_LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu:/usr/lib
+[ -n "${STEAM_HEADLESS:-}" ] && export MACWL_ENV_XWAYLAND_GEOMETRY="-geometry 1920x1200"
+cd "$S/home"
+"$root/target/debug/macwl-run" --root "$S/root" /bin/bash "$S/home/bin/steam-guest.sh" "$@" > "$dir/steam.out" 2> "$dir/steam.err" &
+app=$!
+trap 'kill $app $shell 2>/dev/null' EXIT
+if [ -n "${STEAM_SECONDS:-}" ]; then
+    ( sleep "$STEAM_SECONDS"; kill $app 2>/dev/null; sleep 2; kill -9 $app 2>/dev/null ) &
+fi
+# Steam ends with the shell (Cmd+Q), the shell with Steam.
+while kill -0 $app 2>/dev/null && kill -0 $shell 2>/dev/null; do sleep 1; done
