@@ -1,6 +1,7 @@
 # Windows games: Proton with D3DMetal for graphics
 
-Status: design (2026-11-01). Steps 0–2 done: D3DMetal runs in a plain Mac
+Status (2026-11-25): steps 0–3 done; step 3 on the Mac host so far (see
+**Step 3**). Steps 0–2 (2026-11-01): D3DMetal runs in a plain Mac
 process through d3dmetal-native, its frames reach macwl-compositor as
 ordinary `wl_shm` buffers, and a Linux program under macwl-run drives it
 through a command ring in shared memory (below). Depends on FEX running under
@@ -240,9 +241,9 @@ macwl-run doesn't have); libraries come from the guest root.
    textures; see **Presenting**.
 2. **The tunnel, without Wine** (done, 2026-11-01): the broker, the ring,
    and a D3D12 heap over a guest memfd; see **Step 2** below.
-3. **Proxy DLLs, D3D11.** Under arm64 Wine with Windows-on-ARM test
-   programs: a triangle, then a D3D11 sample suite. Present through
-   Wine's Wayland driver.
+3. **Proxy DLLs, D3D11** (done on the Mac host, 2026-11-25): x86-64 PE
+   DLLs, since Steam's Proton is x86-64; see **Step 3**. Next for it:
+   the same DLLs in Proton under FEX in macwl.
 4. **FEX** (its own track): x86-64 Linux programs, then arm64 Wine with
    FEX for x86 Windows code.
 5. **Proton-D3DMetal.** The Proton fork; a DRM-free DX11 game through umu.
@@ -276,6 +277,54 @@ At ~9 ms between frames the helper falls asleep each time, so nearly every
 command needed a KICK (533 for 2531 commands). A game submits continuously
 and would keep it awake; tuning the spin (or spinning only while frames
 are in flight) is for when there's real traffic to measure.
+
+## Step 3, 2026-11-25
+
+What Steam does on arm64 changed the plan: it installs the **x86-64** Proton
+and runs all of it, Wine included, under FEX (docs/steam.md). So the proxy
+DLLs are **x86-64 PE**, built with mingw, and talk to the helper from pure
+PE code, with no Wine unixlib and no Wine source tree. They load into the
+Proton Steam installs as they are; their serialization runs emulated, which
+an ARM64EC build in an arm64 Proton would avoid later.
+
+Code: `experiments/d3d-proxy` (not in the repo, like steps 1–2): a
+generator reads mingw-w64's d3d11/dxgi IDL (90 interfaces, 383 methods;
+258 forwarded as generated, 154 hand-written, 81 stubs that log once),
+`mwd_d3d.dll` with `d3d11.dll` and `dxgi.dll` forwarding to it, and the
+helper `mwd-helper` (x86_64, d3dmetal-native, D3DMetal 4.0b3 from GPTK 4.0
+beta 3).
+
+- **Transport**: Wine has no Winsock AF_UNIX (WSAEAFNOSUPPORT; upstream
+  neither), so the proxy reaches the broker over TCP on 127.0.0.1 with a
+  token the broker writes next to its socket (`$MWD_SOCKET.tcp`, 0600).
+  The ring is a file under `/tmp` (`Z:\tmp\…`), mapped by the game with
+  CreateFileMapping (Wine maps writable shared views `MAP_SHARED`) and by
+  the helper, which unlinks it.
+- **Presenting**: the swap chain lives in the guest; the helper opens
+  textures over slots of a second shared file (d3dmetal-native's shared
+  texture import, with our fd), so D3DMetal renders into the guest's
+  pages, and the guest copies the frame to the window with
+  `StretchDIBits`. Zero-copy Wayland comes later.
+- **Results**, in Whisky's x86_64 Wine under Rosetta on the M5 Pro: a
+  ping through the ring takes 0.5 µs awake, 90 µs when the helper must be
+  woken (a Winsock `send`, a wineserver round trip); a triangle shows in
+  its window; an 8-test D3D11 suite passes (textures, every Map mode,
+  queries, deferred contexts, compute, swap chain resize and fullscreen).
+- **Throughput**, 10k draws a frame at 1280×720, offscreen:
+
+  | Per draw | Whisky's D3DMetal (in process) | Proxy |
+  |---|---|---|
+  | Map a constant buffer + Draw | 676–776 fps | 566–619 fps |
+  | UpdateSubresource + Draw | 655–729 | 545–610 |
+  | + 4 redundant state sets | 626–629 | 567–585 |
+  | Draw only | 1373–1377 | 1061–1302 |
+
+  The game's thread spends no more time submitting than in process; the
+  limit is the helper's one thread (about 90 ns a command, against 40 ns
+  for D3DMetal called directly). Filtering redundant state in the guest
+  and publishing the ring in batches got it there.
+- **D3DMetal 4.0b3**: `d3d12-atomic64` still fails as with 3.0 (64-bit
+  atomics give 0). No timestamp or pipeline-statistics queries.
 
 ## Tests
 

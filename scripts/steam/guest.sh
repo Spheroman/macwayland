@@ -9,6 +9,10 @@
 #   STEAM_SCALE          the UI's scale (default 1; run.sh gives the
 #                        shell's), as Xft.dpi = 96 x scale
 #   STEAM_DIRECT=1       run steamrtarm64/steam itself, not steam.sh
+#   GUEST_PS=FILE        every 30 s, append the guest's processes to FILE
+#   GUEST_COMMAND=PATH   run PATH (a script in the guest) instead of Steam,
+#                        with the same display (to try a game's launch
+#                        chain outside Steam, docs/steam.md)
 rm -f /tmp/.X5-lock
 # Xwayland is a Nix program: its own libraries, not the runtime's. -shm: no
 # glamor (its GBM buffers can't be shared yet, docs/steam.md); GLX then
@@ -34,6 +38,16 @@ unset MESA_LOADER_DRIVER_OVERRIDE
 export LIBGL_ALWAYS_SOFTWARE=1
 
 cd "$STEAMROOT" || exit 1
+if [ -n "$GUEST_PS" ]; then
+    while sleep 30; do
+        { date; for d in /proc/[0-9]*; do
+            printf '%s %s | %s\n' "${d#/proc/}" "$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null | cut -c1-200)" "$(grep '^State' "$d/status" 2>/dev/null)"
+        done; } >> "$GUEST_PS"
+    done &
+fi
+if [ -n "$GUEST_COMMAND" ]; then
+    exec "$GUEST_COMMAND" "$@"
+fi
 if [ -n "$STEAM_DIRECT" ]; then
     exec "$STEAMROOT/steamrtarm64/steam" -noverifyfiles "$@"
 fi

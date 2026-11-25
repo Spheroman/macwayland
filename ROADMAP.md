@@ -718,10 +718,16 @@ shared memory mapped through a writable twin, and fixes to epoll (a lost
 edge, closed files) and abstract sockets. The library, store and downloads
 work too, and Xwayland fills the shell at its scale. Valve's FEX (installed by Steam)
 runs x86-64 programs, with hardware TSO (ID register reads, `openat2`
-RESOLVE_IN_ROOT, `execveat`). Next: the GPU (glamor), then FEX for x86-64 games (hardware TSO
-is ready for it: `PR_SET_MEM_MODEL`, docs/d3dmetal-proton.md) and arm64
-Proton; games need the Steam Linux Runtime container (namespaces, bind
-mounts) or a way around it.
+RESOLVE_IN_ROOT, `execveat`). Games (2026-11-25): Steam's own launch of a
+Windows game runs end to end into Wine: user and mount namespaces (a mount
+table per process; bubblewrap and pressure-vessel build the Steam Linux
+Runtime 4.0 container), FEX (x86-64 Proton, the install-script evaluator,
+the Wine prefix), and Wine's first window on screen through Xwayland
+(docs/steam.md "Starting a Windows game": `mremap`, live private views of
+memfds, WFE not trapping, Linux's POLLHUP, O_PATH and `/proc/self/fd/N/…`
+paths). Next: a game's own frames (Balatro, OpenGL under llvmpipe), the
+GPU (glamor; Venus for DXVK), and Proton-D3DMetal's proxy DLLs in the
+same Proton.
 
 ## Target: Windows games (Proton with D3DMetal)
 
@@ -735,10 +741,13 @@ d3dmetal-native (51 of 55 of its tests pass). Step 1 done: a D3D11
 triangle reaches macwl-compositor as `wl_shm` buffers over D3D shared
 textures (shm fds), so no new protocol is needed. Step 2 done: a Linux
 client under macwl-run drives the helper through a command ring in shared
-memory (6.4 µs round trips), and D3D12 heaps over guest memory work. Next,
-proxy DLLs under arm64 Wine. Needs FEX under
-macwl-run for real games, but the graphics side can be built and tested
-with arm64 Wine and Windows-on-ARM test programs first.
+memory (6.4 µs round trips), and D3D12 heaps over guest memory work. Step
+3 done on the Mac host (2026-11-25): x86-64 PE proxy d3d11/dxgi DLLs (Steam
+runs the x86-64 Proton under FEX on arm64, so that's what they load into),
+generated from the IDL, drive D3DMetal 4.0b3 in the helper at 73–90% of
+in-process D3DMetal's frame rate with 10k draws a frame. Next: the same
+DLLs in Proton under FEX in macwl (which now starts Wine from Steam,
+"Target: Steam"), then a DX11 game.
 
 ## Target: ROS 2 and Gazebo
 

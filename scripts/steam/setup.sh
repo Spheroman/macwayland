@@ -94,6 +94,10 @@ py ldcache "$S/root/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
 # Where Steam looks for its arm64 launch wrapper (steam-launch-wrapper) when
 # it starts a game.
 ln -sfn "$steam/linuxarm64" "$S/home/.steam/sdkarm64"
+# And the x86 ones Proton's lsteamclient loads (under FEX), as steam.sh
+# links them on x86.
+ln -sfn "$steam/linux64" "$S/home/.steam/sdk64"
+ln -sfn "$steam/linux32" "$S/home/.steam/sdk32"
 
 # The guest's root: the Steam Runtime platform Steam ships.
 r=$S/root

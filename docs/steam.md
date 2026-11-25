@@ -178,24 +178,82 @@ memory have no test of their own yet (Steam is the only one so far).
   checked from a screen capture). Text is drawn by Skia/FreeType, thinner
   and lighter than Core Text, which can read as softer; Mac-like font
   settings (no hinting, grayscale) changed no pixel of Steam's text.
-- Smaller gaps seen in the logs: `mremap`, `msync`, `sched_setscheduler`,
+- Smaller gaps seen in the logs: `msync`, `sched_setscheduler`,
   `sched_getattr`, `name_to_handle_at`, `landlock_create_ruleset`, udev
   (Steam polls for USB devices every 3 s), `/proc/<pid>/oom_score_adj`,
   `/proc/bus/pci`, NETLINK sockets, a D-Bus session and system bus.
 - **Games and the container**: Steam runs native Linux games, and Proton,
   inside the Steam Linux Runtime container (pressure-vessel on
-  bubblewrap), which needs user and mount namespaces. Both are there now:
+  bubblewrap), which needs user and mount namespaces. Both are there:
   `unshare`/`clone` with `CLONE_NEWUSER` (uid/gid maps, capabilities in
   the namespace), and a mount table per process (`crates/linux-abi/src/mount.rs`):
   `mount` (binds, `MS_REC`, read-only remounts, tmpfs, proc, devpts),
   `mount_setattr`, `umount2`, `pivot_root` and `chroot`, with
   `/proc/self/mountinfo` listing it. nixpkgs' bubblewrap 0.13 builds a
-  container in a guest root (`bubblewrap_builds_a_container`). Not tried
-  yet: pressure-vessel itself.
-  The alternative is to start games outside the container
-  (`STEAM_RUNTIME=0`-style launch options, or a compatibility tool that
-  runs the game directly in our root), which may be enough for arm64
-  games.
+  container in a guest root (`bubblewrap_builds_a_container`), and so does
+  pressure-vessel: see "Starting a Windows game" below.
+
+## Starting a Windows game
+
+What Steam runs to start Balatro (a Windows game; Steam picks Proton
+Experimental for it, and on arm64 puts FEX in front):
+
+```
+steam-launch-wrapper -- reaper SteamLaunch AppId=2379780 --
+  FEX-Emu/fex-compat-tool waitforexitandrun --
+  SteamLinuxRuntime_4/_v2-entry-point --verb=waitforexitandrun --
+  "Proton - Experimental"/proton waitforexitandrun Balatro.exe
+```
+
+`fex-compat-tool` (Python, arm64) runs the rest under FEX: the entry point
+is an x86 shell script, pressure-vessel (`pressure-vessel-arm64`) builds the
+container with the x86 graphics provider, FEX starts its FEXServer, and
+Proton (x86-64 Python and Wine) runs inside. The first launch of a game
+runs Steam's install-script evaluator the same way
+(`proton run legacycompat/iscriptevaluator.exe`), which makes the Wine
+prefix: about 80 s under FEX with a debug macwl-run.
+
+Through all of that, on 2026-11-25: Wine starts in the container
+(`wineboot`, `services.exe`, the prefix made), and the
+evaluator finishes. What it took:
+
+- **The x86 root** (setup.sh, `/usr/share/guestos/fex-mesa`): the x86
+  loader patched to read `/etc/ld.so.cache` *after* the copies that could
+  replace it; i386 listed in its `graphics_provider.json` (pressure-vessel
+  looks for the provider's `ld-linux.so.2` too); `/etc/machine-id` in the
+  arm64 root (bwrap binds it).
+- **Paths**: `/proc/self/fd/N/…`, `/proc/self/cwd/…`, `/proc/self/root/…`
+  continue from the directory the link names (libcapsule writes into the
+  container through a directory fd so).
+- **O_PATH** as Linux has it: the access mode and other flags ignored
+  (libcapsule asks `O_RDWR | O_PATH` of directories); with `O_NOFOLLOW`, a
+  symlink is opened itself (Darwin's `O_SYMLINK`) and `readlinkat(fd, "")`
+  reads it (pressure-vessel resolves paths in a sysroot one component at
+  a time so); a socket gives a stand-in fd under its name, as devices do
+  (bwrap binds the Wayland and X sockets by fd).
+- `O_CREAT | O_EXCL` of an existing file in a read-only mount is EEXIST,
+  not EROFS (bwrap makes each bind target so, inside binds already
+  read-only).
+- **`dirfd` is an `int`**: FEX passes `AT_FDCWD` zero-extended
+  (`0xffffff9c`); wineserver's `open(".")` failed with EBADF.
+- **WFE/WFI don't trap** (`SCTLR_EL1.nTWE/nTWI`, as Linux sets them): FEX's
+  threads wait with `WFE` in spin loops, and the trap became SIGILL, then
+  nested faults in Wine's signal handling.
+- **`mremap`** (shrink, grow in place, move; shared mappings stay shared),
+  and **private views of a memfd that stay live**: wineserver keeps its
+  session object (window classes, desktops) in a memfd its clients map
+  `MAP_PRIVATE` read-only, and a copy at `mmap` time never saw new
+  objects ("Failed to get shared session object for window class").
+- **POLLHUP whatever was asked**: FEXServer waits for its watch pipe to
+  close with `POLLPRI | POLLRDHUP` alone, and Darwin reports a hang-up only
+  to a read; it outlived the game and Steam's reaper waited on it.
+
+To debug a launch outside Steam, the environment `fex-compat-tool` logs
+(`/tmp/fex-compat-tool-PID.log`) and the command line from
+`logs/console_log.txt` make a script to run with `macwl-run --root`;
+`PROTON_LOG=1` (`$HOME/steam-APPID.log`) and `STEAM_LINUX_RUNTIME_LOG=1`
+(`SteamLinuxRuntime_4/var/slr-*.log`, the last one kept per game) say
+what happened inside. `MACWL_FAULTS=1` shows faults that became signals.
 
 ## FEX
 
