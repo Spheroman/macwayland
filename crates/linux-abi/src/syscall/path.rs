@@ -258,7 +258,7 @@ pub(super) fn host_fd_path(fd: i32) -> Option<Vec<u8>> {
 }
 
 pub(super) fn fstat<M: GuestMemory + ?Sized>(p: &Process, mem: &M, fd: u64, buf: u64) -> Result<i64, i64> {
-    write_stat(mem, buf, &fd_stat(p, fd)?)
+    write_stat(mem, buf, &super::ns::seen(p, fd_stat(p, fd)?))
 }
 
 /// `stat` of an open fd: its host file's, or (a `/proc` directory, whose
@@ -284,7 +284,7 @@ pub(super) fn fstatat<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd: u64,
     if flags & !(at::SYMLINK_NOFOLLOW | at::EMPTY_PATH | at::NO_AUTOMOUNT) != 0 {
         return Err(errno::EINVAL);
     }
-    let st = stat_at(p, mem, dirfd, path, flags)?;
+    let st = super::ns::seen(p, stat_at(p, mem, dirfd, path, flags)?);
     write_stat(mem, buf, &st)
 }
 
@@ -321,7 +321,7 @@ pub(super) fn statx<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd: u64, p
     if flags & !(at::SYMLINK_NOFOLLOW | at::EMPTY_PATH | at::NO_AUTOMOUNT | SYNC_TYPE) != 0 {
         return Err(errno::EINVAL);
     }
-    let st = stat_at(p, mem, dirfd, path, flags)?;
+    let st = super::ns::seen(p, stat_at(p, mem, dirfd, path, flags)?);
     write_statx(mem, buf, &st)
 }
 

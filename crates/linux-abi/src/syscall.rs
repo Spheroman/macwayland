@@ -18,6 +18,7 @@ mod kfd;
 mod mem;
 mod misc;
 mod net;
+pub(crate) mod ns;
 mod path;
 pub(crate) mod pidfd;
 mod process;
@@ -131,6 +132,8 @@ pub struct Process {
     /// Its name (`/proc/<pid>/comm`): its program's, or what its main
     /// thread called itself (PR_SET_NAME).
     comm: Mutex<Vec<u8>>,
+    /// Its ids, capabilities and namespaces.
+    pub(crate) creds: ns::Creds,
 }
 
 /// What other threads need of a thread: where to put signals for it, and how
@@ -264,6 +267,7 @@ impl Process {
             itimers: Mutex::default(),
             arg_area: Mutex::default(),
             comm: Mutex::default(),
+            creds: ns::Creds::default(),
             started_ns: (crate::hostinfo::uptime() * 1e9) as u64,
         }
     }
@@ -571,23 +575,22 @@ fn dispatch_call<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &M, 
         nr::GETPID => Ok(p.pid),
         nr::GETTID => Ok(t.tid),
         nr::GETPPID => Ok(p.kernel.getppid(p)),
-        nr::GETUID => Ok(unsafe { libc::getuid() } as i64),
-        nr::GETEUID => Ok(unsafe { libc::geteuid() } as i64),
-        nr::GETGID => Ok(unsafe { libc::getgid() } as i64),
-        nr::GETEGID => Ok(unsafe { libc::getegid() } as i64),
-        nr::GETGROUPS => misc::getgroups(mem, a0, a1),
+        nr::GETUID => Ok(ns::getid(p, ns::Id::Uid)),
+        nr::GETEUID => Ok(ns::getid(p, ns::Id::Euid)),
+        nr::GETGID => Ok(ns::getid(p, ns::Id::Gid)),
+        nr::GETEGID => Ok(ns::getid(p, ns::Id::Egid)),
+        nr::GETGROUPS => ns::getgroups(p, mem, a0, a1),
+        nr::SETGROUPS => ns::setgroups(p, mem, a0, a1),
         nr::GETPGID => p.kernel.getpgid(p, a0 as i32 as i64),
         nr::SETPGID => p.kernel.setpgid(p, a0 as i32 as i64, a1 as i32 as i64),
         nr::GETSID => p.kernel.getsid(p, a0 as i32 as i64),
         nr::SETSID => p.kernel.setsid(p),
-        nr::SETUID => misc::setids(&[a0], false),
-        nr::SETGID => misc::setids(&[a0], true),
-        nr::SETREUID => misc::setids(&[a0, a1], false),
-        nr::SETREGID => misc::setids(&[a0, a1], true),
-        nr::SETRESUID => misc::setids(&[a0, a1, a2], false),
-        nr::SETRESGID => misc::setids(&[a0, a1, a2], true),
-        nr::GETRESUID => misc::getresids(mem, [a0, a1, a2], false),
-        nr::GETRESGID => misc::getresids(mem, [a0, a1, a2], true),
+        nr::SETUID | nr::SETREUID | nr::SETRESUID => ns::setids(p, nr, [a0, a1, a2], false),
+        nr::SETGID | nr::SETREGID | nr::SETRESGID => ns::setids(p, nr, [a0, a1, a2], true),
+        nr::GETRESUID => ns::getresids(p, mem, [a0, a1, a2], false),
+        nr::GETRESGID => ns::getresids(p, mem, [a0, a1, a2], true),
+        nr::UNSHARE => ns::unshare(p, a0),
+        nr::SETNS => ns::setns(p, a0),
         nr::SCHED_YIELD => Ok(0),
         #[cfg(debug_assertions)]
         nr::MACWL_TEST_PANIC => panic!("MACWL_TEST_PANIC from pid {} tid {}", p.pid, t.tid),
@@ -675,8 +678,8 @@ fn dispatch_call<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &M, 
         nr::GETRANDOM => misc::getrandom(mem, a0, a1),
         nr::PRLIMIT64 => misc::prlimit64(p, mem, a0, a1, a2, a3),
         nr::PRCTL => misc::prctl(p, t, mem, a0, a1, a2, [a3, a4]),
-        nr::CAPGET => misc::capget(mem, a0, a1),
-        nr::CAPSET => misc::capset(mem, a0, a1),
+        nr::CAPGET => ns::capget(p, mem, a0, a1),
+        nr::CAPSET => ns::capset(p, mem, a0, a1),
         nr::GET_MEMPOLICY => misc::get_mempolicy(mem, a0, a1, a2, a3, a4),
         nr::PIDFD_OPEN => pidfd::pidfd_open(p, a0, a1),
         nr::PIDFD_SEND_SIGNAL => pidfd::pidfd_send_signal(p, a0, a1, a2, a3),
@@ -771,8 +774,8 @@ fn dispatch_call<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &M, 
         nr::RENAMEAT2 => path::renameat2(p, mem, a0, a1, a2, a3, a4),
         nr::FCHMODAT => path::fchmodat(p, mem, a0, a1, a2),
         nr::FCHMOD => path::fchmod(p, a0, a1),
-        nr::FCHOWNAT => path::fchownat(p, mem, a0, a1, a2, a3, a4),
-        nr::FCHOWN => path::fchown(p, a0, a1, a2),
+        nr::FCHOWNAT => ns::chown_ids(p, a2, a3).and_then(|(uid, gid)| path::fchownat(p, mem, a0, a1, uid, gid, a4)),
+        nr::FCHOWN => ns::chown_ids(p, a1, a2).and_then(|(uid, gid)| path::fchown(p, a0, uid, gid)),
         nr::UTIMENSAT => path::utimensat(p, mem, a0, a1, a2, a3),
         nr::TRUNCATE => path::truncate(p, mem, a0, a1),
         nr::GETCWD => path::getcwd(p, mem, a0, a1),

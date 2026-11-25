@@ -1964,3 +1964,255 @@ fn a_tid_says_which_process_it_may_be_of() {
     assert!(!Process::may_be_thread_of(p.pid + 1, tid));
     assert!(Process::is_other_thread(tid) && !Process::is_other_thread(p.pid));
 }
+
+impl T {
+    /// The contents of the file at `path`.
+    fn read_file(&mut self, path: &str) -> String {
+        let fd = self.open(path, O_RDONLY);
+        let got = self.read_n(fd, 4096);
+        self.ok(nr::CLOSE, &[fd]);
+        String::from_utf8(got).unwrap()
+    }
+
+    /// Write `s` to the file at `path` (opened read-write): the write's
+    /// result.
+    fn write_file(&mut self, path: &str, s: &str) -> i64 {
+        let fd = self.open(path, O_RDWR);
+        let b = self.put(s.as_bytes());
+        let r = self.call(nr::WRITE, &[fd, b, s.len() as u64]);
+        self.ok(nr::CLOSE, &[fd]);
+        r
+    }
+
+    /// `capget`'s effective, permitted and inheritable sets (version 3).
+    fn caps(&mut self) -> [u64; 3] {
+        let header = self.put(&[0x2008_0522u32.to_le_bytes(), 0u32.to_le_bytes()].concat());
+        let data = self.buf(24);
+        self.ok(nr::CAPGET, &[header, data]);
+        let w = |t: &T, i: u64| t.u32_at(data + 4 * i) as u64 | (t.u32_at(data + 12 + 4 * i) as u64) << 32;
+        [w(self, 0), w(self, 1), w(self, 2)]
+    }
+
+    /// The owner (uid, gid) `stat` shows for `path`.
+    fn owner(&mut self, path: &str) -> (u32, u32) {
+        let p = self.s(path);
+        let b = self.buf(128);
+        self.ok(nr::NEWFSTATAT, &[FDCWD, p, b, 0]);
+        (self.u32_at(b + 24), self.u32_at(b + 28))
+    }
+}
+
+const CLONE_NEWNS: u64 = 0x20000;
+const CLONE_NEWUSER: u64 = 0x1000_0000;
+const CLONE_NEWPID: u64 = 0x2000_0000;
+const CLONE_NEWIPC: u64 = 0x0800_0000;
+const ALL_CAPS: u64 = (1 << 41) - 1;
+
+/// Outside a user namespace: the host's ids, no capabilities, the initial
+/// namespaces' files, and nothing a namespace needs privilege for.
+#[test]
+fn the_initial_user_namespace() {
+    let mut t = T::new();
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    assert_eq!(t.call(nr::GETUID, &[]), uid as i64);
+    assert_eq!(t.read_file("/proc/self/uid_map"), "         0          0 4294967295\n");
+    assert_eq!(t.read_file("/proc/self/setgroups"), "allow\n");
+    assert_eq!(t.read_file("/proc/sys/kernel/overflowuid"), "65534\n");
+    assert_eq!(t.read_file("/proc/sys/user/max_user_namespaces"), "15000\n");
+    assert_eq!(t.write_file("/proc/sys/user/max_user_namespaces", "1"), -errno::EACCES);
+    assert_eq!(t.write_file("/proc/sys/kernel/overflowuid", "1"), -errno::EACCES);
+    assert_eq!(t.readlink("/proc/self/ns/user"), b"user:[4026531837]");
+    assert_eq!(t.readlink("/proc/self/ns/mnt"), b"mnt:[4026531841]");
+    assert_eq!(t.write_file("/proc/self/uid_map", &format!("0 {uid} 1\n")), -errno::EPERM);
+    assert_eq!(t.call(nr::UNSHARE, &[CLONE_NEWNS]), -errno::EPERM, "mount namespaces need CAP_SYS_ADMIN");
+    assert_eq!(t.call(nr::UNSHARE, &[CLONE_NEWPID | CLONE_NEWUSER]), -errno::EINVAL, "no pid namespaces yet");
+    assert_eq!(t.caps(), [0, 0, 0]);
+    assert_eq!(t.call(nr::PRCTL, &[24, 21]), -errno::EPERM, "PR_CAPBSET_DROP needs CAP_SETPCAP");
+    assert_eq!(t.call(nr::PRCTL, &[23, 21]), 1, "the bounding set is full");
+    assert_eq!(t.call(nr::SETGROUPS, &[0, 0]), -errno::EPERM);
+    assert!(!t.p.may_admin_mounts());
+    std::fs::write(t.root().join("f"), b"").unwrap();
+    assert_eq!(t.owner("/f"), (uid, gid));
+    // The stat of a namespace is its number.
+    let p = t.s("/proc/self/ns/user");
+    let b = t.buf(128);
+    t.ok(nr::NEWFSTATAT, &[FDCWD, p, b, 0]);
+    assert_eq!(u64::from_le_bytes(t.get(b + 8, 8).try_into().unwrap()), 4026531837);
+}
+
+/// `unshare -U -r`: a new user namespace, every capability in it, the
+/// overflow id until the maps are written (once, the caller's own ids),
+/// then root; files' owners through the maps.
+#[test]
+fn a_user_namespace_of_ones_own() {
+    let mut t = T::new();
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    std::fs::write(t.root().join("mine"), b"").unwrap();
+    t.ok(nr::UNSHARE, &[CLONE_NEWUSER]);
+    assert!(t.p.may_admin_mounts());
+    assert_eq!(t.call(nr::GETUID, &[]), 65534);
+    assert_eq!(t.call(nr::GETEGID, &[]), 65534);
+    assert_eq!(t.caps(), [ALL_CAPS, ALL_CAPS, 0]);
+    assert!(t.read_file("/proc/self/status").contains("CapEff:\t000001ffffffffff\n"));
+    assert_ne!(t.readlink("/proc/self/ns/user"), b"user:[4026531837]");
+    assert_eq!(t.read_file("/proc/self/uid_map"), "");
+    assert_eq!(t.owner("/mine"), (65534, 65534));
+    // Someone else's id isn't the caller's to map.
+    assert_eq!(t.write_file("/proc/self/uid_map", &format!("0 {} 1\n", uid + 1)), -errno::EPERM);
+    assert_eq!(t.write_file("/proc/self/uid_map", "0 1 2 3\n"), -errno::EINVAL);
+    let map = format!("0 {uid} 1\n");
+    assert_eq!(t.write_file("/proc/self/uid_map", &map), map.len() as i64);
+    assert_eq!(t.write_file("/proc/self/uid_map", &map), -errno::EPERM, "once only");
+    assert_eq!(t.call(nr::GETUID, &[]), 0);
+    assert_eq!(t.read_file("/proc/self/uid_map"), format!("         0 {uid:>10}          1\n"));
+    // A gid map needs setgroups denied first.
+    assert_eq!(t.write_file("/proc/self/gid_map", &format!("0 {gid} 1")), -errno::EPERM);
+    assert_eq!(t.write_file("/proc/self/setgroups", "deny\n"), 5);
+    assert_eq!(t.read_file("/proc/self/setgroups"), "deny\n");
+    assert!(t.write_file("/proc/self/gid_map", &format!("0 {gid} 1")) > 0);
+    assert_eq!(t.write_file("/proc/self/setgroups", "allow\n"), -errno::EPERM, "too late");
+    assert_eq!(t.call(nr::GETGID, &[]), 0);
+    assert_eq!(t.owner("/mine"), (0, 0));
+    assert!(t.read_file("/proc/self/status").contains("Uid:\t0\t0\t0\t0\n"));
+    let res = t.buf(12);
+    t.ok(nr::GETRESUID, &[res, res + 4, res + 8]);
+    assert_eq!([t.u32_at(res), t.u32_at(res + 4), t.u32_at(res + 8)], [0, 0, 0]);
+    // Groups: those the map has, the rest the overflow id; and setgroups
+    // stays denied.
+    let n = t.ok(nr::GETGROUPS, &[0, 0]);
+    let list = t.buf(4 * n.max(1));
+    t.ok(nr::GETGROUPS, &[n, list]);
+    assert!((0..n).all(|i| matches!(t.u32_at(list + 4 * i), 0 | 65534)));
+    assert_eq!(t.call(nr::SETGROUPS, &[0, 0]), -errno::EPERM);
+    // Ids it maps may be set, others not.
+    t.ok(nr::SETUID, &[0]);
+    t.ok(nr::SETRESGID, &[u64::MAX, 0, u64::MAX]);
+    assert_eq!(t.call(nr::SETUID, &[1000]), -errno::EINVAL);
+    // chown to root inside is chown to the user outside.
+    let f = t.s("/mine");
+    t.ok(nr::FCHOWNAT, &[FDCWD, f, 0, 0, 0]);
+    assert_eq!(t.call(nr::FCHOWNAT, &[FDCWD, f, 7, u64::MAX, 0]), -errno::EINVAL);
+    // The other kinds are its to make now.
+    let mnt = t.readlink("/proc/self/ns/mnt");
+    t.ok(nr::UNSHARE, &[CLONE_NEWNS | CLONE_NEWIPC]);
+    assert_ne!(t.readlink("/proc/self/ns/mnt"), mnt);
+}
+
+/// Capabilities in a user namespace: lowered with `capset`, the bounding
+/// and ambient sets, and what an exec leaves (root keeps the bounding set;
+/// anyone else only what's ambient).
+#[test]
+fn capabilities_in_a_user_namespace() {
+    let mut t = T::new();
+    let uid = unsafe { libc::getuid() };
+    t.ok(nr::UNSHARE, &[CLONE_NEWUSER]);
+    const CAP_NET_ADMIN: u64 = 12;
+    const CAP_SYS_ADMIN: u64 = 21;
+    for cap in 0..=40 {
+        if cap != CAP_SYS_ADMIN && cap != CAP_NET_ADMIN && cap != 8 {
+            t.ok(nr::PRCTL, &[24, cap]);
+        }
+    }
+    assert_eq!(t.call(nr::PRCTL, &[23, 1]), 0);
+    assert_eq!(t.call(nr::PRCTL, &[23, 41]), -errno::EINVAL);
+    // Raise ambient: needs permitted and inheritable.
+    assert_eq!(t.call(nr::PRCTL, &[47, 2, CAP_SYS_ADMIN, 0, 0]), -errno::EPERM);
+    let want = 1u64 << CAP_SYS_ADMIN | 1 << CAP_NET_ADMIN;
+    let header = t.put(&[0x2008_0522u32.to_le_bytes(), 0u32.to_le_bytes()].concat());
+    let data = t.put(&[want as u32, want as u32, want as u32, 0, 0, 0].map(u32::to_le_bytes).concat());
+    t.ok(nr::CAPSET, &[header, data]);
+    assert_eq!(t.caps(), [want; 3]);
+    t.ok(nr::PRCTL, &[47, 2, CAP_SYS_ADMIN, 0, 0]);
+    assert_eq!(t.call(nr::PRCTL, &[47, 1, CAP_SYS_ADMIN, 0, 0]), 1);
+    // Raising one dropped is EPERM.
+    let all = t.put(&[u32::MAX; 6].map(u32::to_le_bytes).concat());
+    assert_eq!(t.call(nr::CAPSET, &[header, all]), -errno::EPERM);
+    t.ok(nr::PRCTL, &[8, 1]);
+    assert_eq!(t.call(nr::PRCTL, &[7]), 1);
+    // Exec with no map: not root there, so only the ambient one.
+    let mut th = Thread::main(&t.p);
+    t.p.exec_done(&mut th, b"/bin/true".to_vec(), b"true");
+    assert_eq!(t.caps(), [1 << CAP_SYS_ADMIN, 1 << CAP_SYS_ADMIN, want]);
+    assert_eq!(t.call(nr::PRCTL, &[7]), 0, "keep-caps ends at exec");
+    // Root in it: the bounding set (and the inheritable one).
+    let mut t = T::new();
+    t.ok(nr::UNSHARE, &[CLONE_NEWUSER]);
+    assert!(t.write_file("/proc/self/uid_map", &format!("0 {uid} 1")) > 0);
+    t.ok(nr::PRCTL, &[24, 0]);
+    let mut th = Thread::main(&t.p);
+    t.p.exec_done(&mut th, b"/bin/true".to_vec(), b"true");
+    assert_eq!(t.caps(), [ALL_CAPS & !1, ALL_CAPS & !1, 0]);
+}
+
+/// A child forked in a user namespace is in it, with its maps; one cloned
+/// with CLONE_NEWUSER has one of its own; a namespace in one (bwrap's
+/// second level) maps from the first's ids; and all of it moves with a
+/// process to another host.
+#[test]
+fn user_namespaces_fork_nest_and_move() {
+    let mut t = T::new();
+    let uid = unsafe { libc::getuid() };
+    t.ok(nr::UNSHARE, &[CLONE_NEWUSER]);
+    assert!(t.write_file("/proc/self/uid_map", &format!("0 {uid} 1")) > 0);
+    let (child, _) = t.p.fork_in_host(&t.th, t.p.pid + 1);
+    assert!(child.in_user_namespace() && child.may_admin_mounts());
+    assert_eq!(ns::getid(&child, ns::Id::Uid), 0);
+    let (grandchild, _) = child.fork_in_host(&t.th, t.p.pid + 2);
+    grandchild.enter_namespaces(CLONE_NEWUSER | CLONE_NEWNS);
+    assert_eq!(ns::getid(&grandchild, ns::Id::Uid), 65534);
+    assert_eq!(ns::getid(&child, ns::Id::Uid), 0, "the parent's stays");
+
+    // Nested: map 1000 inside to 0 of the first level. (Its maker's gid
+    // must be mapped too, as on Linux.)
+    assert_eq!(t.call(nr::UNSHARE, &[CLONE_NEWUSER]), -errno::EPERM);
+    let gid = unsafe { libc::getgid() };
+    t.write_file("/proc/self/setgroups", "deny");
+    assert!(t.write_file("/proc/self/gid_map", &format!("0 {gid} 1")) > 0);
+    t.ok(nr::UNSHARE, &[CLONE_NEWUSER]);
+    assert_eq!(t.write_file("/proc/self/uid_map", &format!("1000 {uid} 1")), -errno::EPERM, "ids of the parent namespace");
+    assert!(t.write_file("/proc/self/uid_map", "1000 0 1\n") > 0);
+    assert_eq!(t.call(nr::GETUID, &[]), 1000);
+    assert_eq!(t.read_file("/proc/self/uid_map"), "      1000          0          1\n");
+    std::fs::write(t.root().join("f"), b"").unwrap();
+    assert_eq!(t.owner("/f").0, 1000);
+
+    let mut e = crate::wire::Encoder::default();
+    t.p.creds.encode(&mut e);
+    let mut moved = Process::new("/");
+    moved.creds = ns::Creds::decode(&mut crate::wire::Decoder(&e.0)).unwrap();
+    assert_eq!(ns::getid(&moved, ns::Id::Uid), 1000);
+    assert!(moved.may_admin_mounts());
+}
+
+/// bwrap's `--disable-userns`: root in a user namespace sets its
+/// `max_user_namespaces` to 1, makes one more inside it, and from there no
+/// more can be made (ENOSPC).
+#[test]
+fn max_user_namespaces_per_namespace() {
+    let mut t = T::new();
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    t.ok(nr::UNSHARE, &[CLONE_NEWUSER]);
+    assert!(t.write_file("/proc/self/uid_map", &format!("0 {uid} 1")) > 0);
+    t.write_file("/proc/self/setgroups", "deny");
+    assert!(t.write_file("/proc/self/gid_map", &format!("0 {gid} 1")) > 0);
+    assert_eq!(t.write_file("/proc/sys/user/max_user_namespaces", "1"), 1);
+    assert_eq!(t.read_file("/proc/sys/user/max_user_namespaces"), "1\n");
+    t.ok(nr::UNSHARE, &[CLONE_NEWUSER]);
+    assert!(t.write_file("/proc/self/uid_map", "0 0 1") > 0);
+    t.write_file("/proc/self/setgroups", "deny");
+    assert!(t.write_file("/proc/self/gid_map", "0 0 1") > 0);
+    assert_eq!(t.call(nr::UNSHARE, &[CLONE_NEWUSER]), -errno::ENOSPC);
+}
+
+/// `oom_score_adj` (and the old `oom_adj`): raised freely, never below 0
+/// without privilege.
+#[test]
+fn oom_score_adj() {
+    let mut t = T::new();
+    assert_eq!(t.read_file("/proc/self/oom_score_adj"), "0\n");
+    assert_eq!(t.write_file("/proc/self/oom_score_adj", "300\n"), 4);
+    assert_eq!(t.read_file("/proc/self/oom_score_adj"), "300\n");
+    assert_eq!(t.read_file("/proc/self/oom_adj"), "5\n");
+    assert_eq!(t.write_file("/proc/self/oom_score_adj", "-1"), -errno::EACCES);
+    assert_eq!(t.write_file("/proc/self/oom_score_adj", "1001"), -errno::EINVAL);
+}

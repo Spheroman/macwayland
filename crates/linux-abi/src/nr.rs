@@ -134,6 +134,9 @@ pub const FUTEX_REQUEUE: u64 = 456;
 pub const FADVISE64: u64 = 223;
 pub const STATX: u64 = 291;
 pub const RSEQ: u64 = 293;
+pub const UNSHARE: u64 = 97;
+pub const SETNS: u64 = 268;
+pub const SETGROUPS: u64 = 159;
 
 pub const SYMLINKAT: u64 = 36;
 pub const LINKAT: u64 = 37;

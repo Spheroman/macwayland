@@ -2,7 +2,7 @@
 
 use std::sync::atomic::Ordering;
 
-use super::{ok, Process, Thread};
+use super::{ns, ok, Process, Thread};
 use crate::{
     abi::{clock, Timespec, UTSNAME_SIZE, UTS_FIELD},
     errno,
@@ -295,11 +295,9 @@ pub(super) fn prctl<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &
     const PR_SET_DUMPABLE: u64 = 4;
     const PR_SET_NAME: u64 = 15;
     const PR_GET_NAME: u64 = 16;
-    const PR_CAPBSET_READ: u64 = 23;
     const PR_SET_MM: u64 = 35;
     const PR_SET_CHILD_SUBREAPER: u64 = 36;
     const PR_GET_CHILD_SUBREAPER: u64 = 37;
-    const PR_CAP_AMBIENT: u64 = 47;
     const PR_SET_NO_NEW_PRIVS: u64 = 38;
     const PR_GET_NO_NEW_PRIVS: u64 = 39;
     const PR_SET_VMA: u64 = 0x5356_4d41;
@@ -363,24 +361,10 @@ pub(super) fn prctl<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &
             mem.write_pod(a2, &0i32)?;
             Ok(0)
         }
-        // No capabilities: an unprivileged process's bounding set still
-        // lists them all, but nothing here grants any.
-        PR_CAPBSET_READ if a2 <= CAP_LAST_CAP => Ok(1),
-        // Past the last capability: how libcap finds where they end.
-        PR_CAPBSET_READ => Err(errno::EINVAL),
-        // The ambient set is empty and stays so (raising needs the
-        // capability permitted and inheritable, and none is).
-        PR_CAP_AMBIENT => {
-            const IS_SET: u64 = 1;
-            const RAISE: u64 = 2;
-            const LOWER: u64 = 3;
-            const CLEAR_ALL: u64 = 4;
-            match a2 {
-                IS_SET | LOWER if a3 <= CAP_LAST_CAP => Ok(0),
-                IS_SET | LOWER | RAISE => Err(if a3 <= CAP_LAST_CAP { errno::EPERM } else { errno::EINVAL }),
-                CLEAR_ALL if a3 == 0 => Ok(0),
-                _ => Err(errno::EINVAL),
-            }
+        // Capabilities: none outside a user namespace the process made
+        // (an unprivileged process's bounding set still lists them all).
+        ns::PR_GET_KEEPCAPS | ns::PR_SET_KEEPCAPS | ns::PR_CAPBSET_READ | ns::PR_CAPBSET_DROP | ns::PR_GET_SECUREBITS | ns::PR_SET_SECUREBITS | ns::PR_CAP_AMBIENT => {
+            ns::prctl_caps(p, option, a2, a3, a4, a5)
         }
         PR_SET_CHILD_SUBREAPER => p.kernel.set_child_subreaper(p, a2 != 0).map(|()| 0),
         PR_GET_CHILD_SUBREAPER => {
@@ -399,46 +383,6 @@ pub(super) fn prctl<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &
             Err(errno::EINVAL)
         }
     }
-}
-
-/// Linux 6.x's highest capability number (CAP_CHECKPOINT_RESTORE).
-const CAP_LAST_CAP: u64 = 40;
-
-/// `capget(header, data)`: no capabilities at all, effective, permitted or
-/// inheritable, for any process (as an unprivileged Linux process has). A
-/// version the caller doesn't know is told the one to use, with EINVAL.
-pub(super) fn capget<M: GuestMemory + ?Sized>(mem: &M, header: u64, data: u64) -> Result<i64, i64> {
-    const V1: u32 = 0x1998_0330;
-    const V2: u32 = 0x2007_1026;
-    const V3: u32 = 0x2008_0522;
-    let version: u32 = mem.read_pod(header)?;
-    let words = match version {
-        V1 => 1,
-        V2 | V3 => 2,
-        _ => {
-            mem.write_pod(header, &V3)?;
-            return if data == 0 { Ok(0) } else { Err(errno::EINVAL) };
-        }
-    };
-    if data != 0 {
-        // Each word: effective, permitted, inheritable (u32 each).
-        mem.write(data, &vec![0u8; 12 * words])?;
-    }
-    Ok(0)
-}
-
-/// `capset`: dropping what isn't there is fine; anything else needs a
-/// capability no process has.
-pub(super) fn capset<M: GuestMemory + ?Sized>(mem: &M, header: u64, data: u64) -> Result<i64, i64> {
-    let version: u32 = mem.read_pod(header)?;
-    let words = match version {
-        0x1998_0330 => 1,
-        0x2007_1026 | 0x2008_0522 => 2,
-        _ => return Err(errno::EINVAL),
-    };
-    let mut caps = vec![0u8; 12 * words];
-    mem.read(data, &mut caps)?;
-    if caps.iter().all(|&b| b == 0) { Ok(0) } else { Err(errno::EPERM) }
 }
 
 /// `get_mempolicy(mode, nodemask, maxnode, addr, flags)`, as a machine
