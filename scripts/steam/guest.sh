@@ -13,18 +13,20 @@
 #   GUEST_COMMAND=PATH   run PATH (a script in the guest) instead of Steam,
 #                        with the same display (to try a game's launch
 #                        chain outside Steam, docs/steam.md)
-rm -f /tmp/.X5-lock
+# XDISPLAY: the display number (default 5; another for a second session).
+X=${XDISPLAY:-5}
+rm -f /tmp/.X$X-lock
 # Xwayland is a Nix program: its own libraries, not the runtime's. -shm: no
 # glamor (its GBM buffers can't be shared yet, docs/steam.md); GLX then
 # comes from Mesa's software driver, which needs LIBGL_DRIVERS_PATH.
 LD_LIBRARY_PATH= LIBGL_DRIVERS_PATH=$XW_MESA/lib/dri MESA_LOADER_DRIVER_OVERRIDE= \
-    "$XW" :5 -shm ${XWAYLAND_GEOMETRY:--fullscreen -hidpi} -noreset > "/tmp/xwayland-$$.log" 2>&1 &
+    "$XW" :$X -shm ${XWAYLAND_GEOMETRY:--fullscreen -hidpi} -noreset > "/tmp/xwayland-$$.log" 2>&1 &
 # Full screen, Xwayland draws in the screen's pixels (a Retina screen's
 # scale 2: without -hidpi it drew in points, at half the size), and the
 # UI is scaled up to match: Chromium (Steam's web helper) and GTK take
 # their scale from Xft.dpi.
-for _ in $(seq 300); do [ -e /tmp/.X11-unix/X5 ] && break; sleep 0.1; done
-export DISPLAY=:5
+for _ in $(seq 300); do [ -e /tmp/.X11-unix/X$X ] && break; sleep 0.1; done
+export DISPLAY=:$X
 echo "Xft.dpi: $((96 * ${STEAM_SCALE:-1}))" | LD_LIBRARY_PATH= "$XRDB" -nocpp -merge
 
 STEAMROOT=$HOME/.local/share/Steam
