@@ -237,7 +237,10 @@ pub(super) fn mmap<M: GuestMemory + ?Sized>(p: &Process, mem: &M, args: [u64; 6]
     // read-only files (a library's data) are still copied in, at once rather
     // than a page fault at a time.
     let rdwr = unsafe { libc::fcntl(host, libc::F_GETFL) } & libc::O_ACCMODE == libc::O_RDWR;
-    if (prot & mm::PROT_WRITE == 0 || rdwr) && shm.is_none() && foreign.is_none() && regular_file(host) {
+    // So is a shared memory file open read-write: wineserver's session
+    // object is a memfd, its clients' views of it private and read-only.
+    let live = regular_file(host) || (shm.is_some() && rdwr);
+    if (prot & mm::PROT_WRITE == 0 || rdwr) && foreign.is_none() && live {
         let base = mem.mmap_file(addr, len, prot, flags, host, offset);
         if base >= 0 {
             return Ok(named(base));
@@ -280,4 +283,18 @@ pub(super) fn munmap<M: GuestMemory + ?Sized>(p: &Process, mem: &M, addr: u64, l
     let r = neg(mem.munmap(addr, len))?;
     p.file_maps().forget(addr, addr.saturating_add(len.next_multiple_of(4096)));
     Ok(r)
+}
+
+/// `mremap(old, old_len, new_len, flags, new_addr)`; a moved file mapping
+/// keeps its name (`/proc/self/maps`).
+pub(super) fn mremap<M: GuestMemory + ?Sized>(p: &Process, mem: &M, [old, old_len, new_len, flags, new_addr]: [u64; 5]) -> Result<i64, i64> {
+    let named = p.file_maps().at(old).map(|(path, offset)| (path.to_vec(), offset));
+    let base = neg(mem.mremap(old, old_len, new_len, flags, new_addr))? as u64;
+    let mut maps = p.file_maps();
+    maps.forget(old, old.saturating_add(old_len.next_multiple_of(4096)));
+    if let Some((path, offset)) = named {
+        maps.forget(base, base + new_len.next_multiple_of(4096));
+        maps.record(base, base + new_len.next_multiple_of(4096), path, offset);
+    }
+    Ok(base as i64)
 }

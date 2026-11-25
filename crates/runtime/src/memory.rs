@@ -519,6 +519,8 @@ impl AddressSpace {
             | (1 << 12)  // I: instruction cacheable
             | (1 << 14)  // DZE: EL0 may use DC ZVA
             | (1 << 15)  // UCT: EL0 may read CTR_EL0
+            | (1 << 16)  // nTWI: EL0's WFI doesn't trap, as on Linux
+            | (1 << 18)  // nTWE: nor WFE (FEX waits with it in spin loops)
             | (1 << 26); // UCI: EL0 cache maintenance
         vcpu.set_sys_reg(SCTLR_EL1, sctlr)?;
         self.ran = true;
@@ -978,6 +980,131 @@ impl AddressSpace {
         }
     }
 
+    /// `mremap`: shrink a mapping, grow it where it is, or (MREMAP_MAYMOVE,
+    /// MREMAP_FIXED) move it. The old range must lie in one region. Private
+    /// memory that moves is copied; a shared or file mapping is mapped again
+    /// from what its window maps, so it stays the same memory (wineserver
+    /// grows its session's shared memory so).
+    pub fn mremap(&mut self, old: u64, old_len: u64, new_len: u64, flags: u64, new_addr: u64) -> i64 {
+        const MAYMOVE: u64 = 1;
+        const FIXED: u64 = 2;
+        const DONTUNMAP: u64 = 4;
+        if flags & !(MAYMOVE | FIXED | DONTUNMAP) != 0 || !old.is_multiple_of(PAGE_SIZE) {
+            return -errno::EINVAL;
+        }
+        if flags & (FIXED | DONTUNMAP) != 0 && flags & MAYMOVE == 0 {
+            return -errno::EINVAL;
+        }
+        let (Some(old_len), Some(new_len)) = (page_up(old_len), page_up(new_len)) else { return -errno::EINVAL };
+        if old_len == 0 || new_len == 0 || new_len > USER_TOP {
+            return -errno::EINVAL;
+        }
+        let Some((start, vma)) = self.vmas.find(old) else { return -errno::EFAULT };
+        if old.checked_add(old_len).is_none_or(|end| end > vma.end) {
+            return -errno::EFAULT;
+        }
+        // Where the region's page at `va` comes from, for mapping more of it.
+        let source = |me: &Self, va: u64| vma.shared_pa(start, va).and_then(|pa| me.machine.windows().source(pa));
+        if flags & FIXED == 0 {
+            if new_len <= old_len {
+                if new_len < old_len {
+                    self.unmap(old + new_len, old + old_len);
+                }
+                return old as i64;
+            }
+            // Grown where it is, if what follows is free.
+            let (tail, tail_end) = (old + old_len, old + new_len);
+            if tail_end <= USER_TOP && self.vmas.is_free(tail, tail_end) {
+                match vma.backing {
+                    Backing::Private => {
+                        self.vmas.insert(tail, tail_end, vma.prot, Backing::Private);
+                        return old as i64;
+                    }
+                    Backing::Shared { .. } | Backing::File { .. } => {
+                        if let Some((fd, off, writable)) = source(self, old) {
+                            let shared = matches!(vma.backing, Backing::Shared { .. });
+                            let made = self.machine.windows().create(Some(fd), off + old_len, new_len - old_len, writable && shared);
+                            if let Ok((window, ipa)) = made {
+                                self.use_window(window);
+                                let backing = if shared { Backing::Shared { ipa } } else { Backing::File { ipa } };
+                                self.vmas.insert(tail, tail_end, vma.prot, backing);
+                                return old as i64;
+                            }
+                        }
+                    }
+                }
+            }
+            if flags & MAYMOVE == 0 {
+                return -errno::ENOMEM;
+            }
+        }
+        let target = if flags & FIXED != 0 {
+            if !new_addr.is_multiple_of(PAGE_SIZE) || (new_addr < old + old_len && old < new_addr + new_len) {
+                return -errno::EINVAL;
+            }
+            match self.place(new_addr, new_len, mm::MAP_FIXED) {
+                Ok(a) => a,
+                Err(e) => return e,
+            }
+        } else {
+            match self.vmas.find_free_top_down(new_len, MIN_ADDR, MMAP_BASE) {
+                Some(a) => a,
+                None => return -errno::ENOMEM,
+            }
+        };
+        let kept = old_len.min(new_len);
+        match vma.backing {
+            Backing::Shared { .. } | Backing::File { .. } if let Some((fd, off, writable)) = source(self, old) => {
+                let shared = matches!(vma.backing, Backing::Shared { .. });
+                let made = self.machine.windows().create(Some(fd), off, new_len, writable && shared);
+                let (window, ipa) = match made {
+                    Ok(w) => w,
+                    Err(e) => return -e,
+                };
+                self.use_window(window);
+                let backing = if shared { Backing::Shared { ipa } } else { Backing::File { ipa } };
+                self.vmas.insert(target, target + new_len, vma.prot, backing);
+            }
+            _ => {
+                // Private memory (or a window with nothing to map again):
+                // a copy.
+                let mut data = vec![0u8; kept as usize];
+                if self.peek(old, &mut data).is_err() {
+                    return -errno::EFAULT;
+                }
+                self.vmas.insert(target, target + new_len, vma.prot, Backing::Private);
+                if self.copy_in(target, &data, None).is_err() {
+                    self.unmap(target, target + new_len);
+                    return -errno::ENOMEM;
+                }
+            }
+        }
+        self.unmap(old, old + old_len);
+        if flags & DONTUNMAP != 0 {
+            // The old range stays mapped, empty.
+            self.vmas.insert(old, old + old_len, vma.prot, Backing::Private);
+        }
+        target as i64
+    }
+
+    /// Read mapped memory whatever its protection.
+    fn peek(&self, addr: u64, buf: &mut [u8]) -> Result<(), Fault> {
+        let mut done = 0;
+        while done < buf.len() {
+            let va = addr + done as u64;
+            let (start, vma) = self.vmas.find(va).ok_or(Fault { addr: va })?;
+            let page = page_down(va);
+            let off = va - page;
+            let n = ((PAGE_SIZE - off) as usize).min(buf.len() - done);
+            match vma.shared_pa(start, page).or_else(|| self.user.lookup(&self.phys, page)) {
+                Some(pa) => unsafe { std::ptr::copy_nonoverlapping(self.ptr(pa + off), buf[done..].as_mut_ptr(), n) },
+                None => buf[done..done + n].fill(0),
+            }
+            done += n;
+        }
+        Ok(())
+    }
+
     pub fn munmap(&mut self, addr: u64, len: u64) -> i64 {
         let Some(end) = page_up(len).and_then(|l| addr.checked_add(l)) else { return -errno::EINVAL };
         if !addr.is_multiple_of(PAGE_SIZE) || len == 0 || end > USER_TOP {
@@ -1088,6 +1215,9 @@ impl GuestMemory for Space {
     }
     fn munmap(&self, addr: u64, len: u64) -> i64 {
         self.lock().munmap(addr, len)
+    }
+    fn mremap(&self, old: u64, old_len: u64, new_len: u64, flags: u64, new_addr: u64) -> i64 {
+        self.lock().mremap(old, old_len, new_len, flags, new_addr)
     }
     fn mprotect(&self, addr: u64, len: u64, p: u64) -> i64 {
         self.lock().mprotect(addr, len, p)

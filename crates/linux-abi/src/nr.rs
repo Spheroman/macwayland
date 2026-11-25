@@ -115,6 +115,7 @@ pub const RECVMMSG: u64 = 243;
 pub const SENDMMSG: u64 = 269;
 pub const BRK: u64 = 214;
 pub const MUNMAP: u64 = 215;
+pub const MREMAP: u64 = 216;
 pub const MMAP: u64 = 222;
 pub const MPROTECT: u64 = 226;
 pub const PRLIMIT64: u64 = 261;
@@ -388,6 +389,7 @@ mod tests {
             (RECVMSG, "recvmsg"),
             (BRK, "brk"),
             (MUNMAP, "munmap"),
+            (MREMAP, "mremap"),
             (MMAP, "mmap"),
             (MPROTECT, "mprotect"),
             (PRLIMIT64, "prlimit64"),

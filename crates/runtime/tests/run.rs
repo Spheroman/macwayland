@@ -2612,3 +2612,14 @@ fn one_window_for_a_library_in_many_processes() {
     assert!(one >= 1, "the file is mapped in the host");
     assert_eq!(mappings(30), one, "30 processes, as many host mappings as for one");
 }
+
+/// mremap of private and shared memory (guest/mremap.c).
+#[test]
+#[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
+fn mremap_grows_moves_and_shares() {
+    let path = format!("{}/../../target/guest/mremap", env!("CARGO_MANIFEST_DIR"));
+    let path = std::fs::canonicalize(path).expect("run scripts/build-guest.sh first");
+    let out = macwl_run().arg(&path).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout.trim(), "ok", "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+}

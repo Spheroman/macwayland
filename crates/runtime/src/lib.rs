@@ -58,6 +58,7 @@ const EC_SVC64: u64 = 0x15;
 const EC_HVC64: u64 = 0x16;
 /// A trapped MSR, MRS or system instruction.
 const EC_SYS64: u64 = 0x18;
+const EC_WFX: u64 = 0x01;
 
 /// Give up on a fault the handler claims to have fixed after this many
 /// identical repeats (a runtime bug, but better a SIGSEGV than a hang).
@@ -1201,6 +1202,15 @@ fn run_loop<'scope, 'env>(
             }
             let elr = vcpu.sys_reg(sys_reg::ELR_EL1)?;
             vcpu.set_sys_reg(sys_reg::ELR_EL1, elr + 4)?;
+            continue;
+        }
+
+        // WFI/WFE, should either still trap: a hint, as it is for a Linux
+        // program; on to the next instruction.
+        if ec == EC_WFX {
+            let elr = vcpu.sys_reg(sys_reg::ELR_EL1)?;
+            vcpu.set_sys_reg(sys_reg::ELR_EL1, elr + 4)?;
+            std::hint::spin_loop();
             continue;
         }
 

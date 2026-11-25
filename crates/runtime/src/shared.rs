@@ -92,6 +92,9 @@ struct Window {
     offset: u64,
     /// Address spaces using it.
     users: u32,
+    /// What it maps, kept so a range of it can be mapped again (`mremap`
+    /// growing or moving a shared mapping).
+    fd: Option<OwnedFd>,
 }
 
 /// A new, nameless POSIX shared memory object of `len` bytes. Unlike a file,
@@ -173,10 +176,15 @@ impl SharedWindows {
             w.users += 1;
             return Ok((start, start + (offset - w.offset)));
         }
-        // The mapping holds what it maps: the fd isn't needed after.
+        // The mapping holds what it maps; the fd is kept for `mremap`.
         let window = match fd {
             Some(fd) => map_host(fd, host_off, host_len, writable, object.unwrap_or_else(Object::own))?,
-            None => map_host(anonymous_shm(host_len)?.as_raw_fd(), 0, host_len, writable, Object::own())?,
+            None => {
+                let shm = anonymous_shm(host_len)?;
+                let mut w = map_host(shm.as_raw_fd(), 0, host_len, writable, Object::own())?;
+                w.fd = Some(shm);
+                w
+            }
         };
         let Some(ipa) = self.alloc(host_len) else {
             unsafe { libc::munmap(window.host.as_ptr().cast(), host_len as usize) };
@@ -249,6 +257,15 @@ impl SharedWindows {
     pub fn ptr(&self, pa: u64) -> Option<*mut u8> {
         let (start, _) = self.find(pa)?;
         Some(unsafe { self.windows[&start].host.as_ptr().add((pa - start) as usize) })
+    }
+
+    /// What the window holding `pa` maps, and where `pa` is in it: its fd,
+    /// the offset, and whether it's writable (for mapping more of it, or
+    /// the same range elsewhere).
+    pub fn source(&self, pa: u64) -> Option<(RawFd, u64, bool)> {
+        let (start, _) = self.find(pa)?;
+        let w = &self.windows[&start];
+        Some((w.fd.as_ref()?.as_raw_fd(), w.offset + (pa - start), w.writable))
     }
 
     /// Whether the window holding `pa` can be mapped writable.
@@ -335,7 +352,9 @@ fn map_host(fd: RawFd, offset: u64, len: u64, writable: bool, object: Object) ->
     if p == libc::MAP_FAILED {
         return Err(errno::from_io(&std::io::Error::last_os_error()));
     }
-    Ok(Window { host: NonNull::new(p.cast()).unwrap(), len, writable, object, offset, users: 1 })
+    let kept = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    let fd = (kept >= 0).then(|| unsafe { OwnedFd::from_raw_fd(kept) });
+    Ok(Window { host: NonNull::new(p.cast()).unwrap(), len, writable, object, offset, users: 1, fd })
 }
 
 impl SharedWindows {
