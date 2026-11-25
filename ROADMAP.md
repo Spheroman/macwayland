@@ -704,6 +704,23 @@ step 4 lands. Real apps (foot, waybar, browsers) arrive with Track B. Until
 then Hayashi on macOS is mainly useful for developing its window-management
 logic on the Mac.
 
+## Target: Steam
+
+Valve's native arm64 Linux Steam client (docs/steam.md). Done (2026-11-25):
+it updates itself from Valve's CDN, starts its web UI (CEF, no sandbox, no
+container) and shows its login window in macwl-shell, under rootful
+Xwayland, in a guest root built from the Steam Runtime it ships (with
+nixpkgs' glibc and Mesa, as pressure-vessel brings a newer host's).
+`scripts/steam/setup.sh`, `scripts/steam/run.sh`. The runtime needed
+System V semaphores and shared memory, SCM_CREDENTIALS, `/proc/net/tcp`
+and socket identities (the client checks connections with lsof), read-only
+shared memory mapped through a writable twin, and fixes to epoll (a lost
+edge, closed files) and abstract sockets. Next: sign-in and the library,
+Xwayland's size, the GPU (glamor), then FEX for x86-64 games (hardware TSO
+is ready for it: `PR_SET_MEM_MODEL`, docs/d3dmetal-proton.md) and arm64
+Proton; games need the Steam Linux Runtime container (namespaces, bind
+mounts) or a way around it.
+
 ## Target: Windows games (Proton with D3DMetal)
 
 Steam in the session with a **Proton-D3DMetal** compatibility tool: Valve's

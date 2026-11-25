@@ -1,0 +1,189 @@
+# Steam
+
+Valve's native arm64 Linux Steam client under `macwl-run`, in macwl-shell.
+Status (2026-11-25): the client updates itself, starts its web UI
+(steamwebhelper, CEF 126) and shows its **login window** in macwl-shell
+(and in the headless compositor). Signing in and the library are next.
+Rendering is software for now (llvmpipe in each client, Xwayland without
+glamor).
+
+## Running it
+
+```sh
+scripts/steam/setup.sh     # once: download, unpack, build the guest root
+scripts/steam/run.sh       # Steam full screen in macwl-shell; Cmd+Q quits
+```
+
+`STEAM_HEADLESS=/tmp/mwsN STEAM_SECONDS=240 scripts/steam/run.sh` runs it
+against the headless compositor instead (frames in the directory). Run it
+under `caffeinate -d` when unattended. Everything lives in
+`$MACWL_STEAM` (default `~/Documents/macwayland-steam`): `pkg/` the
+client's packages, `home/` the guest's `$HOME` (Steam itself in
+`home/.local/share/Steam`, its logs in `.../Steam/logs`), `root/` the
+guest's `/`, `roots/` Nix GC roots.
+
+### What setup.sh does
+
+1. **Download** the arm64 client from Valve's CDN only: the manifest
+   `client-update.steamstatic.com/steam_client_publicbeta_linuxarm64` (the
+   arm64 client is in the public beta), then each package it lists (22,
+   ~540 MB), each checked against the manifest's SHA-256. Steam's own
+   updater later fetches its `.vz` packages from the same host.
+2. **Unpack** them as the bootstrapper would: plain zips whose paths use
+   backslashes (made into directories), the packages kept in `package/`,
+   `package/beta` = `publicbeta`, `steamrt64` a link to `steamrtarm64`
+   (steam.sh runs `steamrt64/steam`), `.steam-enable-steamrt64-client`.
+   This follows the community installers (UbuntuAsahi/steam-arm64,
+   chaitan3/steam_installer_linuxarm64), which run the same client under
+   muvm on Asahi.
+3. **Build the guest root** from the Steam Runtime Steam ships:
+   `steamrtarm64/pv-runtime/steam-runtime-steamrt/steamrt3c_platform_*`
+   (Debian 11 based, glibc 2.31). Its depot is deduplicated and has no
+   symlinks; `usr-mtree.txt.gz` lists the real layout (1087 directories,
+   6038 files, 1132 links), which `steamroot.py mtree` applies, as
+   pressure-vessel would. `/etc` from the runtime's, plus `passwd`,
+   `group`, `hosts`, `resolv.conf`, `localtime`.
+4. **Graphics, as pressure-vessel imports the host's**: the runtime's Mesa
+   (20.3) ships without drivers. nixpkgs' Mesa needs a newer glibc, so the
+   root gets nixpkgs' glibc 2.44 over the runtime's 2.31 (the old one kept
+   in `runtime-glibc-2.31/`; pressure-vessel does the same when the host's
+   is newer), glvnd's Mesa vendor libraries (`libGLX_mesa`, `libEGL_mesa`)
+   in place of the runtime's, and their dependencies, newer than the
+   runtime's copies, in `/usr/lib/macwl-mesa`, first on `LD_LIBRARY_PATH`.
+   nixpkgs' glibc has no `ld.so.cache`, so `LD_LIBRARY_PATH` also names
+   the runtime's library directories, after Steam's own (`steamrtarm64`,
+   which its `$ORIGIN` RUNPATH found first before).
+
+### What run.sh does
+
+`macwl-run --root $S/root` runs `home/bin/steam-guest.sh`
+(`scripts/steam/guest.sh`): a **rootful Xwayland** (nixpkgs', a Nix program
+inside the root, `/nix` being bound in) on `:5` as one window of the
+compositor, then `steam.sh`. Steam's windows are X11 only: steamwebhelper
+links libX11, and Wayland serves Steam only for display information. Rootful
+Xwayland is an ordinary Wayland client, so the compositor needs nothing new.
+No X window manager: Steam's CEF windows draw their own frames. GLX: the
+client renders with llvmpipe (`LIBGL_ALWAYS_SOFTWARE=1`) and presents with
+XPutImage/MIT-SHM; Xwayland itself runs with `-shm` and Mesa's software GLX
+provider.
+
+**No container.** steam.sh runs the arm64 client itself, not in
+pressure-vessel; steamwebhelper is started from it directly too. The client
+restarts the web helper without its sandbox after the first failure
+("Disabling sandbox due to a previous crash"), so neither namespaces nor
+setuid are needed. `steam-runtime-launcher-service` (the container's
+launch service) crashes on startup and is disabled by the client; nothing
+needed it so far. Games will run in the Steam Linux Runtime container;
+see "What's left".
+
+## What the runtime needed
+
+Found one after the other, with `MACWL_STRACE`, `MACWL_FAULTS` and Steam's
+own logs (`Steam/logs`: `console_log`, `cef_log`, `webhelper*`,
+`steamui_html`, `transport_*`):
+
+- **System V semaphores** (`semget`, `semctl`, `semop`, `semtimedop`): the
+  client's thread library (tier0) makes its named mutexes and events of
+  them. Sets are the host's; a blocked `semop` waits on its thread's waker
+  and parks like other waits; `SEM_UNDO` is applied at exit.
+- **System V shared memory** (`shmget`, `shmat`, `shmdt`, `shmctl`): X11's
+  MIT-SHM. Each segment is a shared memory object mapped shared.
+- **`mknodat`** for FIFOs (the client's single-instance pipe).
+- **`flock`** on a file the host can't lock (`/proc/self/cmdline`).
+- **Abstract socket names** were files that stayed after their socket
+  closed, so a second Xwayland start got EADDRINUSE: now a name whose
+  owner's lock (held for the socket's life) is free is free.
+- **epoll lost edges**: registering a filter passed kevent an output slot
+  for errors, which it filled with a pending event instead, consumed for
+  good with `EV_CLEAR`. Xwayland adds then modifies each new client's
+  socket; what the client sent in between was never reported and both
+  waited for ever. Changes now ask for receipts (`EV_RECEIPT`).
+- **epoll and closed files**: an entry stayed under its fd number after the
+  file closed (Linux drops it), so the client's EPOLL_CTL_ADD of a new
+  socket with the same number got EEXIST. Entries remember their open file
+  by a serial number.
+- **`F_SETFL` on a kqueue-backed fd** (inotify, eventfd, timerfd, signalfd,
+  epoll): macOS sets the flags, then answers ENOTTY for the FIONBIO ioctl it
+  makes after. glib aborts when its inotify fd can't be made nonblocking,
+  which killed every web UI renderer.
+- **`SO_PASSCRED` / `SCM_CREDENTIALS`**: Chromium's zygote learns each
+  child's pid from the browser, which reads it from the credentials of the
+  child's ping over a socket pair. Every process of a host is one Mac
+  process, so the sender queues its credentials for its peer as it sends.
+  Without them every zygote fork was killed ("Zygote could not fork ...
+  child_pid -1"), so the GPU process never started.
+- **Read-only `/dev/shm` objects**: Chromium hands its children read-only
+  fds of shared memory. Hypervisor.framework won't map memory the host can
+  never write, and a POSIX shm object can't be mapped private as a file is,
+  so the open also keeps the object open read-write (a "writable twin"),
+  which is what gets mapped; the guest's mapping stays read-only.
+- **`/proc/<pid>/task` link count** (2 + threads): Chromium checks for 3
+  before a zygote forks.
+- **`F_GETFL` on generated `/proc` files** says O_RDONLY (their host fd is a
+  writable shared memory object); Chromium CHECKs it.
+- **`/proc/net/tcp` and `tcp6`, and socket identities**: the client asks
+  lsof (`lsof -F upnR -i TCP@127.0.0.1:PORT`) which process opened each web
+  UI connection, and rejects those it can't place (Steam says "lsof is
+  required"). macOS gives sockets no inode (`st_ino` 0), so a socket's
+  identity is the kernel's handle for it (`proc_pidfdinfo`), which also
+  names a Unix socket's peer; `/proc/<pid>/fd` links, `stat` and the TCP
+  tables use it. (It also fixed the SOCK_SEQPACKET bookkeeping, which keyed
+  sockets by `st_ino` and so took every socket for one after the first.)
+
+Tests: in `linux-abi`, `passcred_gives_the_senders_pid`,
+`proc_net_tcp_lists_sockets`, and additions to `abstract_sockets`,
+`epoll_on_pipes`, `eventfd_and_timerfd` and the `/proc` stat test;
+`guest/shm.c` for read-only shared memory. System V semaphores and shared
+memory have no test of their own yet (Steam is the only one so far).
+
+## What's left
+
+- **Sign in, and the library**: not tried yet (the user signs in; nothing
+  here types credentials).
+- **Xwayland's size**: `-fullscreen` gave a window smaller than the screen
+  in macwl-shell (Steam's login window is drawn at scale 1 in it). Size it
+  from the shell's output (`-geometry`, or `-hidpi`), or run Xwayland
+  rootless with an X window manager in the compositor (Smithay's XWM).
+- **The GPU**: Xwayland with glamor needs GBM buffers it can share
+  (non-linear ones can't be exported yet, docs/gpu.md "Real apps"), and the
+  client would then use DRI3 with Zink on Venus. steamwebhelper's GPU
+  process runs, but with no GPU it composites in software (SwiftShader).
+- **libnm crash**: the first web helper of each start dies in libnm's
+  initialization (a glib memcpy reading unmapped memory, from the network
+  manager integration); the client restarts it and the second one works.
+  libnm alone loads fine, so it depends on the process's state at the time.
+  Unexplained.
+- Smaller gaps seen in the logs: `mremap`, `msync`, `sched_setscheduler`,
+  `sched_getattr`, `name_to_handle_at`, `landlock_create_ruleset`, udev
+  (Steam polls for USB devices every 3 s), `/proc/<pid>/oom_score_adj`,
+  `/proc/bus/pci`, NETLINK sockets, a D-Bus session and system bus.
+- **Games and the container**: Steam runs native Linux games, and Proton,
+  inside the Steam Linux Runtime container (pressure-vessel on
+  bubblewrap), which needs user and mount namespaces. What it takes at
+  least: `unshare`/`clone` with `CLONE_NEWUSER | CLONE_NEWNS` accepted for
+  an unprivileged process (uid/gid maps written to `/proc/self/*_map`),
+  bind mounts (`mount(MS_BIND)`, `MS_REC`, read-only remounts) and
+  `pivot_root` in a per-process mount table, which `--root`/`--bind`
+  already are for a whole host; plus `/proc/self/mountinfo` to match.
+  The alternative is to start games outside the container
+  (`STEAM_RUNTIME=0`-style launch options, or a compatibility tool that
+  runs the game directly in our root), which may be enough for arm64
+  games.
+
+## Next steps
+
+1. **FEX for x86-64 Linux games.** FEX-Emu under macwl-run, registered as
+   Steam's x86 emulator (as on Asahi). Hardware TSO is there for it: a
+   thread that asks with `prctl(PR_SET_MEM_MODEL)` runs with Apple's TSO
+   bit (docs/d3dmetal-proton.md, "TSO"; test `tso_memory_model`). FEX
+   also wants a 4 KiB page guest (ours) and an x86 rootfs.
+2. **Valve's arm64 Proton with FEX for Windows games**: arm64 Wine with
+   FEX's ARM64EC/WOW64 for the game's x86 code, DXVK and VKD3D-Proton on
+   Venus (Vulkan through virglrenderer on KosmicKrisp, docs/gpu.md).
+3. **Where Proton-D3DMetal fits** (ROADMAP "Target: Windows games",
+   docs/d3dmetal-proton.md): the same arm64 Proton with DXVK and
+   VKD3D-Proton replaced by proxy DLLs that send Direct3D to Apple's
+   D3DMetal in a helper process. It's a second graphics path for the same
+   Steam and Proton: Venus is the general one, D3DMetal the faster one for
+   D3D11/12 where it works. Steam's compatibility tool list is where both
+   plug in.
