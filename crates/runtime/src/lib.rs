@@ -420,6 +420,41 @@ fn strace_args(space: &Space, nr: u64, args: &[u64; 6]) -> String {
     out
 }
 
+/// For MACWL_SAMPLE's list of blocked calls: the files a `ppoll` waits on
+/// (fd, events, and what the file is).
+fn poll_files(space: &Space, process: &Process, nr: u64, args: &[u64; 6]) -> String {
+    if nr != linux_abi::nr::PPOLL {
+        return String::new();
+    }
+    let mut out = Vec::new();
+    for i in 0..args[1].min(16) {
+        let mut b = [0u8; 8];
+        if linux_abi::GuestMemory::read(space, args[0] + i * 8, &mut b).is_err() {
+            break;
+        }
+        let (fd, events) = (i32::from_le_bytes(b[..4].try_into().unwrap()), i16::from_le_bytes(b[4..6].try_into().unwrap()));
+        let what = match process.fds.get(fd as u64) {
+            Err(_) => "?".to_string(),
+            Ok(file) => match &file.kind {
+                linux_abi::fs::FileKind::Plain => {
+                    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                    unsafe { libc::fstat(std::os::fd::AsRawFd::as_raw_fd(&file.host), &mut st) };
+                    match st.st_mode & libc::S_IFMT {
+                        libc::S_IFIFO => "pipe".into(),
+                        libc::S_IFSOCK => "socket".into(),
+                        libc::S_IFREG => "file".into(),
+                        libc::S_IFCHR => "device".into(),
+                        _ => "other".into(),
+                    }
+                }
+                other => format!("{other:?}").chars().take(40).collect(),
+            },
+        };
+        out.push(format!("{fd}/{events:#x} {what}"));
+    }
+    format!(" [{}]", out.join(", "))
+}
+
 /// Who made a call, for a line of the system call log: with many processes
 /// in the VM their lines mix, so the time (as the call returns, in µs on the
 /// host's uptime clock: a guest's CLOCK_MONOTONIC, and what the shell's and
@@ -1291,7 +1326,7 @@ fn system_call<'scope, 'env>(
     let strace = strace_on();
         let may_block = may_block(nr);
         if may_block && sample::on() {
-            sample::enter(process.pid, thread.tid, || format!("{}({})", linux_abi::nr::name(nr), strace_args(space, nr, &args)));
+            sample::enter(process.pid, thread.tid, || format!("{}({}){}", linux_abi::nr::name(nr), strace_args(space, nr, &args), poll_files(space, process, nr, &args)));
         }
         // A call that may block is logged as it's made too: one that never
         // returns would never be seen.
