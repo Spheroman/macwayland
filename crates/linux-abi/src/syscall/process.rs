@@ -480,7 +480,7 @@ pub(super) fn execveat<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd: u64
             return Err(errno::ENOENT);
         }
         dir()?
-    } else if path.starts_with(b"/") || dirfd as i64 == crate::abi::at::FDCWD {
+    } else if path.starts_with(b"/") || dirfd as i32 as i64 == crate::abi::at::FDCWD {
         path
     } else {
         let mut d = dir()?;

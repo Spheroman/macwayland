@@ -359,7 +359,8 @@ impl FdTable {
 
     /// `fd`'s open file.
     pub fn get(&self, fd: u64) -> Result<Arc<OpenFile>, i64> {
-        Ok(self.slots().get(fd as usize).and_then(Option::as_ref).ok_or(errno::EBADF)?.file.clone())
+        // An fd is an `int`: emulators (FEX) may leave the upper half clear.
+        Ok(self.slots().get(fd as u32 as usize).and_then(Option::as_ref).ok_or(errno::EBADF)?.file.clone())
     }
 
     /// `fd`'s host descriptor. The open file stays open until the current
@@ -769,7 +770,7 @@ impl Filesystem {
         }
         let base = if path.starts_with(b"/") {
             Vec::new()
-        } else if dirfd as i64 == at::FDCWD {
+        } else if dirfd as i32 as i64 == at::FDCWD {
             self.cwd()
         } else {
             fds.get(dirfd)?.path.clone().ok_or(errno::ENOTDIR)?
@@ -803,7 +804,12 @@ impl Filesystem {
                 _ => done.push(c),
             }
             match self.special(&t, &done, &todo, follow)? {
-                Step::Done(r) => return Ok(r),
+                Step::Done(r) => {
+                    if let Some(through) = self.through_proc_link(fds, &r.target) {
+                        return self.resolve(fds, at::FDCWD as u64, &through, follow);
+                    }
+                    return Ok(r);
+                }
                 Step::Skip => continue,
                 Step::Walk => {}
             }
@@ -846,6 +852,30 @@ impl Filesystem {
                 Ok(Resolved { target, guest, read_only })
             }
         }
+    }
+
+    /// A path that goes on below one of `/proc`'s links to a directory
+    /// (`/proc/self/fd/N/sub`, `/proc/self/cwd/sub`: bubblewrap and
+    /// pressure-vessel's helpers name files by a directory fd so): the same
+    /// path from the directory's own, as Linux follows the link.
+    fn through_proc_link(&self, fds: &FdTable, target: &Target) -> Option<Vec<u8>> {
+        let Target::Proc(rest) = target else { return None };
+        let comps: Vec<&[u8]> = components(rest).collect();
+        let (dir, below) = match comps.as_slice() {
+            [who, b"fd", n, below @ ..] if (*who == b"self" || *who == b"thread-self") && !below.is_empty() => {
+                let n: u64 = std::str::from_utf8(n).ok()?.parse().ok()?;
+                (fds.get(n).ok()?.path.clone()?, below)
+            }
+            [who, b"cwd", below @ ..] if *who == b"self" && !below.is_empty() => (self.cwd(), below),
+            [who, b"root", below @ ..] if *who == b"self" && !below.is_empty() => (b"/".to_vec(), below),
+            _ => return None,
+        };
+        let mut path = dir;
+        for c in below {
+            path.push(b'/');
+            path.extend_from_slice(c);
+        }
+        Some(path)
     }
 
     /// The emulated trees, checked as each component is resolved: the GPU's
@@ -1093,6 +1123,25 @@ mod tests {
         let r = fs.resolve(&fds, at::FDCWD as u64, b"/dev/shm", true).unwrap();
         assert!(host(&r).ends_with(b"/shm"), "the directory itself: {r:?}");
         assert_eq!(fs.resolve(&fds, at::FDCWD as u64, b"/dev/shm/a/b", true), Err(errno::ENOTDIR));
+    }
+
+    #[test]
+    fn paths_below_proc_fd_links() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("etc")).unwrap();
+        let fs = Filesystem::new(dir.path());
+        let fds = FdTable::default();
+        let etc = std::fs::File::open(dir.path().join("etc")).unwrap();
+        let n = fds.insert(FdEntry::new(etc.into()).path(b"/etc".to_vec()));
+        let path = format!("/proc/self/fd/{n}/new");
+        let r = fs.resolve(&fds, at::FDCWD as u64, path.as_bytes(), true).unwrap();
+        assert_eq!(r.guest, b"/etc/new");
+        let r = fs.resolve(&fds, at::FDCWD as u64, b"/proc/self/root/etc", true).unwrap();
+        assert_eq!(r.guest, b"/etc");
+        // The link itself is still /proc's.
+        let path = format!("/proc/self/fd/{n}");
+        let r = fs.resolve(&fds, at::FDCWD as u64, path.as_bytes(), false).unwrap();
+        assert!(matches!(r.target, Target::Proc(_)));
     }
 
     #[test]

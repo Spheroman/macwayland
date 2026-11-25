@@ -108,6 +108,8 @@ if [ ! -e "$r/usr/lib/macwl-mesa" ]; then
     printf 'root:x:0:0:root:/root:/bin/bash\nuser:x:%s:%s:user:%s:/bin/bash\nnobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n' "$uid" "$gid" "$S/home" > "$r/etc/passwd"
     printf 'root:x:0:\nuser:x:%s:\nnogroup:x:65534:\n' "$gid" > "$r/etc/group"
     printf '127.0.0.1 localhost\n::1 localhost\n' > "$r/etc/hosts"
+    # bwrap (pressure-vessel's container) binds it in.
+    uuidgen | tr -d '-' | tr 'A-F' 'a-f' > "$r/etc/machine-id"
     cp /var/run/resolv.conf "$r/etc/resolv.conf"
     tz=$(readlink /etc/localtime | sed 's|.*/zoneinfo/||')
     [ -e "$r/usr/share/zoneinfo/$tz" ] && ln -sfn "/usr/share/zoneinfo/$tz" "$r/etc/localtime"
@@ -158,7 +160,6 @@ if [ -d "$slr4" ] && [ ! -e "$fex/graphics_provider.json" ]; then
         cp "$xglibc/lib/$f" "$xlib/$f"
         chmod 755 "$xlib/$f"
     done
-    py ldcache "$xlib/ld-linux-x86-64.so.2"
     mkdir -p "$xlib/dri" "$fex/usr/share/vulkan/icd.d" "$fex/usr/share/glvnd/egl_vendor.d"
     for f in libGLX_mesa.so.0 libEGL_mesa.so.0 libvulkan_virtio.so libvulkan_lvp.so; do
         rm -f "$xlib/$f"
@@ -167,11 +168,13 @@ if [ -d "$slr4" ] && [ ! -e "$fex/graphics_provider.json" ]; then
     cp -L "$xmesa"/lib/libgallium-*.so "$xlib/"
     for f in "$xmesa"/lib/dri/*.so; do cp -L "$f" "$xlib/dri/"; done
     py closure --copy "$xlib" "$xmesa/lib/libGLX_mesa.so.0" "$xmesa/lib/libEGL_mesa.so.0" "$xmesa"/lib/libgallium-*.so "$xmesa/lib/libvulkan_virtio.so" "$xmesa/lib/libvulkan_lvp.so"
+    # After the copies: nothing must replace the patched loader.
+    py ldcache "$xlib/ld-linux-x86-64.so.2"
     for icd in virtio lvp; do
         sed "s|\"library_path\": \"[^\"]*/|\"library_path\": \"/usr/lib/x86_64-linux-gnu/|" "$xmesa/share/vulkan/icd.d/${icd}_icd.x86_64.json" > "$fex/usr/share/vulkan/icd.d/${icd}_icd.x86_64.json"
     done
     sed 's|"library_path" *: *"[^"]*"|"library_path" : "libEGL_mesa.so.0"|' "$xmesa/share/glvnd/egl_vendor.d/50_mesa.json" > "$fex/usr/share/glvnd/egl_vendor.d/50_mesa.json"
-    printf '{\n  "graphics_provider_v0": {\n    "architectures": ["x86_64-linux-gnu"]\n  }\n}\n' > "$fex/graphics_provider.json"
+    printf '{\n  "graphics_provider_v0": {\n    "architectures": ["x86_64-linux-gnu", "i386-linux-gnu"]\n  }\n}\n' > "$fex/graphics_provider.json"
 fi
 
 {

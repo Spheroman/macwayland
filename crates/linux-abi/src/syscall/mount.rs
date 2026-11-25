@@ -214,7 +214,7 @@ pub(super) fn mount_setattr<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd
     may_mount(p)?;
     let name = path_arg(mem, path)?;
     let guest = if name.is_empty() && flags & at::EMPTY_PATH != 0 {
-        if dirfd as i64 == at::FDCWD { p.fs.cwd() } else { p.fds.get(dirfd)?.path.clone().ok_or(errno::EINVAL)? }
+        if dirfd as i32 as i64 == at::FDCWD { p.fs.cwd() } else { p.fds.get(dirfd)?.path.clone().ok_or(errno::EINVAL)? }
     } else {
         existing(p, mem, dirfd, &name, flags & at::SYMLINK_NOFOLLOW == 0)?
     };

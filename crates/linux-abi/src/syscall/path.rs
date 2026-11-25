@@ -55,13 +55,18 @@ fn creating(r: Resolved) -> Result<Resolved, i64> {
 /// socket can still be written to, as on Linux.
 fn open_writable(r: &Resolved, flags: u64) -> Result<(), i64> {
     let Target::Host(h) = &r.target else { return Ok(()) };
-    if !r.read_only {
+    if !r.read_only || flags & o::PATH != 0 {
         return Ok(());
     }
     let writes = flags & o::ACCMODE != 0 || flags & o::TRUNC != 0;
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::stat(h.as_ptr(), &mut st) } < 0 {
         return if flags & o::CREAT != 0 { Err(errno::EROFS) } else { Ok(()) };
+    }
+    // Linux looks for an existing file first (bubblewrap creates each bind
+    // mount's target so, inside binds it has already made read-only).
+    if flags & (o::CREAT | o::EXCL) == o::CREAT | o::EXCL {
+        return Err(errno::EEXIST);
     }
     let data = matches!(st.st_mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR | libc::S_IFLNK);
     if writes && data { Err(errno::EROFS) } else { Ok(()) }
@@ -110,7 +115,7 @@ pub(super) fn openat2<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd: u64,
 /// `no_symlinks`, a symlink is ELOOP. `follow`: whether a symlink as the
 /// last component is followed.
 fn walk_within(p: &Process, dirfd: u64, path: &[u8], follow: bool, in_root: bool, beneath: bool, no_symlinks: bool) -> Result<Vec<u8>, i64> {
-    let mut root = if dirfd as i64 == at::FDCWD { p.fs.cwd() } else { p.fds.get(dirfd)?.path.clone().ok_or(errno::ENOTDIR)? };
+    let mut root = if dirfd as i32 as i64 == at::FDCWD { p.fs.cwd() } else { p.fds.get(dirfd)?.path.clone().ok_or(errno::ENOTDIR)? };
     while root.len() > 1 && root.ends_with(b"/") {
         root.pop();
     }
@@ -238,9 +243,13 @@ fn open_path<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd: u64, path: &[
                 // O_PATH doesn't open a device on Linux, so one that won't
                 // open (/dev/tty without a controlling terminal, as
                 // bubblewrap's --dev binds it) still gives an fd naming it:
-                // /dev/null's, which stats as a device too.
-                Err(errno::ENXIO | errno::ENODEV | errno::EBUSY)
-                    if flags & o::PATH != 0 && crate::fs::host_lstat(&h).is_ok_and(|st| matches!(st.st_mode & libc::S_IFMT, libc::S_IFCHR | libc::S_IFBLK)) =>
+                // /dev/null's, which stats as a device too. Nor does Darwin
+                // open sockets, which bubblewrap binds in (the Wayland and X
+                // sockets) by an O_PATH fd: the same stand-in, under the
+                // socket's name, which is all a bind of /proc/self/fd/N uses.
+                Err(errno::ENXIO | errno::ENODEV | errno::EBUSY | errno::EOPNOTSUPP)
+                    if flags & o::PATH != 0
+                        && crate::fs::host_lstat(&h).is_ok_and(|st| matches!(st.st_mode & libc::S_IFMT, libc::S_IFCHR | libc::S_IFBLK | libc::S_IFSOCK)) =>
                 {
                     let fd = ok(unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) } as i64)? as i32;
                     return Ok(p.fds.insert(FdEntry::new(unsafe { OwnedFd::from_raw_fd(fd) }).path(r.guest).cloexec(flags & o::CLOEXEC != 0)));
@@ -344,7 +353,7 @@ fn stat_at<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd: u64, path: u64,
     let name = path_arg(mem, path)?;
     let follow = flags & at::SYMLINK_NOFOLLOW == 0;
     let r = if name.is_empty() && flags & at::EMPTY_PATH != 0 {
-        if dirfd as i64 != at::FDCWD {
+        if dirfd as i32 as i64 != at::FDCWD {
             return fd_stat(p, dirfd);
         }
         let cwd = p.fs.cwd().to_vec();
@@ -475,11 +484,26 @@ pub(super) fn readlinkat<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd: u
     if (size as i64) <= 0 {
         return Err(errno::EINVAL);
     }
-    let target = match resolve(p, mem, dirfd, path, false)?.target {
+    // An empty path: the link `dirfd` is (opened O_PATH | O_NOFOLLOW).
+    let target = if path_arg(mem, path)?.is_empty() && dirfd as i32 as i64 != at::FDCWD {
+        let file = p.fds.get(dirfd)?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        ok(unsafe { libc::fstat(file.host.as_raw_fd(), &mut st) } as i64)?;
+        if st.st_mode & libc::S_IFMT != libc::S_IFLNK {
+            return Err(errno::ENOENT);
+        }
+        let mut buf = vec![0u8; libc::PATH_MAX as usize];
+        ok(unsafe { libc::fcntl(file.host.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } as i64)?;
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        buf.truncate(end);
+        crate::fs::host_readlink(&std::ffi::CString::new(buf).map_err(|_| errno::EINVAL)?)?
+    } else {
+        match resolve(p, mem, dirfd, path, false)?.target {
         Target::Host(h) => crate::fs::host_readlink(&h)?,
         Target::Proc(rest) => proc::readlink(p, &ByRef(mem), &rest)?,
         Target::Dev(path) => crate::drm::readlink(&path)?,
         Target::Shm(_) => return Err(errno::EINVAL), // never a link
+        }
     };
     let n = target.len().min(size as usize);
     mem.write(buf, &target[..n])?;

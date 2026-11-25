@@ -160,6 +160,7 @@ fn tmpfs_and_read_only_mounts() {
     assert_eq!(t.try_open("/usr/lib/x", O_RDWR), -errno::EROFS);
     assert_eq!(t.try_open("/usr/lib/x", O_WRONLY | 0o1000), -errno::EROFS);
     assert_eq!(t.try_open("/usr/lib/y", O_CREAT | O_RDWR), -errno::EROFS);
+    assert_eq!(t.try_open("/usr/lib/x", O_CREAT | 0o200 /* O_EXCL */ | O_WRONLY), -errno::EEXIST, "bwrap's bind targets");
     assert_eq!(t.path_call(nr::TRUNCATE, "/usr/lib/x"), -errno::EROFS);
     let (p, q) = (t.s("/usr/lib/x"), t.s("/usr/lib/z"));
     assert_eq!(t.call(nr::RENAMEAT, &[FDCWD, p, FDCWD, q]), -errno::EROFS);

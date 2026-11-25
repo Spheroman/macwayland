@@ -2218,3 +2218,36 @@ fn oom_score_adj() {
     assert_eq!(t.write_file("/proc/self/oom_score_adj", "-1"), -errno::EACCES);
     assert_eq!(t.write_file("/proc/self/oom_score_adj", "1001"), -errno::EINVAL);
 }
+
+/// O_PATH | O_NOFOLLOW opens a symlink itself; readlinkat(fd, "") and
+/// fstatat(fd, "", AT_EMPTY_PATH) then see the link (pressure-vessel walks
+/// a sysroot so). O_PATH ignores the access mode.
+#[test]
+fn o_path_opens_symlinks() {
+    let mut t = T::new();
+    let root = t.root().to_path_buf();
+    std::fs::create_dir_all(root.join("usr/lib64")).unwrap();
+    std::os::unix::fs::symlink("usr/lib64", root.join("lib64")).unwrap();
+    const O_PATH: u64 = 0o10000000;
+    const O_NOFOLLOW: u64 = 0o100000;
+    let fd = t.open("/lib64", O_PATH | O_NOFOLLOW);
+    let (empty, b) = (t.s(""), t.buf(256));
+    let n = t.ok(nr::READLINKAT, &[fd, empty, b, 256]);
+    assert_eq!(t.get(b, n as usize), b"usr/lib64");
+    let st = t.buf(128);
+    t.ok(nr::NEWFSTATAT, &[fd, empty, st, 0x1000 /* AT_EMPTY_PATH */]);
+    assert_eq!(t.u32_at(st + 16) & 0o170000, 0o120000, "a link");
+    let dir = t.open("/usr/lib64", O_PATH | O_RDWR | 0o200000 /* O_DIRECTORY */);
+    assert_eq!(t.call(nr::READLINKAT, &[dir, empty, b, 256]), -errno::ENOENT);
+}
+
+/// dirfd is an `int`: AT_FDCWD zero-extended (as FEX passes it) still means
+/// the working directory.
+#[test]
+fn at_fdcwd_as_a_32_bit_value() {
+    let mut t = T::new();
+    std::fs::write(t.root().join("f"), b"x").unwrap();
+    let p = t.s("f");
+    let fd = t.ok(nr::OPENAT, &[0xffff_ff9c, p, O_RDONLY, 0]);
+    assert_eq!(t.read_n(fd, 4), b"x");
+}

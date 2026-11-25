@@ -98,8 +98,20 @@ pub mod o {
 }
 
 /// Translate Linux open flags to Darwin's. Unknown/irrelevant bits (LARGEFILE,
-/// DIRECT) are dropped; O_PATH becomes a read-only open for now.
-pub fn open_flags_to_darwin(flags: u64) -> libc::c_int {
+/// DIRECT) are dropped; O_PATH becomes a read-only open for now, and as on
+/// Linux every flag but O_CLOEXEC, O_DIRECTORY and O_NOFOLLOW is ignored
+/// with it (libcapsule asks for O_RDWR | O_PATH on directories).
+pub fn open_flags_to_darwin(mut flags: u64) -> libc::c_int {
+    // O_PATH | O_NOFOLLOW on a symlink opens the link itself (Darwin's
+    // O_SYMLINK); pressure-vessel walks paths so, reading each link with
+    // readlinkat(fd, "").
+    let mut symlink = 0;
+    if flags & o::PATH != 0 {
+        if flags & o::NOFOLLOW != 0 {
+            symlink = libc::O_SYMLINK;
+        }
+        flags &= o::CLOEXEC | o::DIRECTORY;
+    }
     let mut out = match flags & o::ACCMODE {
         0 => libc::O_RDONLY,
         1 => libc::O_WRONLY,
@@ -120,7 +132,7 @@ pub fn open_flags_to_darwin(flags: u64) -> libc::c_int {
             out |= darwin;
         }
     }
-    out
+    out | symlink
 }
 
 /// Translate Darwin open-file flags (from `F_GETFL`) back to Linux's.
@@ -140,6 +152,8 @@ pub fn open_flags_from_darwin(flags: libc::c_int) -> u64 {
 
 /// `AT_*` values (Linux numbering).
 pub mod at {
+    /// Compared as an `int`, as Linux does: `dirfd as i32 as i64`. FEX
+    /// passes it zero-extended (0xffffff9c).
     pub const FDCWD: i64 = -100;
     pub const SYMLINK_NOFOLLOW: u64 = 0x100;
     pub const REMOVEDIR: u64 = 0x200;
@@ -384,5 +398,11 @@ mod tests {
         // arm64's O_DIRECTORY (0o40000) is not Darwin's.
         assert_ne!(o::DIRECTORY as i32, libc::O_DIRECTORY);
         assert_ne!(open_flags_to_darwin(o::DIRECTORY) & libc::O_DIRECTORY, 0);
+        // O_PATH: a directory asked for read-write opens (read-only).
+        let f = open_flags_to_darwin(2 | o::PATH | o::DIRECTORY | o::CREAT);
+        assert_eq!(f & (libc::O_ACCMODE | libc::O_CREAT), libc::O_RDONLY);
+        assert_ne!(f & libc::O_DIRECTORY, 0);
+        let f = open_flags_to_darwin(o::PATH | o::NOFOLLOW);
+        assert_eq!(f & (libc::O_SYMLINK | libc::O_NOFOLLOW), libc::O_SYMLINK);
     }
 }
