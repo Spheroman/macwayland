@@ -256,7 +256,13 @@ pub(super) fn fcntl<M: GuestMemory + ?Sized>(p: &Process, mem: &M, fd: u64, cmd:
             if arg & o::NONBLOCK != 0 {
                 new |= libc::O_NONBLOCK;
             }
-            ok(unsafe { libc::fcntl(host, libc::F_SETFL, new) } as i64).map(|_| 0)
+            // A kqueue (what an inotify, eventfd, timerfd, signalfd or epoll
+            // fd is here) takes the flags, then says ENOTTY for the FIONBIO
+            // ioctl it makes after (glib aborts on its inotify fd's).
+            match ok(unsafe { libc::fcntl(host, libc::F_SETFL, new) } as i64) {
+                Err(e) if e == errno::ENOTTY && unsafe { libc::fcntl(host, libc::F_GETFL) } & (libc::O_APPEND | libc::O_NONBLOCK) == new & (libc::O_APPEND | libc::O_NONBLOCK) => Ok(0),
+                r => r.map(|_| 0),
+            }
         }
         // memfd seals, kept with the object (see crate::shm).
         fcntl::ADD_SEALS | fcntl::GET_SEALS => {

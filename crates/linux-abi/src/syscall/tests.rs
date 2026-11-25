@@ -1128,7 +1128,11 @@ fn eventfd_and_timerfd() {
     let mut t = T::new();
     const NONBLOCK: u64 = 0o4000;
     // eventfd: writes add up; a read takes the total.
-    let efd = t.ok(nr::EVENTFD2, &[0, NONBLOCK]);
+    let efd = t.ok(nr::EVENTFD2, &[0, 0]);
+    // Made nonblocking after (glib does it so to its inotify fd, also a
+    // kqueue here).
+    t.ok(nr::FCNTL, &[efd, 4 /* F_SETFL */, NONBLOCK]);
+    assert_eq!(t.ok(nr::FCNTL, &[efd, 3 /* F_GETFL */]) as u64 & NONBLOCK, NONBLOCK);
     let b = t.buf(8);
     assert_eq!(t.call(nr::READ, &[efd, b, 8]), -errno::EAGAIN);
     for v in [2u64, 3] {
