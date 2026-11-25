@@ -86,6 +86,15 @@ if [ ! -e "$steam/steam.sh" ]; then
     ln -sfn "$steam" "$S/home/.steam/root"
 fi
 ln -sfn "$python/bin/python3" "$S/root/usr/bin/python3"
+# A Vulkan driver for arm64 programs: Mesa's lavapipe (software), whose ICD
+# pressure-vessel finds in the provider (the root) and brings into the
+# container, for arm64 Proton's DXVK and VKD3D-Proton.
+if [ -d "$S/root/usr/lib/macwl-mesa" ]; then
+    mkdir -p "$S/root/usr/share/vulkan/icd.d"
+    ln -sfn "$mesa/lib/libvulkan_lvp.so" "$S/root/usr/lib/aarch64-linux-gnu/libvulkan_lvp.so"
+    sed 's|"library_path": "[^"]*/|"library_path": "/usr/lib/aarch64-linux-gnu/|' "$mesa/share/vulkan/icd.d/lvp_icd.aarch64.json" > "$S/root/usr/share/vulkan/icd.d/lvp_icd.aarch64.json"
+    py closure "$S/root/usr/lib/macwl-mesa" "$mesa/lib/libvulkan_lvp.so"
+fi
 # The library cache: nixpkgs' Mesa's newer dependencies first, then the
 # runtime's (ldconfig keeps the first of a name).
 echo /usr/lib/macwl-mesa > "$S/root/etc/ld.so.conf.d/00-macwl-mesa.conf"
