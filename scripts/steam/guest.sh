@@ -13,14 +13,25 @@
 #   GUEST_COMMAND=PATH   run PATH (a script in the guest) instead of Steam,
 #                        with the same display (to try a game's launch
 #                        chain outside Steam, docs/steam.md)
+#   XW_GLAMOR=1          Xwayland with glamor, on the GPU (Zink on Venus:
+#                        run.sh's STEAM_GPU=1), and so DRI3 for Vulkan's
+#                        X11 presents
 # XDISPLAY: the display number (default 5; another for a second session).
 X=${XDISPLAY:-5}
 rm -f /tmp/.X$X-lock
 # Xwayland is a Nix program: its own libraries, not the runtime's. -shm: no
-# glamor (its GBM buffers can't be shared yet, docs/steam.md); GLX then
-# comes from Mesa's software driver, which needs LIBGL_DRIVERS_PATH.
-LD_LIBRARY_PATH= LIBGL_DRIVERS_PATH=$XW_MESA/lib/dri MESA_LOADER_DRIVER_OVERRIDE= \
-    "$XW" :$X -shm ${XWAYLAND_GEOMETRY:--fullscreen -hidpi} -noreset > "/tmp/xwayland-$$.log" 2>&1 &
+# glamor; GLX then comes from Mesa's software driver, which needs
+# LIBGL_DRIVERS_PATH. With glamor, its EGL and GBM are nixpkgs' Mesa's,
+# Zink on Venus (what NixOS's /run/opengl-driver would give it).
+if [ -n "${XW_GLAMOR:-}" ]; then
+    LD_LIBRARY_PATH= LIBGL_DRIVERS_PATH=$XW_MESA/lib/dri MESA_LOADER_DRIVER_OVERRIDE=zink \
+        __EGL_VENDOR_LIBRARY_FILENAMES=$XW_MESA/share/glvnd/egl_vendor.d/50_mesa.json GBM_BACKENDS_PATH=$XW_MESA/lib/gbm \
+        VK_ICD_FILENAMES=$XW_MESA/share/vulkan/icd.d/virtio_icd.aarch64.json \
+        "$XW" :$X ${XWAYLAND_GEOMETRY:--fullscreen -hidpi} -noreset > "/tmp/xwayland-$$.log" 2>&1 &
+else
+    LD_LIBRARY_PATH= LIBGL_DRIVERS_PATH=$XW_MESA/lib/dri MESA_LOADER_DRIVER_OVERRIDE= \
+        "$XW" :$X -shm ${XWAYLAND_GEOMETRY:--fullscreen -hidpi} -noreset > "/tmp/xwayland-$$.log" 2>&1 &
+fi
 # Full screen, Xwayland draws in the screen's pixels (a Retina screen's
 # scale 2: without -hidpi it drew in points, at half the size), and the
 # UI is scaled up to match: Chromium (Steam's web helper) and GTK take

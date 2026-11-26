@@ -8,7 +8,8 @@
 # (frames dumped in DIR, which must be short: the Wayland socket's path must
 # fit sun_path), and STEAM_SECONDS=N stops it after N seconds.
 # STEAM_GPU=1 gives the guest the GPU (Venus, docs/gpu.md: gpu/build.sh
-# builds the Mac side first), STEAM_RELEASE=1 a release macwl-run (a debug
+# builds the Mac side first; Xwayland draws with glamor then, and a Vulkan
+# client presents through DRI3), STEAM_RELEASE=1 a release macwl-run (a debug
 # one is several times slower in system-call-heavy code, as games are).
 # Run it under `caffeinate -d` when unattended (docs/steam.md).
 set -eu
@@ -25,6 +26,8 @@ scripts/sign-hv.sh target/$profile/macwl-run >/dev/null 2>&1
 if [ -n "${STEAM_GPU:-}" ]; then
     gpu_env=$(gpu/build.sh)
     eval "$gpu_env"
+    # Xwayland on the GPU too (glamor): DRI3 for Vulkan's X11 presents.
+    export MACWL_ENV_XW_GLAMOR=${MACWL_ENV_XW_GLAMOR-1}
 fi
 
 dir=${STEAM_HEADLESS:-/tmp/macwl-steam-$(id -u)}
