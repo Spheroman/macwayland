@@ -331,6 +331,33 @@ Build", Panorama UI through DXVK on lavapipe) at about 3 frames a second;
 the 3D scene behind it stays black, and a headless run has no input to
 press OK. It goes on drawing that (15 minutes, 2026-11-25).
 
+**On the GPU** (`STEAM_GPU=1`, 2026-11-25): DXVK makes its D3D11 device on
+Venus ("Virtio-GPU Venus (Apple M5 Pro)", feature level 11_1) and Deadlock
+draws its title screen there, full screen. It took:
+
+- the GPU's sysfs leaving the rest of the root's `/sys` alone (with the
+  GPU on, `/sys` had been the render node's tree only: the CPU topology
+  went, and with it FEX's CPU features, "Couldn't detect CPU features" in
+  every Wine process; test `the_gpus_sysfs_leaves_the_roots_own`);
+- Venus's ICD in the root (`setup.sh`);
+- `fillModeNonSolid` in KosmicKrisp (`gpu/kosmickrisp-macwl/0003`): DXVK
+  skips a device without it;
+- for now, `MACWL_ENV_MESA_VK_WSI_DEBUG=sw`: through DRI3 (a dma-buf per
+  frame to Xwayland) the game's X connection broke as it first presented
+  ("XIO: fatal IO error"); Mesa's software present path copies frames
+  instead. Not looked into yet;
+- for now, DXVK's submission timeout off
+  (`MACWL_ENV_DXVK_CONFIG="d3d11.reproducibleCommandStream = True"`): while
+  DXVK compiles its 4,864 cached pipelines at start, a fence took longer
+  than its 5 s and it gave up the device ("GPU likely hung"). The GPU
+  worker is one thread busy for those seconds, then idle.
+
+It runs at about 3 frames a second there too, and the GPU isn't why: the
+worker is idle, and `macwl-run` uses four cores, most of them waiting for
+the scheduler's run-queue lock (`Sched::next`, `done`, `add`) and the
+futex table's, as the engine's many threads wait and wake. Next: the
+scheduler.
+
 It used to stop one to four minutes in: the game's main thread and four
 others waited in `read` on their wineserver reply pipes for replies that
 never came, and DXVK's submission waits timed out ("GPU likely hung", then

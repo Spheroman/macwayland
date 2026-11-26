@@ -1012,6 +1012,15 @@ Found on the way, not about the GPU:
   pc's file and offset, its instruction); `MACWL_UNKNOWN_TRACE=1` logs
   each one.
 
+## Polygon modes in KosmicKrisp, 2026-11-25
+
+DXVK requires `fillModeNonSolid` (D3D11's wireframe fill mode) and skips a
+device without it, which KosmicKrisp didn't offer: Deadlock (docs/steam.md)
+fell back to llvmpipe. `gpu/kosmickrisp-macwl/0003` offers it and sets the
+render encoder's `triangleFillMode` as `polygonMode` changes:
+`VK_POLYGON_MODE_LINE` is `MTLTriangleFillModeLines`; Metal has no points
+mode, so `VK_POLYGON_MODE_POINT` draws edges too.
+
 ## Transform feedback in KosmicKrisp, 2026-11-14
 
 `gpu/kosmickrisp-transform-feedback/` (ours, ten commits on Mesa
