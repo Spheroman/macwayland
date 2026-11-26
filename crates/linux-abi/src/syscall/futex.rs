@@ -692,11 +692,14 @@ pub fn finish_wait<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, mu
             (Some(d), Some(n)) => Some(d.min(n)),
             (d, n) => d.or(n),
         };
+        let sleeping = super::signal::Sleeping::mark();
         if super::signal::must_yield() {
+            drop(sleeping);
             t.set_park(super::Park { watch: Vec::new(), deadline: until, futex: Some(w), files: Vec::new() });
             return Err(errno::PARK);
         }
         t.waker.sleep(until);
+        drop(sleeping);
     };
     let result = match result {
         // Woken by a wake, which took the entry it woke out of its queue;

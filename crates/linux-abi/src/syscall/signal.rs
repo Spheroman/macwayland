@@ -152,6 +152,43 @@ static KICK: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
 /// (`futex`) should give up with EINTR, for the core to make it again.
 static MUST_YIELD: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
 
+/// How the core is told that the calling host thread's call is about to
+/// sleep (true) or is done sleeping (false): a CPU taken by a sleeping call
+/// is one to take back when a task wants it (see [`Sleeping`]).
+static SLEEP_MARK: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Set the function [`Sleeping`] tells.
+pub fn set_sleep_mark(mark: fn(bool)) {
+    SLEEP_MARK.store(mark as *mut (), Ordering::Release);
+}
+
+fn sleep_mark(on: bool) {
+    let mark = SLEEP_MARK.load(Ordering::Acquire);
+    if !mark.is_null() {
+        let mark: fn(bool) = unsafe { std::mem::transmute(mark) };
+        mark(on);
+    }
+}
+
+/// A call about to sleep in the host, until dropped: made before its last
+/// look at [`must_yield`], so that a task wanting the CPU after that look
+/// sees the mark and takes the CPU back (interrupting the sleep), and one
+/// wanting it before is seen by the look.
+pub(super) struct Sleeping(());
+
+impl Sleeping {
+    pub(super) fn mark() -> Sleeping {
+        sleep_mark(true);
+        Sleeping(())
+    }
+}
+
+impl Drop for Sleeping {
+    fn drop(&mut self) {
+        sleep_mark(false);
+    }
+}
+
 /// Set the function blocking calls ask whether to give up (see
 /// [`must_yield`]).
 pub fn set_yield_check(check: fn() -> bool) {

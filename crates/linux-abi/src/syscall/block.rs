@@ -93,6 +93,7 @@ fn wait_for(p: &Process, t: &Thread, fds: &mut Vec<libc::pollfd>, deadline: Opti
         if called_away(p, t) {
             break Err(errno::EINTR);
         }
+        let _sleeping = super::signal::Sleeping::mark();
         if must_yield() {
             // A regular file (or a directory) is always ready on Linux, at
             // its end too, where a kqueue would never say so: poll says
@@ -189,6 +190,7 @@ fn sleep_until(p: &Process, t: &Thread, deadline: Option<Instant>) -> Result<(),
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Ok(());
         }
+        let _sleeping = super::signal::Sleeping::mark();
         if must_yield() {
             return Err(park(t, deadline));
         }
@@ -208,10 +210,12 @@ pub fn wait_woken(t: &Thread, deadline: Option<Instant>) -> Result<bool, i64> {
     if deadline.is_some_and(|d| Instant::now() >= d) {
         return Ok(false);
     }
+    let sleeping = super::signal::Sleeping::mark();
     if must_yield() {
         return Err(park(t, deadline));
     }
     t.waker.sleep(deadline);
+    drop(sleeping);
     Ok(deadline.is_none_or(|d| Instant::now() < d))
 }
 

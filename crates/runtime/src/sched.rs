@@ -82,6 +82,19 @@ static INLINE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_C
 /// The CPU's task is to give it up: its call was interrupted for that.
 static EVICT: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 
+/// The CPU's task is about to sleep, or sleeps, in a host call (linux_abi's
+/// `Sleeping`): narrower than [`INLINE`], which a call that may block sets
+/// for all of it (a futex wake too). A task queued takes back sleeping
+/// CPUs at once; the ticker takes back the others, every half slice.
+static SLEEPING: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+
+/// linux_abi's sleep mark, for the CPU this host thread is.
+fn mark_sleeping(on: bool) {
+    if let Some(slot) = THIS_CPU.with(|cpu| cpu.get()) {
+        SLEEPING[slot].store(on, Ordering::SeqCst);
+    }
+}
+
 /// The task on the CPU in `slot` starts (true) or ends a system call that
 /// may block on it.
 pub(crate) fn set_inline(slot: usize, on: bool) {
@@ -153,10 +166,21 @@ fn max_cpus() -> usize {
 }
 
 /// A host's run queue and CPUs, for the tasks of every process it runs.
+///
+/// Every task that waits and wakes goes through the queue's lock, so little
+/// is done under it: signals to CPUs (`pthread_kill`, a trip into the
+/// kernel each) are sent after it's let go, a CPU's slice start is an
+/// atomic of its own, and a task queued wakes one idle CPU, not all.
 pub(crate) struct Sched {
     state: Mutex<State>,
-    /// Idle CPUs wait on it for a task; the ticker, for work to watch.
+    /// Idle CPUs wait on it for a task.
     changed: Condvar,
+    /// The ticker waits on it for tasks to wait (then for its next tick).
+    tick: Condvar,
+    /// When each CPU's task started its slice (by signal slot), in
+    /// nanoseconds since `epoch`, plus one; 0: no task.
+    since: [AtomicU64; MAX_CPUS],
+    epoch: Instant,
     /// Idle workers wait on it for a job.
     jobs_changed: Condvar,
     /// Tasks waiting for a CPU (`ready.len()`, readable without the lock:
@@ -181,8 +205,21 @@ struct State {
     max_workers: usize,
     /// The process is ending: CPUs leave once their task is done.
     stopping: bool,
-    /// When each CPU's task started its slice (by signal slot).
-    since: [Option<Instant>; MAX_CPUS],
+}
+
+/// CPUs to signal once the queue's lock is let go (by signal slot).
+#[derive(Default)]
+struct Signals {
+    evict: Vec<usize>,
+}
+
+impl Signals {
+    /// Interrupt the calls of the CPUs taken back.
+    fn send(self) {
+        for slot in self.evict {
+            signal::interrupt_slot(slot);
+        }
+    }
 }
 
 /// Where [`Sched::offload`] put a call.
@@ -220,9 +257,11 @@ impl Sched {
                 max_cpus: max_cpus(),
                 max_workers: max_workers(max_cpus()),
                 stopping: false,
-                since: [None; MAX_CPUS],
             }),
             changed: Condvar::new(),
+            tick: Condvar::new(),
+            since: [const { AtomicU64::new(0) }; MAX_CPUS],
+            epoch: Instant::now(),
             jobs_changed: Condvar::new(),
             waiting: AtomicUsize::new(0),
             stop_kq: AtomicI32::new(-1),
@@ -244,33 +283,63 @@ impl Sched {
         self.waiting.load(Ordering::SeqCst) > 0
     }
 
-    /// `task` goes on the run queue. With no CPU to take it, one is taken
-    /// back from a task blocked in a call on it.
-    fn enqueue(&self, s: &mut State, task: Task, start: Start) {
-        s.ready.push_back((task, start));
-        self.waiting.store(s.ready.len(), Ordering::SeqCst);
-        self.changed.notify_all();
-        Self::evict(s);
+    /// Whether the CPU in `slot` has a task.
+    fn busy(&self, slot: usize) -> bool {
+        self.since[slot].load(Ordering::Acquire) != 0
     }
 
-    /// With tasks waiting and no CPU free, take one back from a task
-    /// blocked in a call on it: interrupt the call (again, if it was taken
-    /// back already: the interrupt can land just before a call sleeps, and
-    /// be lost).
-    fn evict(s: &State) {
-        if s.ready.is_empty() || s.idle > 0 || s.cpus < s.max_cpus {
-            return;
+    /// The CPU in `slot` starts a task's slice now (or, `None`, has none).
+    fn set_since(&self, slot: usize, now: Option<Instant>) {
+        let v = now.map_or(0, |t| t.saturating_duration_since(self.epoch).as_nanos() as u64 + 1);
+        self.since[slot].store(v, Ordering::Release);
+    }
+
+    /// `task` goes on the run queue, for an idle CPU (one is woken). With no
+    /// CPU to take it, one is taken back from a task blocked in a call on
+    /// it: the slots to signal, once the lock is let go.
+    fn enqueue(&self, s: &mut State, task: Task, start: Start) -> Signals {
+        s.ready.push_back((task, start));
+        self.waiting.store(s.ready.len(), Ordering::SeqCst);
+        if s.idle > 0 {
+            self.changed.notify_one();
         }
-        let blocked = (0..MAX_CPUS).filter(|&slot| s.since[slot].is_some() && INLINE[slot].load(Ordering::SeqCst));
+        if s.ready.len() == 1 {
+            self.tick.notify_one();
+        }
+        self.evict(s, false)
+    }
+
+    /// With tasks waiting and no CPU free, take CPUs back from tasks blocked
+    /// in calls on them: the slots whose calls to interrupt. `again`: those
+    /// taken back already too (the ticker's: an interrupt can land just
+    /// before a call sleeps, and be lost); otherwise a CPU is taken back
+    /// once, and a task queued meanwhile waits for it.
+    fn evict(&self, s: &State, again: bool) -> Signals {
+        let mut out = Signals::default();
+        if s.ready.is_empty() || s.idle > 0 || s.cpus < s.max_cpus {
+            return out;
+        }
         let mut wanted = s.ready.len();
-        for slot in blocked {
+        // Not the calling CPU's own: its call is running, not blocked (a
+        // futex wake queues the task it wakes from a call that may block).
+        let me = THIS_CPU.with(|cpu| cpu.get());
+        for slot in 0..MAX_CPUS {
             if wanted == 0 {
                 break;
             }
-            EVICT[slot].store(true, Ordering::Release);
-            signal::interrupt_slot(slot);
+            // Sleeping in a call; or (the ticker's) in a call that may
+            // block another way (a lock's, a FIFO's: no sleep mark).
+            let blocked = SLEEPING[slot].load(Ordering::SeqCst) || (again && INLINE[slot].load(Ordering::SeqCst));
+            if Some(slot) == me || !self.busy(slot) || !blocked {
+                continue;
+            }
             wanted -= 1;
+            if EVICT[slot].swap(true, Ordering::AcqRel) && !again {
+                continue;
+            }
+            out.evict.push(slot);
         }
+        out
     }
 
     fn dequeue(&self, s: &mut State) -> Option<(Task, Start)> {
@@ -292,7 +361,9 @@ impl Sched {
             s.cpus += 1;
             return Placed::NewCpu(task, start);
         }
-        self.enqueue(&mut s, task, start);
+        let signals = self.enqueue(&mut s, task, start);
+        drop(s);
+        signals.send();
         Placed::Queued
     }
 
@@ -302,7 +373,9 @@ impl Sched {
         let mut s = self.lock();
         s.cpus -= 1;
         s.max_cpus = s.cpus.max(1);
-        self.enqueue(&mut s, task, start);
+        let signals = self.enqueue(&mut s, task, start);
+        drop(s);
+        signals.send();
     }
 
     /// The next task for the CPU in `slot`, waiting for one; None once the
@@ -314,7 +387,7 @@ impl Sched {
                 return None;
             }
             if let Some(next) = self.dequeue(&mut s) {
-                s.since[slot] = Some(Instant::now());
+                self.set_since(slot, Some(Instant::now()));
                 return Some(next);
             }
             s.idle += 1;
@@ -325,12 +398,12 @@ impl Sched {
 
     /// The CPU in `slot` starts running a task it already has (the first).
     pub fn running(&self, slot: usize) {
-        self.lock().since[slot] = Some(Instant::now());
+        self.set_since(slot, Some(Instant::now()));
     }
 
     /// The CPU in `slot` is done with its task.
     pub fn done(&self, slot: usize) {
-        self.lock().since[slot] = None;
+        self.set_since(slot, None);
         PREEMPT[slot].store(false, Ordering::Release);
     }
 
@@ -345,6 +418,7 @@ impl Sched {
         let mut s = self.lock();
         s.stopping = true;
         self.changed.notify_all();
+        self.tick.notify_all();
         self.jobs_changed.notify_all();
         let kq = self.stop_kq.load(Ordering::Acquire);
         if kq >= 0 {
@@ -433,21 +507,28 @@ impl Sched {
             if s.ready.is_empty() {
                 // Nothing waits: nothing to preempt for. (Awake now and then
                 // for the watchdog.)
-                s = self.changed.wait_timeout(s, WATCHDOG).unwrap_or_else(|e| e.into_inner()).0;
+                s = self.tick.wait_timeout(s, WATCHDOG).unwrap_or_else(|e| e.into_inner()).0;
                 continue;
             }
-            let now = Instant::now();
-            for (slot, since) in s.since.iter().enumerate() {
+            // Blocked in a call while others wait: taken back (again).
+            let signals = self.evict(&s, true);
+            drop(s);
+            signals.send();
+            let now = self.epoch.elapsed().as_nanos() as u64 + 1;
+            for slot in 0..MAX_CPUS {
                 // In the guest, past its slice: preempted. (In a call, the
                 // kick does nothing until it's back.)
-                if since.is_some_and(|t| now.duration_since(t) >= SLICE) && !INLINE[slot].load(Ordering::Acquire) {
+                let since = self.since[slot].load(Ordering::Acquire);
+                if since != 0 && now.saturating_sub(since) >= SLICE.as_nanos() as u64 && !INLINE[slot].load(Ordering::Acquire) {
                     PREEMPT[slot].store(true, Ordering::Release);
                     signal::exit_slot(slot);
                 }
             }
-            // Blocked in a call while others wait: taken back (again).
-            Self::evict(&s);
-            s = self.changed.wait_timeout(s, SLICE / 2).unwrap_or_else(|e| e.into_inner()).0;
+            s = self.lock();
+            if s.stopping {
+                break;
+            }
+            s = self.tick.wait_timeout(s, SLICE / 2).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
 }
@@ -468,6 +549,7 @@ impl<'vm> Cpu<'vm> {
         THIS_CPU.with(|cpu| cpu.set(Some(slot)));
         THIS_SCHED.with(|s| *s.borrow_mut() = Some(sched.clone()));
         linux_abi::syscall::set_yield_check(should_yield);
+        linux_abi::syscall::set_sleep_mark(mark_sleeping);
         Ok(Cpu { vcpu, slot })
     }
 }
@@ -477,6 +559,7 @@ impl Drop for Cpu<'_> {
         // Out of the tables before the vCPU goes (it's dropped after this).
         THIS_CPU.with(|cpu| cpu.set(None));
         THIS_SCHED.with(|s| *s.borrow_mut() = None);
+        SLEEPING[self.slot].store(false, Ordering::Release);
         signal::remove_vcpu(self.slot);
     }
 }
