@@ -352,11 +352,27 @@ draws its title screen there, full screen. It took:
   than its 5 s and it gave up the device ("GPU likely hung"). The GPU
   worker is one thread busy for those seconds, then idle.
 
-It runs at about 3 frames a second there too, and the GPU isn't why: the
-worker is idle, and `macwl-run` uses four cores, most of them waiting for
-the scheduler's run-queue lock (`Sched::next`, `done`, `add`) and the
-futex table's, as the engine's many threads wait and wake. Next: the
-scheduler.
+It ran at about 3 frames a second there too (on lavapipe as well), and
+neither the GPU (5% busy, DXVK's HUD) nor the game was why:
+
+- **The X11 present path.** With Mesa's software present path, each frame
+  goes to Xwayland as a `PutImage` over the X socket (Mesa uses MIT-SHM
+  only with `VK_EXT_external_memory_host`, which Venus lacks, and DRI3);
+  macOS gave Unix stream sockets 8 KiB of buffer, so a 9 MB frame took
+  ~3,900 rounds of the client filling the socket and Xwayland reading it,
+  each a wake on both sides. Linux's buffer sizes now (vkcube over X11:
+  5 -> 67 fps; test `unix_stream_sockets_have_linuxs_buffers`).
+- **The run queue**, under many threads that wake each other: a futex
+  wake queued the woken task under the queue's lock, which sent signals
+  to take CPUs back (its own CPU too) and woke every idle CPU. Now
+  signals go after the lock, only CPUs whose tasks sleep are taken back,
+  and one idle CPU is woken (guest/jobbench.c, 32 pairs of threads: 2,200
+  -> 68,000 round trips a second; test `more_threads_than_cpus_keep_up`).
+
+Its title screen now draws at about 37 frames a second, the GPU 37% busy
+(DXVK's HUD: `MACWL_ENV_DXVK_HUD=fps,gpuload`). Still to do: DRI3
+presents (no copy through the X socket at all), DXVK's timeout while it
+compiles at start, input in headless runs.
 
 It used to stop one to four minutes in: the game's main thread and four
 others waited in `read` on their wineserver reply pipes for replies that
