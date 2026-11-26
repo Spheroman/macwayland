@@ -1083,7 +1083,6 @@ fn run_loop<'scope, 'env>(
     let unknown_trace = std::env::var_os("MACWL_UNKNOWN_TRACE").is_some_and(|v| v != "0");
     // MACWL_SAMPLE=1: where each thread is, about once a second.
     let sampling = sample::on();
-    let mut sampled = std::time::Instant::now();
     loop {
         // Another thread is ending the process, or exec'ing.
         if process.exiting() {
@@ -1157,8 +1156,7 @@ fn run_loop<'scope, 'env>(
             // on its way to a system call, it carries on (and the ticker
             // kicks again).
             hv::EXIT_REASON_CANCELED => {
-                if sampling && sampled.elapsed() >= sample::EVERY {
-                    sampled = std::time::Instant::now();
+                if sampling && sample::due(slot) {
                     sample::report(vcpu, process, thread.tid, |pc| describe_pc(space, process, pc));
                 }
                 if sched::take_preempt(slot) && vcpu.reg(reg::CPSR)? & 0xf == 0 {

@@ -2711,6 +2711,41 @@ fn mremap_grows_moves_and_shares() {
     assert_eq!(stdout.trim(), "ok", "{stdout}{}", String::from_utf8_lossy(&out.stderr));
 }
 
+/// Threads that wake each other through futexes, more than there are CPUs
+/// (guest/jobbench.c, as a game engine's job threads): waits park and
+/// wakes queue the woken tasks, and that keeps up with the same work on
+/// fewer threads than CPUs. (A waker once evicted CPUs, its own among
+/// them, with signals sent under the run queue's lock, and every task
+/// queued woke every idle CPU: 2% of the rate.)
+#[test]
+#[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
+fn more_threads_than_cpus_keep_up() {
+    let path = format!("{}/../../target/guest/jobbench", env!("CARGO_MANIFEST_DIR"));
+    let path = std::fs::canonicalize(path).expect("run scripts/build-guest.sh first");
+    let rate = |pairs: &str| {
+        let out = macwl_run().arg(&path).args([pairs, "2", "3"]).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        let n: f64 = text.split(": ").nth(1).and_then(|r| r.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{text}"));
+        n
+    };
+    let (few, many) = (rate("4"), rate("32"));
+    assert!(many >= few / 4.0, "32 pairs: {many:.0} round trips/s, 4 pairs: {few:.0}");
+}
+
+/// Unix stream sockets have Linux's buffers (212992 bytes), not macOS's
+/// 8 KiB (guest/unixbw.c): an X client's image went through 8 KiB at a
+/// time, the client and the server each woken for every piece (a 9 MB
+/// software-rendered frame: ~3,900 times).
+#[test]
+#[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
+fn unix_stream_sockets_have_linuxs_buffers() {
+    let path = format!("{}/../../target/guest/unixbw", env!("CARGO_MANIFEST_DIR"));
+    let path = std::fs::canonicalize(path).expect("run scripts/build-guest.sh first");
+    let out = macwl_run().arg(&path).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.starts_with("sndbuf 212992 rcvbuf 212992:"), "{text}{}", String::from_utf8_lossy(&out.stderr));
+}
+
 /// Epoll waits that park, ended by their timeout or an event about as
 /// often, keep their epoll set working (guest/epollpark.c): closing a parked
 /// wait's dup of the set's kqueue while a waiter thread took its event once

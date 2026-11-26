@@ -108,6 +108,19 @@ pub fn on() -> bool {
     })
 }
 
+/// Whether the CPU in signal slot `slot`, kicked out of the guest, is due
+/// to report where its task is: a second since it last did (whichever task
+/// it ran: a task that parks often never runs a whole second in one turn).
+pub fn due(slot: usize) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+    static START: OnceLock<Instant> = OnceLock::new();
+    let now = START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1;
+    let Some(last) = LAST.get(slot) else { return false };
+    let then = last.load(Ordering::Relaxed);
+    (then == 0 || now.saturating_sub(then) >= EVERY.as_millis() as u64) && last.compare_exchange(then, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+}
+
 /// Report where the thread `tid` of `process`, just out of the guest on
 /// `vcpu`, is.
 pub fn report(vcpu: &Vcpu, process: &linux_abi::Process, tid: i64, describe: impl Fn(u64) -> String) {
