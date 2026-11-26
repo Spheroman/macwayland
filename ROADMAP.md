@@ -730,8 +730,11 @@ D3DMetal proxy DLLs ("Target: Windows games"); Deadlock, in the arm64
 Proton, reaches its first menu dialog (DXVK on lavapipe; netlink, CPU
 topology in sysfs, AFP in MMFR1). Long runs needed parked epoll waits'
 dups closed only while no waiter takes events (else wineserver's epoll
-set refused `kevent` for good after some minutes). Next: the GPU (glamor;
-Venus for DXVK), input in headless runs to get past menus.
+set refused `kevent` for good after some minutes). On the GPU
+(`STEAM_GPU=1`), DXVK runs on Venus and Deadlock's title screen draws
+there, at about 3 frames a second: the CPUs wait for the scheduler's
+run-queue lock. Next: the scheduler under many-threaded games, DRI3
+presents from Venus to Xwayland, glamor, input in headless runs.
 
 ## Target: Windows games (Proton with D3DMetal)
 
