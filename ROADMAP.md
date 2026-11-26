@@ -732,10 +732,10 @@ topology in sysfs, AFP in MMFR1). Long runs needed parked epoll waits'
 dups closed only while no waiter takes events (else wineserver's epoll
 set refused `kevent` for good after some minutes). On the GPU
 (`STEAM_GPU=1`), DXVK runs on Venus and Deadlock's title screen draws
-there, at about 37 frames a second (3 before Unix stream sockets got
-Linux's buffers and the run queue stopped signalling under its lock).
-Next: DRI3 presents from Venus to Xwayland, glamor, input in headless
-runs.
+there, at about 53 frames a second, presenting through DRI3 to Xwayland
+on glamor (3 before Unix stream sockets got Linux's buffers and the run
+queue stopped signalling under its lock; 37 through Mesa's software
+present path). Next: DXVK's start-up timeout, input in headless runs.
 
 ## Target: Windows games (Proton with D3DMetal)
 

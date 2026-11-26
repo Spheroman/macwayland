@@ -11,8 +11,9 @@ servers). Games: Balatro runs through Steam's own launch (x86-64 Proton
 under FEX), and Deadlock (arm64 Proton, FEX's ARM64EC for its x86 code)
 gets to its main menu's first dialog, drawn by DXVK on lavapipe (see
 "arm64 Proton: Deadlock").
-Rendering is software for now (llvmpipe in each client, Xwayland without
-glamor).
+Rendering is software by default (llvmpipe in each client, Xwayland
+without glamor); with `STEAM_GPU=1` games get Venus and Xwayland draws
+with glamor (see "On the GPU").
 
 ## Running it
 
@@ -166,9 +167,9 @@ memory have no test of their own yet (Steam is the only one so far).
   layer itself calls `unshare(CLONE_NEWUSER | CLONE_NEWNS)` and writes
   `/proc/self/uid_map`, as pressure-vessel does: games need the namespaces
   below either way.
-- **The GPU**: Xwayland with glamor needs GBM buffers it can share
-  (non-linear ones can't be exported yet, docs/gpu.md "Real apps"), and the
-  client would then use DRI3 with Zink on Venus. steamwebhelper's GPU
+- **The GPU**: `STEAM_GPU=1` (Venus; Xwayland with glamor, so DRI3 for
+  Vulkan clients: docs/gpu.md "DRM format modifiers"). Steam's own GL
+  clients still draw with llvmpipe. steamwebhelper's GPU
   process runs, but with no GPU it composites in software (SwiftShader).
 - **libnm crash**: the first web helper of some starts dies in libnm's
   initialization: `g_quark_from_static_string` compares against a quark
@@ -342,10 +343,11 @@ draws its title screen there, full screen. It took:
 - Venus's ICD in the root (`setup.sh`);
 - `fillModeNonSolid` in KosmicKrisp (`gpu/kosmickrisp-macwl/0003`): DXVK
   skips a device without it;
-- for now, `MACWL_ENV_MESA_VK_WSI_DEBUG=sw`: through DRI3 (a dma-buf per
-  frame to Xwayland) the game's X connection broke as it first presented
-  ("XIO: fatal IO error"); Mesa's software present path copies frames
-  instead. Not looked into yet;
+- Xwayland with glamor (`XW_GLAMOR`, which `STEAM_GPU=1` sets) and DRM
+  format modifiers in virglrenderer (docs/gpu.md), for DRI3: without
+  DRI3, Mesa's X11 WSI has no GPU present path (the game's X connection
+  broke at its first present; `MESA_VK_WSI_DEBUG=sw`, Mesa's software
+  path, copies each frame through the X socket instead);
 - for now, DXVK's submission timeout off
   (`MACWL_ENV_DXVK_CONFIG="d3d11.reproducibleCommandStream = True"`): while
   DXVK compiles its 4,864 cached pipelines at start, a fence took longer
@@ -369,10 +371,10 @@ neither the GPU (5% busy, DXVK's HUD) nor the game was why:
   and one idle CPU is woken (guest/jobbench.c, 32 pairs of threads: 2,200
   -> 68,000 round trips a second; test `more_threads_than_cpus_keep_up`).
 
-Its title screen now draws at about 37 frames a second, the GPU 37% busy
-(DXVK's HUD: `MACWL_ENV_DXVK_HUD=fps,gpuload`). Still to do: DRI3
-presents (no copy through the X socket at all), DXVK's timeout while it
-compiles at start, input in headless runs.
+Its title screen drew at about 37 frames a second then through the
+software path, and draws at 53 through DRI3, the GPU half busy (DXVK's
+HUD: `MACWL_ENV_DXVK_HUD=fps,gpuload`). Still to do: DXVK's timeout while
+it compiles at start, input in headless runs.
 
 It used to stop one to four minutes in: the game's main thread and four
 others waited in `read` on their wineserver reply pipes for replies that

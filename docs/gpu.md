@@ -1021,6 +1021,37 @@ render encoder's `triangleFillMode` as `polygonMode` changes:
 `VK_POLYGON_MODE_LINE` is `MTLTriangleFillModeLines`; Metal has no points
 mode, so `VK_POLYGON_MODE_POINT` draws edges too.
 
+## DRM format modifiers, 2026-11-25
+
+Xwayland with glamor (on Zink on Venus) is what gives an X11 Vulkan client
+DRI3, so a GPU present path: without it Mesa's X11 WSI copies each frame
+through the X socket (`PutImage`). Glamor's window pixmaps are plain GL
+textures that Zink makes shareable only when they're exported, and it does
+that only through `VK_EXT_image_drm_format_modifier` ("Error getting
+buffer" in Xwayland's log, and no Wayland buffer for its window), which
+KosmicKrisp lacks. virglrenderer now offers it with one modifier,
+`DRM_FORMAT_MOD_LINEAR`, a linear image (in `gpu/virglrenderer-macos.patch`,
+`emulate_drm_format_modifier`):
+
+- format queries (`vkGetPhysicalDeviceFormatProperties2`) list the linear
+  modifier with the format's linear tiling features. The modifier lists
+  are taken out of the chain for the driver and put back **where they
+  were**: the reply's chain is encoded in order, and the guest's decoder
+  (`vn_decode_VkFormatProperties2_pnext`) faulted on them moved;
+- image format queries and `vkCreateImage` with
+  `VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT` become linear tiling (a
+  modifier list without the linear one, or another explicit one, is
+  refused); `vkGetImageDrmFormatModifierPropertiesEXT` says linear; a
+  memory plane's subresource layout is the color aspect's;
+- the extension is taken out of the device the driver makes.
+
+`VKR_NO_DRM_MODIFIER=1` in the render server's environment turns it off.
+Wayland presents are unchanged (the compositor offers only the implicit
+modifier, so the guest WSI keeps its prime blit: vkcube 111 fps either
+way). Through Xwayland with glamor, vkcube over X11 runs at 113 fps (67
+through the software path, 5 before Unix sockets had Linux's buffers).
+Test `drm_format_modifiers_are_linear` (`gpu/modifiers.c`).
+
 ## Transform feedback in KosmicKrisp, 2026-11-14
 
 `gpu/kosmickrisp-transform-feedback/` (ours, ten commits on Mesa
