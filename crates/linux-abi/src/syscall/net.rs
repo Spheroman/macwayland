@@ -47,6 +47,20 @@ fn host_domain(domain: u64) -> Result<i32, i64> {
     }
 }
 
+/// Linux's default socket buffer size (`net.core.wmem_default`).
+const LINUX_BUFFER: libc::c_int = 212_992;
+
+/// Give a host Unix stream socket Linux's buffers. macOS's are 8 KiB: an X
+/// client sending an image (`PutImage`, a software-rendered Vulkan frame:
+/// 9 MB at 1920x1200) then fills the socket every 8 KiB and waits for the
+/// server to read it, a wake on both sides each time, ~3,900 a frame.
+/// Sockets accepted from a listener take its sizes.
+fn linux_stream_buffers(host: i32) {
+    for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+        unsafe { libc::setsockopt(host, libc::SOL_SOCKET, opt, (&LINUX_BUFFER as *const libc::c_int).cast(), 4) };
+    }
+}
+
 pub(super) fn socket(p: &Process, domain: u64, ty: u64, proto: u64) -> Result<i64, i64> {
     if ty & !(SOCK_TYPE_MASK | SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
         return Err(errno::EINVAL);
@@ -57,6 +71,9 @@ pub(super) fn socket(p: &Process, domain: u64, ty: u64, proto: u64) -> Result<i6
     // SOCK_STREAM, SOCK_DGRAM, SOCK_RAW and SOCK_SEQPACKET match Darwin's.
     let fd = ok(unsafe { libc::socket(host_domain(domain)?, (ty & SOCK_TYPE_MASK) as i32, proto as i32) } as i64)?;
     made(&[fd as i32], false);
+    if domain as u16 == AF_UNIX && (ty & SOCK_TYPE_MASK) as i32 == libc::SOCK_STREAM {
+        linux_stream_buffers(fd as i32);
+    }
     install(p, unsafe { OwnedFd::from_raw_fd(fd as i32) }, ty)
 }
 
@@ -240,6 +257,11 @@ pub(super) fn socketpair<M: GuestMemory + ?Sized>(p: &Process, mem: &M, domain: 
     let mut host = [0; 2];
     ok(unsafe { libc::socketpair(libc::AF_UNIX, host_ty, proto as i32, host.as_mut_ptr()) } as i64)?;
     made(&host, seqpacket);
+    if host_ty == libc::SOCK_STREAM {
+        for h in host {
+            linux_stream_buffers(h);
+        }
+    }
     if seqpacket {
         // Linux's default buffers. macOS's (2 KiB) also cap a datagram's
         // size, and Firefox's fork server sends far bigger messages.
