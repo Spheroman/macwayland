@@ -384,6 +384,21 @@ fn the_gpus_sysfs_leaves_the_roots_own() {
     assert_eq!(stdout, "0-3\n0x1af4\n0x1050\n", "stderr: {stderr}");
 }
 
+/// VK_EXT_image_drm_format_modifier, which KosmicKrisp lacks, as
+/// virglrenderer offers it: one modifier, DRM_FORMAT_MOD_LINEAR, a linear
+/// image (gpu/modifiers.c). Zink exports an image it didn't make
+/// shareable, as Xwayland's glamor pixmaps are for DRI3, only through it.
+/// Its format query also checks the reply's chain keeps the guest's order
+/// (Venus's decoder faulted when it didn't).
+#[test]
+#[ignore = "needs nix and gpu/build.sh (virglrenderer, KosmicKrisp)"]
+fn drm_format_modifiers_are_linear() {
+    let gpu = gpu_setup();
+    let out = gpu().arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/gpu/modifiers-linux")).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.starts_with("modifiers ok"), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+}
+
 /// A GPU context's worker dying (Metal aborts a process on misuse: why it's
 /// a process of its own) is a lost device to the guest, at once: a
 /// program waiting on fences gets VK_ERROR_DEVICE_LOST rather than hang
