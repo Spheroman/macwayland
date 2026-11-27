@@ -395,8 +395,16 @@ found with `MACWL_SYSCALL_STATS=1`:
   user-interactive QoS.
 
 Frames vary: the fastest take 6.5 ms (~150 a second), the slowest 35 ms.
-What the slow ones wait on (wineserver round trips take ~28 µs each,
-Venus's submissions) is next. Other games moved less: Balatro 73 -> 78 on
+Runs vary more than builds do: the same build drew 74 to 116 frames a
+second from one run to the next, and the best runs reach 126 on the HUD
+with the GPU 95% busy. The GPU takes ~7.5-8.3 ms a frame either way, so
+it caps the title screen at about 120-130; the slow runs are CPU-bound.
+The main thread is ~77% busy (`MACWL_SYSCALL_STATS=1`): 40% in the game,
+13% in futex waits (on its job threads), 12% waking them (~21,000 wakes a
+second, 5.8 µs each), 6% reading wineserver's replies. No single stall
+of the main thread lasts 12 ms or more once the title screen is up
+(`MACWL_SLOW_MS=12`): slow frames are many small costs, not one wait.
+What makes a run slow is still open. Other games moved less: Balatro 73 -> 78 on
 its menu; Blue Prince's title, on DXVK, ~108 either way at the 8 ms cap.
 
 It used to stop one to four minutes in: the game's main thread and four
