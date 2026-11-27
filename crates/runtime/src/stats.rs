@@ -37,6 +37,71 @@ struct Tally {
     cpus: HashMap<(i64, i64), [u64; 32]>,
     /// Wakes of tasks: of parked ones, of others (count, ns).
     wakes: [(u64, u64); 2],
+    /// Reads, by (pid, tid, what was read): count, ns.
+    reads: HashMap<(i64, i64, String), (u64, u64)>,
+}
+
+/// What host fd `fd` is, for the stats: a Unix socket's peer (or own) path,
+/// "pipe", "socket", or None for a file (whose guest path says more).
+pub fn describe(fd: i32) -> Option<String> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return Some("?".into());
+    }
+    match st.st_mode & libc::S_IFMT {
+        libc::S_IFIFO => Some("pipe".into()),
+        libc::S_IFSOCK => {
+            for peer in [true, false] {
+                let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+                let mut len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+                let ok = unsafe {
+                    if peer {
+                        libc::getpeername(fd, (&raw mut addr).cast(), &mut len)
+                    } else {
+                        libc::getsockname(fd, (&raw mut addr).cast(), &mut len)
+                    }
+                } == 0;
+                let path: Vec<u8> = addr.sun_path.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+                if ok && addr.sun_family as i32 == libc::AF_UNIX && !path.is_empty() {
+                    return Some(format!("socket {}{}", if peer { "to " } else { "at " }, String::from_utf8_lossy(&path)));
+                }
+            }
+            Some("socket".into())
+        }
+        _ => None,
+    }
+}
+
+/// A read from `what` took `took`.
+pub fn read_from(pid: i64, tid: i64, what: String, took: Duration) {
+    let mut t = tally().lock().unwrap_or_else(|e| e.into_inner());
+    let r = t.reads.entry((pid, tid, what)).or_default();
+    r.0 += 1;
+    r.1 += took.as_nanos() as u64;
+}
+
+/// Threads' names, by (pid, tid) (kept across reports).
+fn names() -> &'static Mutex<HashMap<(i64, i64), String>> {
+    static N: OnceLock<Mutex<HashMap<(i64, i64), String>>> = OnceLock::new();
+    N.get_or_init(Default::default)
+}
+
+/// The thread's name is `comm` (now and then, from its calls).
+pub fn name_thread(pid: i64, tid: i64, comm: &[u8]) {
+    if comm.is_empty() {
+        return;
+    }
+    let mut n = names().lock().unwrap_or_else(|e| e.into_inner());
+    if n.get(&(pid, tid)).is_none_or(|old| old.as_bytes() != comm) {
+        n.insert((pid, tid), String::from_utf8_lossy(comm).into_owned());
+    }
+}
+
+fn label(pid: i64, tid: i64) -> String {
+    match names().lock().unwrap_or_else(|e| e.into_inner()).get(&(pid, tid)) {
+        Some(name) => format!("pid {pid} tid {tid} ({name})"),
+        None => format!("pid {pid} tid {tid}"),
+    }
 }
 
 fn tally() -> &'static Mutex<Tally> {
@@ -161,7 +226,7 @@ fn report() {
         eprintln!("macwl-run: stats wakes of tasks {what}: {:.0}/s, {:.1} µs each", n as f64 / span, ns as f64 / n.max(1) as f64 / 1e3);
     }
     for ((pid, tid), (g, s, n)) in busiest.iter().take(24) {
-        eprintln!("macwl-run: stats pid {pid} tid {tid}: guest {:.1}%, calls {:.1}% ({:.0}/s)", pct(*g), pct(*s), *n as f64 / span);
+        eprintln!("macwl-run: stats {}: guest {:.1}%, calls {:.1}% ({:.0}/s)", label(*pid, *tid), pct(*g), pct(*s), *n as f64 / span);
     }
     // The busiest threads' own calls, by time; and where they ran (the
     // host CPUs, % of their time in the guest).
@@ -178,12 +243,17 @@ fn report() {
             .take(8)
             .map(|((_, _, nr), c)| format!("{} {:.0}/s {:.1}%", name(*nr), c.count as f64 / span, pct(c.ns)))
             .collect();
-        eprintln!("macwl-run: stats pid {pid} tid {tid} calls: {}", list.join(", "));
+        eprintln!("macwl-run: stats {} calls: {}", label(*pid, *tid), list.join(", "));
     }
     let mut writers: Vec<_> = t.calls.iter().filter(|(_, c)| c.bytes > 0).collect();
     writers.sort_by_key(|(_, c)| std::cmp::Reverse(c.bytes));
     for ((pid, tid, nr), c) in writers.iter().take(8) {
         eprintln!("macwl-run: stats pid {pid} tid {tid} {}: {:.1} MB/s written", name(*nr), c.bytes as f64 / 1e6 / span);
+    }
+    let mut reads: Vec<_> = t.reads.iter().collect();
+    reads.sort_by_key(|(_, (_, ns))| std::cmp::Reverse(*ns));
+    for ((pid, tid, what), (n, ns)) in reads.iter().take(10) {
+        eprintln!("macwl-run: stats {} reads {what}: {:.0}/s, {:.1}% of the time", label(*pid, *tid), *n as f64 / span, pct(*ns));
     }
     let mut files: Vec<_> = t.written.iter().collect();
     files.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
@@ -194,7 +264,8 @@ fn report() {
     calls.sort_by_key(|(_, c)| std::cmp::Reverse(c.ns));
     for ((pid, tid, nr), c) in calls.iter().take(24) {
         eprintln!(
-            "macwl-run: stats pid {pid} tid {tid} {}: {:.0}/s, {:.1}% of the time, {:.1} µs each, {} parked{}",
+            "macwl-run: stats {} {}: {:.0}/s, {:.1}% of the time, {:.1} µs each, {} parked{}",
+            label(*pid, *tid),
             name(*nr),
             c.count as f64 / span,
             pct(c.ns),

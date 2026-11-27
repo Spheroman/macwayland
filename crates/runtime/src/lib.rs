@@ -1388,6 +1388,16 @@ fn system_call<'scope, 'env>(
                     _ => 0,
                 };
                 stats::call(process.pid, thread.tid, nr, [args[0], args[1]], started.elapsed(), ret == -linux_abi::errno::PARK, ret);
+                if matches!(nr, linux_abi::nr::READ | linux_abi::nr::READV | linux_abi::nr::RECVFROM | linux_abi::nr::RECVMSG) {
+                    if let Ok(f) = process.fds.get(args[0]) {
+                        let what = stats::describe(std::os::fd::AsRawFd::as_raw_fd(&f.host))
+                            .unwrap_or_else(|| f.path.as_deref().map_or("?".into(), |p| String::from_utf8_lossy(p).into_owned()));
+                        stats::read_from(process.pid, thread.tid, what, started.elapsed());
+                    }
+                }
+                if nr == linux_abi::nr::PRCTL {
+                    stats::name_thread(process.pid, thread.tid, thread.comm());
+                }
                 if matches!(nr, linux_abi::nr::WRITE | linux_abi::nr::WRITEV | linux_abi::nr::PWRITE64) && ret > 0 {
                     let path = process.fds.get(args[0]).ok().and_then(|f| f.path.clone());
                     stats::wrote(path.as_deref().unwrap_or(b"?"), ret as u64);

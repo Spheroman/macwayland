@@ -197,6 +197,11 @@ pub struct Park {
 }
 
 impl Thread {
+    /// The name it set (`prctl(PR_SET_NAME)`), empty if none.
+    pub fn comm(&self) -> &[u8] {
+        &self.comm
+    }
+
     /// The process's first thread (tid = pid).
     pub fn main(p: &Process) -> Thread {
         let waker = p.inbox.new_waker();
