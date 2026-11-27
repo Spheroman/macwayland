@@ -33,6 +33,10 @@ struct Tally {
     guest: HashMap<(i64, i64), u64>,
     /// Bytes written, by the file's guest path.
     written: HashMap<Vec<u8>, u64>,
+    /// Time in the guest by host CPU number, by (pid, tid).
+    cpus: HashMap<(i64, i64), [u64; 32]>,
+    /// Wakes of tasks: of parked ones, of others (count, ns).
+    wakes: [(u64, u64); 2],
 }
 
 fn tally() -> &'static Mutex<Tally> {
@@ -107,7 +111,22 @@ pub fn wrote(path: &[u8], bytes: u64) {
 
 /// A thread ran in the guest for `took`.
 pub fn guest(pid: i64, tid: i64, took: Duration) {
-    *tally().lock().unwrap_or_else(|e| e.into_inner()).guest.entry((pid, tid)).or_default() += took.as_nanos() as u64;
+    unsafe extern "C" {
+        fn pthread_cpu_number_np(cpu: *mut usize) -> libc::c_int;
+    }
+    let mut cpu = 0;
+    unsafe { pthread_cpu_number_np(&mut cpu) };
+    let mut t = tally().lock().unwrap_or_else(|e| e.into_inner());
+    *t.guest.entry((pid, tid)).or_default() += took.as_nanos() as u64;
+    t.cpus.entry((pid, tid)).or_insert([0; 32])[cpu.min(31)] += took.as_nanos() as u64;
+}
+
+/// A wake reached a task, parked or not, and took `took`.
+pub fn wake(parked: bool, took: Duration) {
+    let mut t = tally().lock().unwrap_or_else(|e| e.into_inner());
+    let w = &mut t.wakes[parked as usize];
+    w.0 += 1;
+    w.1 += took.as_nanos() as u64;
 }
 
 /// When the last report was (or the stats started).
@@ -138,11 +157,20 @@ fn report() {
     let pct = |ns: u64| ns as f64 / 1e9 / span * 100.0;
     watch(&busiest.iter().take(6).map(|(k, _)| *k).collect::<Vec<_>>());
     eprintln!("macwl-run: stats over {span:.1} s (% of the time; calls a second):");
+    for (what, (n, ns)) in [("not parked", t.wakes[0]), ("parked", t.wakes[1])] {
+        eprintln!("macwl-run: stats wakes of tasks {what}: {:.0}/s, {:.1} µs each", n as f64 / span, ns as f64 / n.max(1) as f64 / 1e3);
+    }
     for ((pid, tid), (g, s, n)) in busiest.iter().take(24) {
         eprintln!("macwl-run: stats pid {pid} tid {tid}: guest {:.1}%, calls {:.1}% ({:.0}/s)", pct(*g), pct(*s), *n as f64 / span);
     }
-    // The busiest threads' own calls, by time.
+    // The busiest threads' own calls, by time; and where they ran (the
+    // host CPUs, % of their time in the guest).
     for ((pid, tid), _) in busiest.iter().take(4) {
+        if let Some(cpus) = t.cpus.get(&(*pid, *tid)) {
+            let all = cpus.iter().sum::<u64>().max(1);
+            let list: Vec<String> = cpus.iter().enumerate().filter(|(_, n)| **n * 100 >= all).map(|(c, n)| format!("{c}:{}", n * 100 / all)).collect();
+            eprintln!("macwl-run: stats pid {pid} tid {tid} host CPUs: {}", list.join(" "));
+        }
         let mut own: Vec<_> = t.calls.iter().filter(|((p, t, _), _)| p == pid && t == tid).collect();
         own.sort_by_key(|(_, c)| std::cmp::Reverse(c.ns));
         let list: Vec<String> = own

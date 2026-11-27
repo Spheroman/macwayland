@@ -235,6 +235,7 @@ impl Parking {
     /// [`Parking::unpark`], or else `trigger` (the thread's waker event),
     /// under the shard's lock: see [`Parking::adopt`].
     fn unpark_or(&self, id: u64, trigger: &dyn Fn()) {
+        let started = crate::stats::on().then(Instant::now);
         let parked = {
             let mut shard = self.shard(id);
             let parked = shard.remove(&id);
@@ -243,8 +244,12 @@ impl Parking {
             }
             parked
         };
+        let was_parked = parked.is_some();
         if let Some(parked) = parked {
             self.resume(id, parked);
+        }
+        if let Some(started) = started {
+            crate::stats::wake(was_parked, started.elapsed());
         }
     }
 
