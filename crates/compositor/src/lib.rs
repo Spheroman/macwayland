@@ -302,8 +302,12 @@ impl Host for FrameSink {
 }
 
 /// How often clients are told to draw their next frame, without refresh
-/// ticks from the host.
-const FRAME_INTERVAL: Duration = Duration::from_millis(8);
+/// ticks from the host (`MACWL_FRAME_INTERVAL_US` for another pace: a
+/// benchmark's, to see a game's rate above ~110 a second).
+fn frame_interval() -> Duration {
+    let us = std::env::var("MACWL_FRAME_INTERVAL_US").ok().and_then(|v| v.parse().ok()).filter(|&us: &u64| us > 0);
+    us.map_or(Duration::from_millis(8), Duration::from_micros)
+}
 /// With them: how often to check for clients left waiting (the ticks stop
 /// while the display sleeps).
 const FALLBACK_INTERVAL: Duration = Duration::from_millis(16);
@@ -1408,7 +1412,7 @@ pub fn run_with(host: Box<dyn Host>, options: Options) -> Result<(), Box<dyn std
             })?;
             FALLBACK_INTERVAL
         }
-        None => FRAME_INTERVAL,
+        None => frame_interval(),
     };
     let fallback_only = interval == FALLBACK_INTERVAL;
     handle.insert_source(Timer::from_duration(interval), move |_, _, state| {

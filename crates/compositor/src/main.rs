@@ -1,6 +1,8 @@
 //! Headless host: runs the compositor and dumps the first few frames of the
-//! screen as PPMs (and the latest one as `frame-last.ppm`): the window, and
-//! its popups over it.
+//! screen as PPMs (and the latest one as `frame-last.ppm`, at most twice a
+//! second: a full-screen frame is ~7 MB to draw and write, which done at
+//! every commit held a game to ~45 frames a second): the window, and its
+//! popups over it.
 //!
 //! `MACWL_TYPE="text"` types `text` into the focused window a second after
 //! the first frame, through the same input path the shell uses (a test aid:
@@ -30,7 +32,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         macwl_compositor::Options { input: Some(key_events), clipboard: Some(clipboard_events), ..Default::default() };
     let screen = options.screen;
     macwl_compositor::run_with(
-        Box::new(Screen { keys, text: std::env::var("MACWL_TYPE").ok(), n: 0, screen, surfaces: HashMap::new(), layers: Vec::new() }),
+        Box::new(Screen {
+            keys,
+            text: std::env::var("MACWL_TYPE").ok(),
+            n: 0,
+            screen,
+            surfaces: HashMap::new(),
+            layers: Vec::new(),
+            last_dump: None,
+        }),
         options,
     )
 }
@@ -46,7 +56,12 @@ struct Screen {
     /// they're opaque.
     surfaces: HashMap<u32, (Vec<u8>, i32, i32, bool)>,
     layers: Vec<Layer>,
+    /// When `frame-last.ppm` was last written.
+    last_dump: Option<std::time::Instant>,
 }
+
+/// How often `frame-last.ppm` is written, at most.
+const DUMP_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
 
 impl macwl_compositor::Host for Screen {
     fn frame(&mut self, id: u32, pixels: &[u8], data: &BufferData, _damage: &[Rect]) {
@@ -96,6 +111,12 @@ impl Screen {
         if self.layers.is_empty() {
             return;
         }
+        // The first frames, then the latest now and then.
+        if self.n >= 3 && self.last_dump.is_some_and(|t| t.elapsed() < DUMP_EVERY) {
+            self.n += 1;
+            return;
+        }
+        self.last_dump = Some(std::time::Instant::now());
         let (sw, sh) = (self.screen.0 as usize, self.screen.1 as usize);
         let mut out = vec![0u8; sw * sh * 3];
         for layer in &self.layers {
