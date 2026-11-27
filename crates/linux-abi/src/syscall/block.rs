@@ -182,6 +182,50 @@ fn readable(fd: i32) -> bool {
     (unsafe { libc::ioctl(fd, libc::FIONREAD, &mut n) }) == 0 && n > 0
 }
 
+/// How long a blocking read of a pipe or socket, or an epoll wait, looks
+/// for what it waits for before it sleeps (MACWL_FD_SPIN_US, 0 for not at
+/// all).
+fn fd_spin() -> std::time::Duration {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    std::time::Duration::from_micros(*US.get_or_init(|| std::env::var("MACWL_FD_SPIN_US").ok().and_then(|v| v.parse().ok()).unwrap_or(20)))
+}
+
+/// Look whether `ready` a little while ([`fd_spin`], on a CPU no other
+/// task wants), about every microsecond: a request's reply (Wine's from
+/// wineserver: ~140 a frame for one of a game's threads), or the next
+/// request, often comes in a few microseconds, and a wait that sleeps costs
+/// more than that to set up and to wake (the more so when both sides
+/// sleep).
+pub(super) fn spin_until(mut ready: impl FnMut() -> bool) -> bool {
+    let spin = fd_spin();
+    if spin.is_zero() {
+        return false;
+    }
+    let end = Instant::now() + spin;
+    loop {
+        // Not too often: a look takes the file's lock, which the writer
+        // wants too.
+        for _ in 0..256 {
+            std::hint::spin_loop();
+        }
+        if ready() {
+            return true;
+        }
+        if Instant::now() >= end || super::signal::must_yield() {
+            return false;
+        }
+    }
+}
+
+/// [`spin_until`] bytes come to read on pipe or socket `fd`.
+fn spin_readable(fd: i32) -> bool {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 || !matches!(st.st_mode & libc::S_IFMT, libc::S_IFIFO | libc::S_IFSOCK) {
+        return false;
+    }
+    spin_until(|| readable(fd))
+}
+
 /// Sleep until `deadline` (None: for ever) or until thread `t` is called
 /// away (EINTR). Ok once the time is up.
 pub(super) fn sleep(p: &Process, t: &Thread, deadline: Option<Instant>) -> Result<(), i64> {
@@ -269,7 +313,7 @@ pub(super) fn ready_fd(p: &Process, t: &Thread, host: i32, can_block: bool, even
         // ~5.6 µs on an empty pipe, a wait's every first look: FIONREAD
         // takes 0.1 µs. At the end of the file, a listening socket and the
         // like, the wait below sees it's ready.)
-        if readable(host) {
+        if readable(host) || spin_readable(host) {
             return Ok(());
         }
     } else {

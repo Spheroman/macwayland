@@ -208,6 +208,15 @@ pub(super) fn epoll_wait<M: GuestMemory + ?Sized>(
         if got > 0 || deadline.is_some_and(|d| std::time::Instant::now() >= d) {
             break got;
         }
+        // A little while before it sleeps (wineserver's next request often
+        // comes in microseconds).
+        let mut spun = 0;
+        if super::block::spin_until(|| {
+            spun = super::kfd::now(kq, &[], &mut out[..n]).max(0) as usize;
+            spun > 0
+        }) {
+            break spun;
+        }
         let mut fds = vec![libc::pollfd { fd: kq, events: libc::POLLIN, revents: 0 }];
         if super::block::poll(p, t, &mut fds, deadline)?.is_err() {
             // Timed out: whatever came last.
