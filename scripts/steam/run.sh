@@ -11,6 +11,8 @@
 # builds the Mac side first; Xwayland draws with glamor then, and a Vulkan
 # client presents through DRI3), STEAM_RELEASE=1 a release macwl-run (a debug
 # one is several times slower in system-call-heavy code, as games are).
+# STEAM_BIN=PATH runs that macwl-run (signed) instead of building one: a
+# copy set aside for comparisons while the tree changes.
 # Run it under `caffeinate -d` when unattended (docs/steam.md).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -20,9 +22,12 @@ S=${MACWL_STEAM:-$HOME/Documents/macwayland-steam}
 cd "$root"
 if [ -n "${STEAM_HEADLESS:-}" ]; then compositor=macwl-compositor; else compositor=macwl-shell; fi
 if [ -n "${STEAM_RELEASE:-}" ]; then profile=release; else profile=debug; fi
-cargo build -q --profile $([ $profile = debug ] && echo dev || echo release) -p macwl-runtime
+run_bin=${STEAM_BIN:-$root/target/$profile/macwl-run}
+if [ -z "${STEAM_BIN:-}" ]; then
+    cargo build -q --profile $([ $profile = debug ] && echo dev || echo release) -p macwl-runtime
+    scripts/sign-hv.sh "$run_bin" >/dev/null 2>&1
+fi
 cargo build -q --release -p $compositor
-scripts/sign-hv.sh target/$profile/macwl-run >/dev/null 2>&1
 if [ -n "${STEAM_GPU:-}" ]; then
     gpu_env=$(gpu/build.sh)
     eval "$gpu_env"
@@ -57,7 +62,7 @@ else
     export MACWL_ENV_STEAM_SCALE=${STEAM_SCALE:-2}
 fi
 cd "$S/home"
-"$root/target/$profile/macwl-run" --root "$S/root" /bin/bash "$S/home/bin/steam-guest.sh" "$@" > "$dir/steam.out" 2> "$dir/steam.err" &
+"$run_bin" --root "$S/root" /bin/bash "$S/home/bin/steam-guest.sh" "$@" > "$dir/steam.out" 2> "$dir/steam.err" &
 app=$!
 trap 'kill $app $shell 2>/dev/null' EXIT
 if [ -n "${STEAM_SECONDS:-}" ]; then
