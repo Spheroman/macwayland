@@ -7,7 +7,10 @@
 //! ends: each takes the next task from the run queue
 //! ([`Sched`]) when its own exits, is preempted, or blocks. Tasks beyond the
 //! CPUs wait their turn: a ticker preempts a task that has run a whole slice
-//! while others wait (round robin, for now).
+//! while others wait (round robin). A task back from a wait goes ahead of
+//! those preempted, and takes the CPU of a task that has run a while
+//! ([`WAKE_SLICE`]), as Linux favours a thread waking: a reply waited for
+//! doesn't wait behind every busy thread's slice.
 //!
 //! A system call that would block, while another task waits for a CPU,
 //! **parks** its task (see `park`: it waits in a kqueue, or in memory, with
@@ -60,6 +63,12 @@ pub(crate) struct Job {
 
 /// How long a task runs before one that's waiting gets the CPU.
 const SLICE: Duration = Duration::from_millis(10);
+
+/// How long a task runs before one woken (back from a wait) gets its CPU.
+/// With more busy threads than CPUs, a woken thread waited behind each
+/// one's slice: a pipe round trip took 25 ms with 24 spinning threads on
+/// 18 CPUs.
+const WAKE_SLICE: Duration = Duration::from_millis(1);
 
 /// The most CPUs Hypervisor.framework allows a process (and the size of the
 /// host signal tables).
@@ -192,6 +201,9 @@ pub(crate) struct Sched {
 
 struct State {
     ready: VecDeque<(Task, Start)>,
+    /// How many of `ready`, at its front, are woken tasks (back from a
+    /// wait, or from a worker's call): they go ahead of the rest.
+    woken: usize,
     /// Calls waiting for a worker, and the workers there are and idle.
     jobs: VecDeque<Job>,
     workers: usize,
@@ -249,6 +261,7 @@ impl Sched {
         Sched {
             state: Mutex::new(State {
                 ready: VecDeque::new(),
+                woken: 0,
                 jobs: VecDeque::new(),
                 workers: 0,
                 idle_workers: 0,
@@ -298,12 +311,19 @@ impl Sched {
     /// CPU to take it, one is taken back from a task blocked in a call on
     /// it: the slots to signal, once the lock is let go.
     fn enqueue(&self, s: &mut State, task: Task, start: Start) -> Signals {
-        s.ready.push_back((task, start));
+        let woken = matches!(start, Start::Retry { .. } | Start::AfterCall { .. });
+        if woken {
+            let at = s.woken;
+            s.ready.insert(at, (task, start));
+            s.woken += 1;
+        } else {
+            s.ready.push_back((task, start));
+        }
         self.waiting.store(s.ready.len(), Ordering::SeqCst);
         if s.idle > 0 {
             self.changed.notify_one();
         }
-        if s.ready.len() == 1 {
+        if s.ready.len() == 1 || (woken && s.idle == 0) {
             self.tick.notify_one();
         }
         self.evict(s, false)
@@ -344,6 +364,7 @@ impl Sched {
 
     fn dequeue(&self, s: &mut State) -> Option<(Task, Start)> {
         let next = s.ready.pop_front();
+        s.woken = s.woken.saturating_sub(1);
         self.waiting.store(s.ready.len(), Ordering::SeqCst);
         next
     }
@@ -424,6 +445,7 @@ impl Sched {
         if kq >= 0 {
             crate::park::stop(kq);
         }
+        s.woken = 0;
         let mut tasks: Vec<Task> = s.ready.drain(..).map(|(t, _)| t).collect();
         tasks.extend(s.jobs.drain(..).map(|j| j.task));
         self.waiting.store(0, Ordering::Release);
@@ -435,14 +457,17 @@ impl Sched {
     pub fn drain(&self, pid: i64) -> Vec<Task> {
         let mut s = self.lock();
         let (mut tasks, mut kept) = (Vec::new(), VecDeque::new());
-        for (task, start) in s.ready.drain(..) {
+        let (woken, mut woken_kept) = (s.woken, 0);
+        for (i, (task, start)) in s.ready.drain(..).enumerate() {
             if task.proc.abi.pid == pid {
                 tasks.push(task);
             } else {
+                woken_kept += (i < woken) as usize;
                 kept.push_back((task, start));
             }
         }
         s.ready = kept;
+        s.woken = woken_kept;
         self.waiting.store(s.ready.len(), Ordering::SeqCst);
         let (mine, others): (VecDeque<Job>, VecDeque<Job>) = s.jobs.drain(..).partition(|j| j.task.proc.abi.pid == pid);
         s.jobs = others;
@@ -512,23 +537,41 @@ impl Sched {
             }
             // Blocked in a call while others wait: taken back (again).
             let signals = self.evict(&s, true);
+            let woken = s.woken;
             drop(s);
             signals.send();
             let now = self.epoch.elapsed().as_nanos() as u64 + 1;
+            // Tasks in the guest that have run a while, the longest first:
+            // as many as wait woken give their CPUs up to them.
+            let mut long: Vec<(u64, usize)> = Vec::new();
             for slot in 0..MAX_CPUS {
                 // In the guest, past its slice: preempted. (In a call, the
                 // kick does nothing until it's back.)
                 let since = self.since[slot].load(Ordering::Acquire);
-                if since != 0 && now.saturating_sub(since) >= SLICE.as_nanos() as u64 && !INLINE[slot].load(Ordering::Acquire) {
+                if since == 0 || INLINE[slot].load(Ordering::Acquire) {
+                    continue;
+                }
+                let ran = now.saturating_sub(since);
+                if ran >= SLICE.as_nanos() as u64 {
                     PREEMPT[slot].store(true, Ordering::Release);
                     signal::exit_slot(slot);
+                } else if ran >= WAKE_SLICE.as_nanos() as u64 {
+                    long.push((since, slot));
                 }
+            }
+            long.sort_unstable();
+            for &(_, slot) in long.iter().take(woken) {
+                PREEMPT[slot].store(true, Ordering::Release);
+                signal::exit_slot(slot);
             }
             s = self.lock();
             if s.stopping {
                 break;
             }
-            s = self.tick.wait_timeout(s, SLICE / 2).unwrap_or_else(|e| e.into_inner()).0;
+            // Sooner while woken tasks wait for a CPU that has run its
+            // short slice.
+            let next = if s.woken > 0 { WAKE_SLICE } else { SLICE / 2 };
+            s = self.tick.wait_timeout(s, next).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
 }

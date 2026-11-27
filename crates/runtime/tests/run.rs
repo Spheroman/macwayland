@@ -2810,3 +2810,21 @@ fn the_vdso_tells_the_time() {
     let out = macwl_run().env("MACWL_VDSO", "0").arg(&path).arg("2").output().unwrap();
     assert!(String::from_utf8_lossy(&out.stdout).contains("counter - monotonic"), "without the vDSO: {}", String::from_utf8_lossy(&out.stdout));
 }
+
+/// A task woken from a wait goes ahead of busy ones (src/sched.rs,
+/// `WAKE_SLICE`): with more spinning threads than CPUs, a futex round trip
+/// (guest/wakebench.c) takes about a short slice, not a turn behind each
+/// spinner's 10 ms slice (it took ~20 ms with 24 spinners on 18 CPUs).
+#[test]
+#[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
+fn woken_tasks_go_ahead_of_busy_ones() {
+    let path = format!("{}/../../target/guest/wakebench", env!("CARGO_MANIFEST_DIR"));
+    let path = std::fs::canonicalize(path).expect("run scripts/build-guest.sh first");
+    for mode in ["futex", "pipe-proc"] {
+        let out = macwl_run().env("MACWL_CPUS", "2").arg(&path).args([mode, "200", "4"]).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        // "MODE p50 p99 mean", in µs.
+        let p50: f64 = text.split_whitespace().nth(1).and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{text}{}", String::from_utf8_lossy(&out.stderr)));
+        assert!(p50 < 5000.0, "{mode} with 4 spinners on 2 CPUs: {text}");
+    }
+}

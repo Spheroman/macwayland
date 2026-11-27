@@ -6,6 +6,8 @@
 //   pipe-thread   the same, between two threads
 //   unix-proc     a byte over a Unix socket pair, between two processes
 //   unix-thread   the same, between two threads
+//   epoll-proc    pipe-proc with the partner waiting in epoll_wait before
+//                 each read, as wineserver answers a Wine client's request
 //   eventfd       a count over two eventfds, between two threads
 //   futex         a word and FUTEX_WAIT/FUTEX_WAKE, between two threads
 //   futex-proc    the same between two processes, the word in shared
@@ -28,6 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -115,6 +118,16 @@ static void pong(void) {
             futex_set(0 + 2); // 2: answered
             futex_wait(2); // until ping takes it back to 0
         }
+    } else if (!strcmp(mode, "epoll-proc")) {
+        int ep = epoll_create1(0);
+        CHECK(ep >= 0);
+        struct epoll_event ev = {.events = EPOLLIN, .data.fd = a[0]};
+        CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, a[0], &ev) == 0);
+        for (int i = 0; i < total; i++) {
+            CHECK(epoll_wait(ep, &ev, 1, -1) == 1);
+            get(a[0]);
+            put(b[1]);
+        }
     } else {
         for (int i = 0; i < total; i++) {
             get(a[0]);
@@ -154,8 +167,8 @@ int main(int argc, char **argv) {
     pthread_t spinners[64];
     for (int i = 0; i < spin && i < 64; i++) CHECK(pthread_create(&spinners[i], 0, spinner, 0) == 0);
 
-    int procs = !strcmp(mode, "pipe-proc") || !strcmp(mode, "unix-proc") || !strcmp(mode, "futex-proc") || !strcmp(mode, "mutex-proc");
-    if (!strncmp(mode, "pipe", 4)) {
+    int procs = !strcmp(mode, "pipe-proc") || !strcmp(mode, "epoll-proc") || !strcmp(mode, "unix-proc") || !strcmp(mode, "futex-proc") || !strcmp(mode, "mutex-proc");
+    if (!strncmp(mode, "pipe", 4) || !strcmp(mode, "epoll-proc")) {
         CHECK(pipe(a) == 0 && pipe(b) == 0);
     } else if (!strncmp(mode, "unix", 4)) {
         // One socket pair carries both directions: a[0] and b[1] are the
