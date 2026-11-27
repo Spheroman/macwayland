@@ -25,6 +25,7 @@ pub mod memory;
 pub mod paging;
 pub mod profile;
 mod sample;
+mod stats;
 /// `macwl-run` relays the Mac terminal it's started in (see `relay`).
 pub use relay::enable as relay_terminal;
 mod sched;
@@ -1144,7 +1145,11 @@ fn run_loop<'scope, 'env>(
         vcpu.set_tso(linux_abi::mem_model::tso(thread.tso))?;
         // Time in the guest is the process's user time.
         let since = proc.cpu.entering_guest(slot);
+        let ran = stats::on().then(std::time::Instant::now);
         let exit = vcpu.run();
+        if let Some(ran) = ran {
+            stats::guest(process.pid, thread.tid, ran.elapsed());
+        }
         proc.cpu.left_guest(slot, since);
         let exit = exit?;
         match exit.reason {
@@ -1365,11 +1370,23 @@ fn system_call<'scope, 'env>(
             }
             // A futex wait made again after it parked: the same wait,
             // still queued (made from scratch, it could miss a wake).
+            let started = stats::on().then(std::time::Instant::now);
             let action = match futex.take() {
                 Some(w) => Some(Action::Return(futex_finish_wait(process, thread, space, w).unwrap_or_else(|e| -e))),
                 None => contained(process, nr, || dispatch(process, thread, space, nr, args)),
             };
             sched::set_inline(slot, false);
+            if let Some(started) = started {
+                let ret = match action {
+                    Some(Action::Return(r)) => r,
+                    _ => 0,
+                };
+                stats::call(process.pid, thread.tid, nr, started.elapsed(), ret == -linux_abi::errno::PARK, ret);
+                if matches!(nr, linux_abi::nr::WRITE | linux_abi::nr::WRITEV | linux_abi::nr::PWRITE64) && ret > 0 {
+                    let path = process.fds.get(args[0]).ok().and_then(|f| f.path.clone());
+                    stats::wrote(path.as_deref().unwrap_or(b"?"), ret as u64);
+                }
+            }
             // The call met a runtime error (a panic): its process ends,
             // and the host carries on.
             let Some(action) = action else { return Ok(Some(Next::Exit(Exit::Signal(SIGSYS)))) };
