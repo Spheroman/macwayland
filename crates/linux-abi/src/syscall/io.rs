@@ -738,7 +738,9 @@ pub(super) fn ppoll<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &
     if sigmask != 0 {
         super::signal::wait_with_mask(t, mem.read_pod::<u64>(sigmask)?);
     }
-    super::block::poll(p, t, &mut host, deadline)?;
+    // Timed out or not, the count is what the revents below say (none,
+    // at the timeout).
+    let _ = super::block::poll(p, t, &mut host, deadline)?;
     let mut n = 0;
     for (i, pf) in polls.iter_mut().enumerate() {
         pf.revents = if invalid[i] {
