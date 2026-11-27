@@ -2731,14 +2731,18 @@ fn mremap_grows_moves_and_shares() {
 /// wakes queue the woken tasks, and that keeps up with the same work on
 /// fewer threads than CPUs. (A waker once evicted CPUs, its own among
 /// them, with signals sent under the run queue's lock, and every task
-/// queued woke every idle CPU: 2% of the rate.)
+/// queued woke every idle CPU: 2% of the rate.) And it ends on time: the
+/// pairs, woken in turn without end, once kept the main thread (preempted
+/// while it made them) off the CPUs for minutes.
 #[test]
 #[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
 fn more_threads_than_cpus_keep_up() {
     let path = format!("{}/../../target/guest/jobbench", env!("CARGO_MANIFEST_DIR"));
     let path = std::fs::canonicalize(path).expect("run scripts/build-guest.sh first");
     let rate = |pairs: &str| {
+        let started = std::time::Instant::now();
         let out = macwl_run().arg(&path).args([pairs, "2", "3"]).output().unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(15), "{pairs} pairs for 3 s took {:?}", started.elapsed());
         let text = String::from_utf8_lossy(&out.stdout).to_string();
         let n: f64 = text.split(": ").nth(1).and_then(|r| r.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{text}"));
         n

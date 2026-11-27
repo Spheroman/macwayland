@@ -200,9 +200,11 @@ pub(crate) struct Sched {
 }
 
 struct State {
-    ready: VecDeque<(Task, Start)>,
+    /// Tasks waiting for a CPU, and since when.
+    ready: VecDeque<(Task, Start, Instant)>,
     /// How many of `ready`, at its front, are woken tasks (back from a
-    /// wait, or from a worker's call): they go ahead of the rest.
+    /// wait, or from a worker's call): they go ahead of the rest, until
+    /// one of the rest has waited a slice ([`Sched::dequeue`]).
     woken: usize,
     /// Calls waiting for a worker, and the workers there are and idle.
     jobs: VecDeque<Job>,
@@ -314,10 +316,10 @@ impl Sched {
         let woken = matches!(start, Start::Retry { .. } | Start::AfterCall { .. });
         if woken {
             let at = s.woken;
-            s.ready.insert(at, (task, start));
+            s.ready.insert(at, (task, start, Instant::now()));
             s.woken += 1;
         } else {
-            s.ready.push_back((task, start));
+            s.ready.push_back((task, start, Instant::now()));
         }
         self.waiting.store(s.ready.len(), Ordering::SeqCst);
         if s.idle > 0 {
@@ -362,11 +364,21 @@ impl Sched {
         out
     }
 
+    /// The next task to run: the first woken one, unless the first of the
+    /// rest (preempted, new) has waited a whole slice. Woken tasks can keep
+    /// coming (threads handing work to each other) and would starve the
+    /// rest for good; a thread preempted while making new threads once
+    /// waited minutes so.
     fn dequeue(&self, s: &mut State) -> Option<(Task, Start)> {
-        let next = s.ready.pop_front();
-        s.woken = s.woken.saturating_sub(1);
+        let starved = s.woken > 0 && s.ready.get(s.woken).is_some_and(|(_, _, at)| at.elapsed() >= SLICE);
+        let next = if starved {
+            s.ready.remove(s.woken)
+        } else {
+            s.woken = s.woken.saturating_sub(1);
+            s.ready.pop_front()
+        };
         self.waiting.store(s.ready.len(), Ordering::SeqCst);
-        next
+        next.map(|(task, start, _)| (task, start))
     }
 
     /// A task wants a CPU (new, preempted, or back from a worker): an idle
@@ -446,7 +458,7 @@ impl Sched {
             crate::park::stop(kq);
         }
         s.woken = 0;
-        let mut tasks: Vec<Task> = s.ready.drain(..).map(|(t, _)| t).collect();
+        let mut tasks: Vec<Task> = s.ready.drain(..).map(|(t, _, _)| t).collect();
         tasks.extend(s.jobs.drain(..).map(|j| j.task));
         self.waiting.store(0, Ordering::Release);
         tasks
@@ -458,12 +470,12 @@ impl Sched {
         let mut s = self.lock();
         let (mut tasks, mut kept) = (Vec::new(), VecDeque::new());
         let (woken, mut woken_kept) = (s.woken, 0);
-        for (i, (task, start)) in s.ready.drain(..).enumerate() {
+        for (i, (task, start, at)) in s.ready.drain(..).enumerate() {
             if task.proc.abi.pid == pid {
                 tasks.push(task);
             } else {
                 woken_kept += (i < woken) as usize;
-                kept.push_back((task, start));
+                kept.push_back((task, start, at));
             }
         }
         s.ready = kept;
