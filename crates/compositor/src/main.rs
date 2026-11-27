@@ -1,8 +1,11 @@
 //! Headless host: runs the compositor and dumps the first few frames of the
-//! screen as PPMs (and the latest one as `frame-last.ppm`, at most twice a
-//! second: a full-screen frame is ~7 MB to draw and write, which done at
-//! every commit held a game to ~45 frames a second): the window, and its
-//! popups over it.
+//! screen as PPMs: the window, and its popups over it. The latest frame,
+//! as `frame-last.ppm`, is written when asked for: when a file
+//! `frame-last.want` appears (which the dump takes away), or every
+//! `MACWL_DUMP_EVERY_MS` milliseconds. A full-screen frame is ~7 MB: one
+//! written twice a second through a game's run was ~50 GB an hour of the
+//! SSD's writes (and written at every commit, it held a game to ~45 frames
+//! a second).
 //!
 //! `MACWL_TYPE="text"` types `text` into the focused window a second after
 //! the first frame, through the same input path the shell uses (a test aid:
@@ -60,8 +63,20 @@ struct Screen {
     last_dump: Option<std::time::Instant>,
 }
 
-/// How often `frame-last.ppm` is written, at most.
-const DUMP_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+/// How often `frame-last.ppm` is written unasked (MACWL_DUMP_EVERY_MS), if
+/// at all.
+fn dump_every() -> Option<std::time::Duration> {
+    static EVERY: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let ms: u64 = std::env::var("MACWL_DUMP_EVERY_MS").ok()?.parse().ok()?;
+        (ms > 0).then(|| std::time::Duration::from_millis(ms))
+    })
+}
+
+/// Whether `frame-last.ppm` was asked for (`frame-last.want`, taken away).
+fn dump_wanted() -> bool {
+    std::fs::remove_file("frame-last.want").is_ok()
+}
 
 impl macwl_compositor::Host for Screen {
     fn frame(&mut self, id: u32, pixels: &[u8], data: &BufferData, _damage: &[Rect]) {
@@ -111,9 +126,11 @@ impl Screen {
         if self.layers.is_empty() {
             return;
         }
-        // The first frames, then the latest now and then.
-        if self.n >= 3 && self.last_dump.is_some_and(|t| t.elapsed() < DUMP_EVERY) {
+        // The first frames, then the latest when asked for.
+        let due = dump_every().is_some_and(|every| self.last_dump.is_none_or(|t| t.elapsed() >= every));
+        if self.n >= 3 && !due && !dump_wanted() {
             self.n += 1;
+            self.start_typing();
             return;
         }
         self.last_dump = Some(std::time::Instant::now());
@@ -143,8 +160,9 @@ impl Screen {
         }
         if self.n < 3 {
             dump_ppm(&format!("frame-{}.ppm", self.n), &out, sw, sh);
+        } else {
+            dump_ppm("frame-last.ppm", &out, sw, sh);
         }
-        dump_ppm("frame-last.ppm", &out, sw, sh);
         self.n += 1;
         self.start_typing();
     }
