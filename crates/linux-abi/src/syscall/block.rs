@@ -176,6 +176,12 @@ fn wait_for(p: &Process, t: &Thread, fds: &mut Vec<libc::pollfd>, deadline: Opti
     result
 }
 
+/// Whether host fd `fd` has bytes to read (FIONREAD).
+fn readable(fd: i32) -> bool {
+    let mut n: libc::c_int = 0;
+    (unsafe { libc::ioctl(fd, libc::FIONREAD, &mut n) }) == 0 && n > 0
+}
+
 /// Sleep until `deadline` (None: for ever) or until thread `t` is called
 /// away (EINTR). Ok once the time is up.
 pub(super) fn sleep(p: &Process, t: &Thread, deadline: Option<Instant>) -> Result<(), i64> {
@@ -254,17 +260,27 @@ pub(super) fn ready_fd(p: &Process, t: &Thread, host: i32, can_block: bool, even
     if !can_block {
         return Ok(());
     }
-    let mut pf = libc::pollfd { fd: host, events, revents: 0 };
-    // Ready now (or in error, which the call reports). Not an interrupted
-    // look (-1, EINTR): that one may be the wakeup, and the call would then
-    // sleep through it; the wait below looks again.
-    let n = unsafe { libc::poll(&mut pf, 1, 0) };
-    if n > 0 || (n < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)) {
-        return Ok(());
-    }
     // Opened nonblocking: the call says EAGAIN itself.
     if unsafe { libc::fcntl(host, libc::F_GETFL) } & libc::O_NONBLOCK != 0 {
         return Ok(());
+    }
+    if events == libc::POLLIN {
+        // Bytes to read now. (Not `poll` with no timeout, which takes
+        // ~5.6 µs on an empty pipe, a wait's every first look: FIONREAD
+        // takes 0.1 µs. At the end of the file, a listening socket and the
+        // like, the wait below sees it's ready.)
+        if readable(host) {
+            return Ok(());
+        }
+    } else {
+        let mut pf = libc::pollfd { fd: host, events, revents: 0 };
+        // Ready now (or in error, which the call reports). Not an
+        // interrupted look (-1, EINTR): that one may be the wakeup, and
+        // the call would then sleep through it; the wait below looks again.
+        let n = unsafe { libc::poll(&mut pf, 1, 0) };
+        if n > 0 || (n < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)) {
+            return Ok(());
+        }
     }
     // A socket's receive or send timeout (SO_RCVTIMEO, SO_SNDTIMEO) bounds
     // the wait, which then says EAGAIN, as the call would have.
