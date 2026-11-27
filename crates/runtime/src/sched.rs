@@ -225,11 +225,22 @@ struct State {
 #[derive(Default)]
 struct Signals {
     evict: Vec<usize>,
+    /// Wake an idle CPU; the ticker.
+    idle: bool,
+    tick: bool,
 }
 
 impl Signals {
-    /// Interrupt the calls of the CPUs taken back.
-    fn send(self) {
+    /// Wake an idle CPU and the ticker if they're wanted, and interrupt
+    /// the calls of the CPUs taken back: after the queue's lock is let go,
+    /// so that what's woken doesn't wait for it.
+    fn send(self, sched: &Sched) {
+        if self.idle {
+            sched.changed.notify_one();
+        }
+        if self.tick {
+            sched.tick.notify_one();
+        }
         for slot in self.evict {
             signal::interrupt_slot(slot);
         }
@@ -288,7 +299,21 @@ impl Sched {
         self.stop_kq.store(kq, Ordering::Release);
     }
 
+    /// The queue's lock. Held for a microsecond or so at a time by many
+    /// CPUs: spin a little first, as a contended pthread mutex sleeps in
+    /// the kernel at once (and its wake is another trip there).
     fn lock(&self) -> MutexGuard<'_, State> {
+        for _ in 0..64 {
+            match self.state.try_lock() {
+                Ok(s) => return s,
+                Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    for _ in 0..32 {
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+        }
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -329,13 +354,10 @@ impl Sched {
             s.ready.push_back((task, start, Instant::now()));
         }
         self.waiting.store(s.ready.len(), Ordering::SeqCst);
-        if s.idle > 0 {
-            self.changed.notify_one();
-        }
-        if s.ready.len() == 1 || (woken && s.idle == 0) {
-            self.tick.notify_one();
-        }
-        self.evict(s, false)
+        let mut signals = self.evict(s, false);
+        signals.idle = s.idle > 0;
+        signals.tick = s.ready.len() == 1 || (woken && s.idle == 0);
+        signals
     }
 
     /// With tasks waiting and no CPU free, take CPUs back from tasks blocked
@@ -403,7 +425,7 @@ impl Sched {
         }
         let signals = self.enqueue(&mut s, task, start);
         drop(s);
-        signals.send();
+        signals.send(self);
         Placed::Queued
     }
 
@@ -415,7 +437,7 @@ impl Sched {
         s.max_cpus = s.cpus.max(1);
         let signals = self.enqueue(&mut s, task, start);
         drop(s);
-        signals.send();
+        signals.send(self);
     }
 
     /// The next task for the CPU in `slot`, waiting for one; None once the
@@ -558,7 +580,7 @@ impl Sched {
             let signals = self.evict(&s, true);
             let woken = s.woken;
             drop(s);
-            signals.send();
+            signals.send(self);
             let now = self.epoch.elapsed().as_nanos() as u64 + 1;
             // Tasks in the guest that have run a while, the longest first:
             // as many as wait woken give their CPUs up to them.
