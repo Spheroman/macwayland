@@ -2788,3 +2788,25 @@ fn poll_reports_hangups() {
         "pipe-open n=0 revents=0\npipe-pri-rdhup n=1 revents=0x2010\npipe-in n=1 revents=0x11\nsock-pri-rdhup n=1 revents=0x2010\n"
     );
 }
+
+/// The vDSO (src/vdso.rs) answers clock_gettime without a system call, from
+/// the counter EL0 reads, which agrees with the system call's
+/// CLOCK_MONOTONIC on every CPU (guest/clocks.c; musl, linked statically,
+/// finds the vDSO through AT_SYSINFO_EHDR). As a system call it took ~1 µs.
+#[test]
+#[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
+fn the_vdso_tells_the_time() {
+    let path = format!("{}/../../target/guest/clocks", env!("CARGO_MANIFEST_DIR"));
+    let path = std::fs::canonicalize(path).expect("run scripts/build-guest.sh first");
+    let out = macwl_run().arg(&path).arg("8").output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let num = |after: &str| -> f64 {
+        let rest = text.split(after).nth(1).unwrap_or_else(|| panic!("{text}"));
+        rest.trim_start().split(' ').next().and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{text}"))
+    };
+    let (each, lo, hi) = (num("clock_gettime"), num("min"), num("max"));
+    assert!(each < 400.0, "{text}");
+    assert!(lo > -1e6 && hi < 1e6, "{text}");
+    let out = macwl_run().env("MACWL_VDSO", "0").arg(&path).arg("2").output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("counter - monotonic"), "without the vDSO: {}", String::from_utf8_lossy(&out.stdout));
+}

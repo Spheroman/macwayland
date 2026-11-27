@@ -191,11 +191,13 @@ fn load_at(
 ///      ... then the strings and AT_RANDOM's 16 bytes, up to STACK_TOP
 /// ```
 ///
-/// `interp` is the dynamic linker loaded for `image`, if any (AT_BASE).
+/// `interp` is the dynamic linker loaded for `image`, if any (AT_BASE);
+/// `vdso`, where the vDSO is, if there is one (AT_SYSINFO_EHDR).
 pub fn build_stack(
     space: &mut AddressSpace,
     image: &Image,
     interp: Option<&Image>,
+    vdso: Option<u64>,
     argv: &[&[u8]],
     envp: &[&[u8]],
 ) -> Result<u64, LoadError> {
@@ -242,8 +244,11 @@ pub fn build_stack(
         (auxv::SECURE, 0),
         (auxv::RANDOM, random_ptr),
         (auxv::EXECFN, argv_ptrs.first().copied().unwrap_or(0)),
+        (auxv::SYSINFO_EHDR, vdso.unwrap_or(0)),
         (auxv::NULL, 0),
     ];
+    // Without a vDSO, no AT_SYSINFO_EHDR at all, as Linux leaves it out.
+    let auxv: Vec<_> = auxv.into_iter().filter(|&(k, v)| k != auxv::SYSINFO_EHDR || v != 0).collect();
 
     let mut words = vec![argv.len() as u64];
     words.extend(&argv_ptrs);

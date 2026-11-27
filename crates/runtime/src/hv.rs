@@ -81,6 +81,7 @@ unsafe extern "C" {
     fn hv_vcpu_set_reg(vcpu: u64, reg: u32, value: u64) -> HvReturn;
     fn hv_vcpu_get_sys_reg(vcpu: u64, reg: u16, value: *mut u64) -> HvReturn;
     fn hv_vcpu_set_sys_reg(vcpu: u64, reg: u16, value: u64) -> HvReturn;
+    fn hv_vcpu_set_vtimer_offset(vcpu: u64, offset: u64) -> HvReturn;
     /// `value` is a 16-byte vector; u128 has its size and alignment.
     fn hv_vcpu_get_simd_fp_reg(vcpu: u64, reg: u32, value: *mut u128) -> HvReturn;
     /// Takes the value by vector register (v0), which Rust can't declare
@@ -205,6 +206,9 @@ impl<'vm> Vcpu<'vm> {
         let mut id = 0;
         let mut exit = ptr::null();
         check("hv_vcpu_create", unsafe { hv_vcpu_create(&mut id, &mut exit, ptr::null_mut()) })?;
+        // The guest's counter (CNTVCT_EL0) is the host's: the vDSO's
+        // CLOCK_MONOTONIC is the host's CLOCK_UPTIME_RAW (crate::vdso).
+        check("hv_vcpu_set_vtimer_offset", unsafe { hv_vcpu_set_vtimer_offset(id, 0) })?;
         Ok(Vcpu { id, exit, tso: None, _vm: PhantomData })
     }
 

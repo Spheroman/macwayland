@@ -165,7 +165,9 @@ from a static Linux binary.
    reach the bound home directory, and `..`/`*at()` tricks reach any host
    file. For untrusted binaries, run `macwl-run` under a macOS sandbox
    profile (not done yet).
-   Not yet: a vDSO (glibc falls back on system calls), the user's own
+   A vDSO (`crates/runtime/src/vdso.rs`): `clock_gettime` and
+   `gettimeofday` read the counter in the guest, ~70 ns instead of a
+   ~1 µs system call. Not yet: the user's own
    entry in the root's `/etc/passwd`, `/proc/self/mounts` (`df` warns).
    `MACWL_STRACE=1` logs every system call, for finding what a program needs
    (`MACWL_STRACE=PATH`: to `PATH.PID`, a file per process).
@@ -793,8 +795,8 @@ gets used. Audited against the runtime 2026-10-28; in the order they'd be hit:
    (shm object, offset), and robust lists are walked as threads end, so a
    node dying holding such a lock gives the next EOWNERDEAD. Not tried with
    Fast DDS itself: nixpkgs' `fastdds` is marked broken (not cached).
-6. **vDSO.** DDS and executors call `clock_gettime` constantly; each is a
-   trap today. Throughput, not correctness.
+6. **vDSO.** Done (`crates/runtime/src/vdso.rs`): DDS and executors call
+   `clock_gettime` constantly; it no longer leaves the VM.
 7. **Gazebo.** Ogre2 wants OpenGL 3.3+. With item 11's Vulkan driver, GL
    comes from Mesa's Zink on top, which asks a lot of Vulkan (more than a
    swapchain), plus a WSI handing out IOSurface-backed buffers through

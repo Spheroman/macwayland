@@ -360,6 +360,7 @@ pub mod auxv {
     pub const SECURE: u64 = 23;
     pub const RANDOM: u64 = 25;
     pub const EXECFN: u64 = 31;
+    pub const SYSINFO_EHDR: u64 = 33;
 
     /// arm64 `AT_HWCAP` bits (asm/hwcap.h).
     pub const HWCAP_FP: u64 = 1 << 0;

@@ -26,6 +26,7 @@ pub mod paging;
 pub mod profile;
 mod sample;
 mod stats;
+mod vdso;
 /// `macwl-run` relays the Mac terminal it's started in (see `relay`).
 pub use relay::enable as relay_terminal;
 mod sched;
@@ -211,7 +212,8 @@ fn load(machine: &Arc<Machine>, elf: &[u8], argv: &[&[u8]], envp: &[&[u8]], proc
         Some(path) => Some(loader::load_interpreter(&mut space, &read_guest_file(process, path)?)?),
         None => None,
     };
-    let sp = loader::build_stack(&mut space, &image, interp.as_ref(), argv, envp)?;
+    let vdso = vdso::map(&mut space);
+    let sp = loader::build_stack(&mut space, &image, interp.as_ref(), vdso, argv, envp)?;
     // A dynamically linked program starts in its dynamic linker.
     let entry = interp.as_ref().unwrap_or(&image).entry;
     // The strings are one block ending at the top of the stack, argv's then
