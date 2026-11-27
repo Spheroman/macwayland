@@ -376,6 +376,29 @@ software path, and draws at 53 through DRI3, the GPU half busy (DXVK's
 HUD: `MACWL_ENV_DXVK_HUD=fps,gpuload`). Still to do: DXVK's timeout while
 it compiles at start, input in headless runs.
 
+Then at about 93 (2026-11-27, title screen, headless, two runs each with
+`MACWL_FRAME_INTERVAL_US=2000` so the compositor's 8 ms pacing doesn't
+cap it: 47.5 and 58.1 before, 98.2 and 88.0 after; `STEAM_BIN` runs a
+copy set aside). The GPU is 45-75% busy; the CPU side is what's slow,
+found with `MACWL_SYSCALL_STATS=1`:
+
+- the headless compositor wrote a 7 MB frame dump at every commit (now
+  twice a second);
+- `clock_gettime`, ~90,000 a second from the main thread, was a system
+  call (~1 µs); a vDSO answers in the guest (~70 ns);
+- a blocking read's first look was `poll` with no timeout, 5.6 µs on an
+  empty macOS pipe, at each of wineserver's ~7,600 round trips a second;
+  FIONREAD, 0.1 µs;
+- a woken thread waited behind every busy thread's 10 ms slice; it goes
+  first now;
+- futex waits spin 50 µs before sleeping, and CPUs run at
+  user-interactive QoS.
+
+Frames vary: the fastest take 6.5 ms (~150 a second), the slowest 35 ms.
+What the slow ones wait on (wineserver round trips take ~28 µs each,
+Venus's submissions) is next. Other games moved less: Balatro 73 -> 78 on
+its menu; Blue Prince's title, on DXVK, ~108 either way at the 8 ms cap.
+
 It used to stop one to four minutes in: the game's main thread and four
 others waited in `read` on their wineserver reply pipes for replies that
 never came, and DXVK's submission waits timed out ("GPU likely hung", then
