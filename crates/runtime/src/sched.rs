@@ -544,6 +544,9 @@ impl<'vm> Cpu<'vm> {
     /// A CPU on this host thread, or why there's none: no vCPU to be had
     /// (Hypervisor.framework allows 64 a process), or no slot left.
     pub fn new(vm: &'vm Vm, sched: &Arc<Sched>) -> Result<Self, crate::Error> {
+        // What a CPU runs is the guest's foreground work: macOS gives a
+        // user-interactive thread its fastest cores and clocks first.
+        unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0) };
         let vcpu = Vcpu::new(vm)?;
         let slot = signal::add_vcpu(vcpu.id()).ok_or_else(|| crate::Error::Unexpected("no vCPU slot left".into()))?;
         THIS_CPU.with(|cpu| cpu.set(Some(slot)));

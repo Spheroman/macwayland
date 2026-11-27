@@ -698,6 +698,13 @@ pub fn finish_wait<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, mu
             t.set_park(super::Park { watch: Vec::new(), deadline: until, futex: Some(w), files: Vec::new() });
             return Err(errno::PARK);
         }
+        // Spin a while first, on a CPU no other task wants: a job system's
+        // waits are often over in microseconds, and a host thread asleep
+        // takes ~10 µs to wake (twice a round trip).
+        if spin(&w, until) {
+            drop(sleeping);
+            continue;
+        }
         t.waker.sleep(until);
         drop(sleeping);
     };
@@ -719,6 +726,34 @@ pub fn finish_wait<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, mu
         }
     };
     result.map(|i| if w.index { i } else { 0 })
+}
+
+/// How long a futex wait spins before it sleeps (MACWL_FUTEX_SPIN_US).
+fn spin_for() -> std::time::Duration {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    std::time::Duration::from_micros(*US.get_or_init(|| std::env::var("MACWL_FUTEX_SPIN_US").ok().and_then(|v| v.parse().ok()).unwrap_or(50)))
+}
+
+/// Spin until `w` is woken (true), or for [`spin_for`], `until` or until
+/// the CPU is wanted for another task (false: sleep or park then).
+fn spin(w: &FutexWait, until: Option<Instant>) -> bool {
+    let spin = spin_for();
+    if spin.is_zero() {
+        return false;
+    }
+    let end = Instant::now() + spin;
+    let end = until.map_or(end, |u| u.min(end));
+    loop {
+        for _ in 0..64 {
+            if w.woken().is_some() {
+                return true;
+            }
+            std::hint::spin_loop();
+        }
+        if Instant::now() >= end || super::signal::must_yield() {
+            return w.woken().is_some();
+        }
+    }
 }
 
 /// A [`Poll`]'s look: Some(index) if the wait is over, the word at that
