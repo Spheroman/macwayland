@@ -395,17 +395,24 @@ found with `MACWL_SYSCALL_STATS=1`:
   user-interactive QoS.
 
 Frames vary: the fastest take 6.5 ms (~150 a second), the slowest 35 ms.
-Runs vary more than builds do: the same build drew 74 to 116 frames a
-second from one run to the next, and the best runs reach 126 on the HUD
-with the GPU 95% busy. The GPU takes ~7.5-8.3 ms a frame either way, so
-it caps the title screen at about 120-130; the slow runs are CPU-bound.
+Then at about 127 (13 runs at 113-137): woken tasks no longer starve
+the rest of the run queue (a thread preempted behind job threads that
+wake each other could wait without end), and the run queue's lock spins
+before it sleeps. The HUD reads up to 135 with DXVK's GPU load at 96%,
+but the GPU itself is ~75% busy (`ioreg`'s Device Utilization): DXVK
+counts the time a submission is in flight, Venus's round trips
+included. About one run in seven is still slow (85-112, the GPU idle
+more); what differs in those is still open.
+
 The main thread is ~77% busy (`MACWL_SYSCALL_STATS=1`): 40% in the game,
-13% in futex waits (on its job threads), 12% waking them (~21,000 wakes a
-second, 5.8 µs each), 6% reading wineserver's replies. No single stall
-of the main thread lasts 12 ms or more once the title screen is up
-(`MACWL_SLOW_MS=12`): slow frames are many small costs, not one wait.
-What makes a run slow is still open. Other games moved less: Balatro 73 -> 78 on
-its menu; Blue Prince's title, on DXVK, ~108 either way at the 8 ms cap.
+13% in futex waits (on its job threads), 12% waking them (~22,000 wakes a
+second; a wake costs 0.8 µs if the woken thread still spins, ~5 µs if it
+sleeps, ~8 µs if it parked), 6% reading wineserver's replies. A system
+call's trip out of the VM and back is ~0.94 µs. No single stall of the
+main thread lasts 12 ms or more once the title screen is up
+(`MACWL_SLOW_MS=12`). Other games: Blue Prince's title on DXVK, 339-378
+-> 391-400 frames a second (uncapped); Balatro holds 82 either way (its
+own cap).
 
 It used to stop one to four minutes in: the game's main thread and four
 others waited in `read` on their wineserver reply pipes for replies that
