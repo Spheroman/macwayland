@@ -314,6 +314,13 @@ impl Sched {
     /// it: the slots to signal, once the lock is let go.
     fn enqueue(&self, s: &mut State, task: Task, start: Start) -> Signals {
         let woken = matches!(start, Start::Retry { .. } | Start::AfterCall { .. });
+        if crate::stats::on() {
+            let nr = match &start {
+                Start::AfterCall { nr, .. } => Some(*nr),
+                _ => None,
+            };
+            crate::stats::queued(task.proc.abi.pid, task.thread.tid, nr);
+        }
         if woken {
             let at = s.woken;
             s.ready.insert(at, (task, start, Instant::now()));

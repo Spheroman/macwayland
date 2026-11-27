@@ -1147,10 +1147,14 @@ fn run_loop<'scope, 'env>(
         vcpu.set_tso(linux_abi::mem_model::tso(thread.tso))?;
         // Time in the guest is the process's user time.
         let since = proc.cpu.entering_guest(slot);
-        let ran = stats::on().then(std::time::Instant::now);
+        let ran = stats::on().then(|| {
+            stats::entering(process.pid, thread.tid);
+            std::time::Instant::now()
+        });
         let exit = vcpu.run();
         if let Some(ran) = ran {
             stats::guest(process.pid, thread.tid, ran.elapsed());
+            stats::leaving(process.pid, thread.tid);
         }
         proc.cpu.left_guest(slot, since);
         let exit = exit?;
@@ -1383,7 +1387,7 @@ fn system_call<'scope, 'env>(
                     Some(Action::Return(r)) => r,
                     _ => 0,
                 };
-                stats::call(process.pid, thread.tid, nr, started.elapsed(), ret == -linux_abi::errno::PARK, ret);
+                stats::call(process.pid, thread.tid, nr, [args[0], args[1]], started.elapsed(), ret == -linux_abi::errno::PARK, ret);
                 if matches!(nr, linux_abi::nr::WRITE | linux_abi::nr::WRITEV | linux_abi::nr::PWRITE64) && ret > 0 {
                     let path = process.fds.get(args[0]).ok().and_then(|f| f.path.clone());
                     stats::wrote(path.as_deref().unwrap_or(b"?"), ret as u64);

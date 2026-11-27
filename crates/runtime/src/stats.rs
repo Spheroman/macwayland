@@ -21,6 +21,8 @@ struct Call {
     parked: u64,
     /// Bytes, for the calls that write.
     bytes: u64,
+    /// Threads woken, for a futex wake.
+    woke: u64,
 }
 
 #[derive(Default)]
@@ -56,15 +58,39 @@ pub fn on() -> bool {
 
 /// A system call made on a CPU took `took`; `parked`: it gave the CPU up
 /// to wait instead.
-pub fn call(pid: i64, tid: i64, nr: u64, took: Duration, parked: bool, ret: i64) {
+pub fn call(pid: i64, tid: i64, nr: u64, args: [u64; 2], took: Duration, parked: bool, ret: i64) {
     use linux_abi::nr::*;
+    called(pid, tid, nr, args[0], parked);
+    // A futex call by operation (its op in the key's high half).
+    let key = if nr == FUTEX { nr | ((args[1] & 0x7f) + 1) << 32 } else { nr };
     let mut t = tally().lock().unwrap_or_else(|e| e.into_inner());
-    let c = t.calls.entry((pid, tid, nr)).or_default();
+    let c = t.calls.entry((pid, tid, key)).or_default();
     c.count += 1;
     c.ns += took.as_nanos() as u64;
     c.parked += parked as u64;
     if matches!(nr, WRITE | WRITEV | PWRITE64) && ret > 0 {
         c.bytes += ret as u64;
+    }
+    if key >> 32 != 0 && ret > 0 {
+        c.woke += ret as u64;
+    }
+}
+
+/// A call's name, a futex call's with its operation.
+fn name(key: u64) -> String {
+    let base = linux_abi::nr::name(key & 0xffff_ffff);
+    match key >> 32 {
+        0 => base.into(),
+        op => match op - 1 {
+            0 => "futex.wait".into(),
+            1 => "futex.wake".into(),
+            3 => "futex.requeue".into(),
+            4 => "futex.cmp_requeue".into(),
+            5 => "futex.wake_op".into(),
+            9 => "futex.wait_bitset".into(),
+            10 => "futex.wake_bitset".into(),
+            op => format!("futex.{op}"),
+        },
     }
 }
 
@@ -110,6 +136,7 @@ fn report() {
     let mut busiest: Vec<_> = threads.into_iter().collect();
     busiest.sort_by_key(|(_, (g, s, _))| std::cmp::Reverse(g + s));
     let pct = |ns: u64| ns as f64 / 1e9 / span * 100.0;
+    watch(&busiest.iter().take(6).map(|(k, _)| *k).collect::<Vec<_>>());
     eprintln!("macwl-run: stats over {span:.1} s (% of the time; calls a second):");
     for ((pid, tid), (g, s, n)) in busiest.iter().take(24) {
         eprintln!("macwl-run: stats pid {pid} tid {tid}: guest {:.1}%, calls {:.1}% ({:.0}/s)", pct(*g), pct(*s), *n as f64 / span);
@@ -121,14 +148,14 @@ fn report() {
         let list: Vec<String> = own
             .iter()
             .take(8)
-            .map(|((_, _, nr), c)| format!("{} {:.0}/s {:.1}%", linux_abi::nr::name(*nr), c.count as f64 / span, pct(c.ns)))
+            .map(|((_, _, nr), c)| format!("{} {:.0}/s {:.1}%", name(*nr), c.count as f64 / span, pct(c.ns)))
             .collect();
         eprintln!("macwl-run: stats pid {pid} tid {tid} calls: {}", list.join(", "));
     }
     let mut writers: Vec<_> = t.calls.iter().filter(|(_, c)| c.bytes > 0).collect();
     writers.sort_by_key(|(_, c)| std::cmp::Reverse(c.bytes));
     for ((pid, tid, nr), c) in writers.iter().take(8) {
-        eprintln!("macwl-run: stats pid {pid} tid {tid} {}: {:.1} MB/s written", linux_abi::nr::name(*nr), c.bytes as f64 / 1e6 / span);
+        eprintln!("macwl-run: stats pid {pid} tid {tid} {}: {:.1} MB/s written", name(*nr), c.bytes as f64 / 1e6 / span);
     }
     let mut files: Vec<_> = t.written.iter().collect();
     files.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
@@ -139,12 +166,140 @@ fn report() {
     calls.sort_by_key(|(_, c)| std::cmp::Reverse(c.ns));
     for ((pid, tid, nr), c) in calls.iter().take(24) {
         eprintln!(
-            "macwl-run: stats pid {pid} tid {tid} {}: {:.0}/s, {:.1}% of the time, {:.1} µs each, {} parked",
-            linux_abi::nr::name(*nr),
+            "macwl-run: stats pid {pid} tid {tid} {}: {:.0}/s, {:.1}% of the time, {:.1} µs each, {} parked{}",
+            name(*nr),
             c.count as f64 / span,
             pct(c.ns),
             c.ns as f64 / c.count.max(1) as f64 / 1e3,
-            c.parked
+            c.parked,
+            if c.woke > 0 { format!(", {:.0}/s woken", c.woke as f64 / span) } else { String::new() }
         );
+    }
+}
+
+/// `MACWL_SLOW_MS=N` (with the stats): the busiest threads' stalls, as
+/// they happen. Each stretch of N ms or more that one of the six busiest
+/// threads (of the last report) spent in the guest, or out of it, is a
+/// line on stderr: out of it, in which call, whether it parked, and how
+/// long it then waited on the run queue. For finding what a slow frame
+/// waited on.
+fn slow() -> Option<Duration> {
+    static SLOW: OnceLock<Option<Duration>> = OnceLock::new();
+    *SLOW.get_or_init(|| {
+        let ms: f64 = std::env::var("MACWL_SLOW_MS").ok()?.parse().ok()?;
+        (ms > 0.0).then(|| Duration::from_secs_f64(ms / 1e3))
+    })
+}
+
+#[derive(Default)]
+struct Track {
+    /// When it last left the guest, and last went in.
+    left: Option<Instant>,
+    entered: Option<Instant>,
+    /// Since it left: the calls it made (the last of them), whether one
+    /// parked, when it went on the run queue, and how many exits.
+    calls: u32,
+    nr: Option<u64>,
+    arg0: u64,
+    parked: bool,
+    queued: Option<Instant>,
+    exits: u32,
+}
+
+fn tracks() -> &'static Mutex<HashMap<(i64, i64), Track>> {
+    static T: OnceLock<Mutex<HashMap<(i64, i64), Track>>> = OnceLock::new();
+    T.get_or_init(Default::default)
+}
+
+fn start() -> Instant {
+    static S: OnceLock<Instant> = OnceLock::new();
+    *S.get_or_init(Instant::now)
+}
+
+/// With `f` on the watched thread's track, if (pid, tid) is watched.
+fn track(pid: i64, tid: i64, f: impl FnOnce(&mut Track, Duration)) {
+    let Some(slow) = slow() else { return };
+    let mut t = tracks().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(tr) = t.get_mut(&(pid, tid)) {
+        f(tr, slow);
+    }
+}
+
+/// The thread is about to run in the guest.
+pub fn entering(pid: i64, tid: i64) {
+    track(pid, tid, |tr, slow| {
+        let now = Instant::now();
+        if let Some(left) = tr.left.take() {
+            let out = now - left;
+            if out >= slow {
+                let what = match tr.nr {
+                    Some(nr) => format!("{}({:#x}){}", linux_abi::nr::name(nr), tr.arg0, if tr.parked { " parked" } else { "" }),
+                    None => "no call".into(),
+                };
+                let queued = tr.queued.map_or(String::new(), |q| format!(", then {:.1} ms on the run queue", (now - q).as_secs_f64() * 1e3));
+                eprintln!(
+                    "macwl-run: slow {:.3} s pid {pid} tid {tid}: {:.1} ms out of the guest: {} calls, last {what}, {} exits{queued}",
+                    (left - start()).as_secs_f64(),
+                    out.as_secs_f64() * 1e3,
+                    tr.calls,
+                    tr.exits
+                );
+            }
+        }
+        *tr = Track { entered: Some(now), ..Default::default() };
+    });
+}
+
+/// The thread is back from the guest.
+pub fn leaving(pid: i64, tid: i64) {
+    track(pid, tid, |tr, slow| {
+        let now = Instant::now();
+        // A stretch in the guest is several runs when exits (faults,
+        // kicks) come between; counted from the first.
+        if tr.left.is_none() {
+            tr.left = Some(now);
+        }
+        tr.exits += 1;
+        if let Some(entered) = tr.entered.take() {
+            let ran = now - entered;
+            if ran >= slow {
+                eprintln!("macwl-run: slow {:.3} s pid {pid} tid {tid}: {:.1} ms in the guest", (entered - start()).as_secs_f64(), ran.as_secs_f64() * 1e3);
+            }
+        }
+    });
+}
+
+/// The thread made call `nr`; `parked`: it gave its CPU up to wait.
+fn called(pid: i64, tid: i64, nr: u64, arg0: u64, parked: bool) {
+    track(pid, tid, |tr, _| {
+        tr.calls += 1;
+        tr.nr = Some(nr);
+        tr.arg0 = arg0;
+        tr.parked |= parked;
+    });
+}
+
+/// The thread went on the run queue (woken, preempted, back from a
+/// worker's call `nr`).
+pub fn queued(pid: i64, tid: i64, nr: Option<u64>) {
+    track(pid, tid, |tr, _| {
+        tr.queued = Some(Instant::now());
+        if let Some(nr) = nr {
+            tr.nr = Some(nr);
+            tr.parked = true;
+        }
+    });
+}
+
+/// Watch these threads from now on.
+fn watch(threads: &[(i64, i64)]) {
+    if slow().is_none() {
+        return;
+    }
+    let _ = start();
+    let mut t = tracks().lock().unwrap_or_else(|e| e.into_inner());
+    t.retain(|k, _| threads.contains(k));
+    for &k in threads {
+        t.entry(k).or_default();
     }
 }
