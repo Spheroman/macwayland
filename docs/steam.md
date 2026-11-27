@@ -414,6 +414,21 @@ main thread lasts 12 ms or more once the title screen is up
 -> 391-400 frames a second (uncapped); Balatro holds 82 either way (its
 own cap).
 
+Past the title (a click and Space through the compositor's `MACWL_TYPE`;
+nothing in the menu is touched), the main menu is a 3D scene, 522 draws
+and 85 render passes a frame: ~97 frames a second (three runs each,
+86-113). It's the GPU path: the GPU itself is ~78% busy, Metal's
+submission queue waits in the kernel ~70% of the time, and the render
+server's ring thread, the one decoding the game's commands, works ~25%
+of it, a third of that opening Metal render encoders (one a render
+pass; each pass on Apple's tile GPU stores its tiles to memory). Fewer
+or lighter passes (DXVK, KosmicKrisp) is what's left there. On the way,
+Wine's request/reply round trips got cheaper: blocking pipe and socket
+reads and epoll waits look for up to 20 µs before they sleep
+(`MACWL_FD_SPIN_US`), as one of the game's threads makes ~15,600
+wineserver round trips a second (pipe round trip 11.4 -> 7.4 µs, with
+wineserver's epoll on one side 12.8 -> 9.7).
+
 It used to stop one to four minutes in: the game's main thread and four
 others waited in `read` on their wineserver reply pipes for replies that
 never came, and DXVK's submission waits timed out ("GPU likely hung", then
