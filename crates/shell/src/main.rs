@@ -411,7 +411,9 @@ impl macwl_compositor::Host for ShellHost {
 
     /// The client under the pointer changed its cursor.
     fn cursor(&mut self, cursor: Cursor) {
+        CURSOR_HIDDEN.store(cursor == Cursor::Hidden, Ordering::Relaxed);
         DispatchQueue::main().exec_async(move || {
+            hold_cursor(want_held());
             let cursor = ns_cursor(&cursor);
             cursor.set();
             CURSOR.with_borrow_mut(|c| *c = Some(cursor));
@@ -421,10 +423,7 @@ impl macwl_compositor::Host for ShellHost {
     /// A client locked the pointer (a game looking around) or let it go.
     fn pointer_lock(&mut self, locked: bool) {
         POINTER_LOCKED.store(locked, Ordering::Relaxed);
-        DispatchQueue::main().exec_async(move || {
-            let active = NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).isActive();
-            hold_cursor(locked && active);
-        });
+        DispatchQueue::main().exec_async(|| hold_cursor(want_held()));
     }
 
     /// A client copied: onto the Mac's clipboard.
@@ -448,8 +447,20 @@ impl macwl_compositor::Host for ShellHost {
     }
 }
 
-/// Whether a client has the pointer locked ([`ShellHost::pointer_lock`]).
+/// Whether a client has the pointer locked ([`ShellHost::pointer_lock`]),
+/// and whether the cursor it asked for is none.
 static POINTER_LOCKED: AtomicBool = AtomicBool::new(false);
+static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether to hold the Mac's cursor: while the shell is in front and a
+/// client locked the pointer, or hid the cursor. Rootful Xwayland never
+/// locks it (its lock on a hidden cursor is rootless only), so a game's
+/// mouse-look hides the cursor and turns by the mouse's motion while the
+/// Mac's cursor ran into the menu bar; it shows again in the game's menus.
+fn want_held() -> bool {
+    let active = NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).isActive();
+    active && (POINTER_LOCKED.load(Ordering::Relaxed) || CURSOR_HIDDEN.load(Ordering::Relaxed))
+}
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -1713,7 +1724,7 @@ fn main() {
     // another app is in front, and is held again on coming back.
     let center = objc2_foundation::NSNotificationCenter::defaultCenter();
     let resigned = RcBlock::new(|_: NonNull<objc2_foundation::NSNotification>| hold_cursor(false));
-    let became = RcBlock::new(|_: NonNull<objc2_foundation::NSNotification>| hold_cursor(POINTER_LOCKED.load(Ordering::Relaxed)));
+    let became = RcBlock::new(|_: NonNull<objc2_foundation::NSNotification>| hold_cursor(want_held()));
     let _observers = unsafe {
         [
             center.addObserverForName_object_queue_usingBlock(Some(objc2_app_kit::NSApplicationDidResignActiveNotification), None, None, &resigned),
