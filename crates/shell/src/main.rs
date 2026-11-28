@@ -1521,6 +1521,14 @@ fn main() {
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
 
     let screen = NSScreen::mainScreen(mtm).expect("no screen");
+    // What a full-screen window gets of the screen, in points: all of it
+    // but the notch's band on MacBooks that have one (safeAreaInsets.top).
+    // The output and the drawable are this size: the whole screen's, the
+    // picture was scaled down into the shorter window, black bars beside it.
+    let area = {
+        let (frame, insets) = (screen.frame().size, screen.safeAreaInsets());
+        objc2_foundation::NSSize { width: frame.width - insets.left - insets.right, height: frame.height - insets.top - insets.bottom }
+    };
 
     let device = MTLCreateSystemDefaultDevice().expect("no Metal device");
 
@@ -1555,8 +1563,8 @@ fn main() {
         }
         let scale = screen.backingScaleFactor();
         let pixels = (
-            (screen.frame().size.width * scale) as i32,
-            (screen.frame().size.height * scale) as i32,
+            (area.width * scale) as i32,
+            (area.height * scale) as i32,
         );
         let refresh_mhz = screen.maximumFramesPerSecond() as i32 * 1000;
         std::thread::spawn(move || {
@@ -1608,8 +1616,8 @@ fn main() {
     let scale = screen.backingScaleFactor();
     layer.setContentsScale(scale);
     layer.setDrawableSize(objc2_foundation::NSSize {
-        width: screen.frame().size.width * scale,
-        height: screen.frame().size.height * scale,
+        width: area.width * scale,
+        height: area.height * scale,
     });
 
     // --- Input: handled the moment AppKit delivers it --------------------------
