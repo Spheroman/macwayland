@@ -301,7 +301,8 @@ fn move_pointer(keys: &macwl_compositor::InputSender, at: &mut Option<(f64, f64)
     for i in 1..=STEPS {
         let t = i as f64 / STEPS as f64;
         let (x, y) = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
-        let _ = keys.send(InputEvent::PointerMotion { x, y, time_ms: START.elapsed().as_millis() as u32 });
+        let (dx, dy) = ((to.0 - from.0) / STEPS as f64, (to.1 - from.1) / STEPS as f64);
+        let _ = keys.send(InputEvent::PointerMotion { x, y, dx, dy, time_ms: START.elapsed().as_millis() as u32 });
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     info!("pointer at {to:?}");

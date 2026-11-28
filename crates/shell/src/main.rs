@@ -418,6 +418,15 @@ impl macwl_compositor::Host for ShellHost {
         });
     }
 
+    /// A client locked the pointer (a game looking around) or let it go.
+    fn pointer_lock(&mut self, locked: bool) {
+        POINTER_LOCKED.store(locked, Ordering::Relaxed);
+        DispatchQueue::main().exec_async(move || {
+            let active = NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).isActive();
+            hold_cursor(locked && active);
+        });
+    }
+
     /// A client copied: onto the Mac's clipboard.
     fn copied(&mut self, text: &str) {
         let text = text.to_string();
@@ -437,6 +446,21 @@ impl macwl_compositor::Host for ShellHost {
         drop(scene);
         request_render();
     }
+}
+
+/// Whether a client has the pointer locked ([`ShellHost::pointer_lock`]).
+static POINTER_LOCKED: AtomicBool = AtomicBool::new(false);
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGAssociateMouseAndMouseCursorPosition(connected: u32) -> i32;
+}
+
+/// Hold the Mac's cursor where it is (the mouse's motion still comes, as
+/// events' deltas) or let it follow the mouse again. While the shell is in
+/// front only: it lets go when another app comes forward.
+fn hold_cursor(hold: bool) {
+    unsafe { CGAssociateMouseAndMouseCursorPosition(u32::from(!hold)) };
 }
 
 thread_local! {
@@ -1417,8 +1441,11 @@ fn forward_mouse(keys: &macwl_compositor::InputSender, event: &NSEvent, ty: NSEv
             let (bounds, drawable) = (view.bounds().size, layer.drawableSize());
             let x = p.x / bounds.width * drawable.width;
             let y = (bounds.height - p.y) / bounds.height * drawable.height;
+            // The mouse's motion, in pixels: it goes on at the screen's
+            // edges and while the cursor is held still (a pointer lock).
+            let (dx, dy) = (event.deltaX() * scale, event.deltaY() * scale);
             CURSOR.with_borrow(|cursor| cursor.as_ref().map(|c| c.set()));
-            let _ = keys.send(InputEvent::PointerMotion { x, y, time_ms });
+            let _ = keys.send(InputEvent::PointerMotion { x, y, dx, dy, time_ms });
         }
         NSEventType::LeftMouseDown
         | NSEventType::RightMouseDown
@@ -1676,6 +1703,17 @@ fn main() {
         if is_key { std::ptr::null_mut() } else { event as *const NSEvent as *mut NSEvent }
     });
     let _monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::Any, &monitor) };
+    // A held cursor (a client's pointer lock) goes back to the mouse while
+    // another app is in front, and is held again on coming back.
+    let center = objc2_foundation::NSNotificationCenter::defaultCenter();
+    let resigned = RcBlock::new(|_: NonNull<objc2_foundation::NSNotification>| hold_cursor(false));
+    let became = RcBlock::new(|_: NonNull<objc2_foundation::NSNotification>| hold_cursor(POINTER_LOCKED.load(Ordering::Relaxed)));
+    let _observers = unsafe {
+        [
+            center.addObserverForName_object_queue_usingBlock(Some(objc2_app_kit::NSApplicationDidResignActiveNotification), None, None, &resigned),
+            center.addObserverForName_object_queue_usingBlock(Some(objc2_app_kit::NSApplicationDidBecomeActiveNotification), None, None, &became),
+        ]
+    };
 
     // --- Auto mode: fake input events at random times ---------------------------
     let auto = auto_samples.map(|samples| {

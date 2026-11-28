@@ -28,7 +28,7 @@ use smithay::{
     input::{
         Seat, SeatHandler, SeatState,
         keyboard::{FilterResult, XkbConfig},
-        pointer::{AxisFrame, ButtonEvent, CursorImageStatus, CursorImageSurfaceData, Focus, MotionEvent},
+        pointer::{AxisFrame, ButtonEvent, CursorImageStatus, CursorImageSurfaceData, Focus, MotionEvent, PointerHandle, RelativeMotionEvent},
     },
     reexports::{
         wayland_protocols::xdg::{decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode, shell::server::xdg_toplevel},
@@ -53,6 +53,8 @@ use smithay::{
     wayland::{
         buffer::BufferHandler,
         cursor_shape::CursorShapeManagerState,
+        pointer_constraints::{PointerConstraint, PointerConstraintsHandler, PointerConstraintsState, with_pointer_constraint},
+        relative_pointer::RelativePointerManagerState,
         seat::CURSOR_IMAGE_ROLE,
         tablet_manager::TabletSeatHandler,
         output::OutputHandler,
@@ -104,8 +106,10 @@ pub enum InputEvent {
     /// A key went down or up: its evdev code ([`keymap::evdev_from_mac`]).
     Key { code: u32, pressed: bool, time_ms: u32 },
     /// The pointer moved to (`x`, `y`) on the screen, in pixels from its top
-    /// left corner.
-    PointerMotion { x: f64, y: f64, time_ms: u32 },
+    /// left corner, by (`dx`, `dy`) pixels of the mouse's motion: which
+    /// goes on at the screen's edges and while the pointer is locked
+    /// ([`Host::pointer_lock`]), where the position doesn't.
+    PointerMotion { x: f64, y: f64, dx: f64, dy: f64, time_ms: u32 },
     /// A button went down or up: its evdev code (`BTN_LEFT`, ...).
     PointerButton { button: u32, pressed: bool, time_ms: u32 },
     /// Scrolling, in screen pixels (positive: down and right, as Wayland has
@@ -240,6 +244,11 @@ pub trait Host: Send {
     fn copied(&mut self, _text: &str) {}
     /// What the pointer should look like now.
     fn cursor(&mut self, _cursor: Cursor) {}
+    /// A client locked the pointer (`zwp_pointer_constraints_v1`: a game
+    /// looking around) or let it go: while locked the pointer stays where
+    /// it is and only the mouse's motion goes on, so a host holds its own
+    /// cursor still.
+    fn pointer_lock(&mut self, _locked: bool) {}
 }
 
 /// A committed buffer a host is reading: dropping this gives it back to the
@@ -328,6 +337,10 @@ struct App {
     data_device_state: DataDeviceState,
     _decoration_state: XdgDecorationState,
     _cursor_shape_state: Option<CursorShapeManagerState>,
+    _relative_pointer_state: RelativePointerManagerState,
+    _pointer_constraints_state: PointerConstraintsState,
+    /// Whether the host was last told the pointer is locked.
+    pointer_locked: bool,
     /// The surface the client under the pointer has as its cursor, if it
     /// gave one (whose next buffers change the cursor).
     cursor_surface: Option<WlSurface>,
@@ -1053,8 +1066,24 @@ impl App {
                     eprintln!("compositor: key sent to client {:.1}", ts.tv_sec as f64 * 1e6 + ts.tv_nsec as f64 / 1e3);
                 }
             }
-            InputEvent::PointerMotion { x, y, time_ms } => {
+            InputEvent::PointerMotion { x, y, dx, dy, time_ms } => {
                 let Some(pointer) = self.seat.get_pointer() else { return };
+                // A client's constraint on the surface under the pointer
+                // holds from the pointer's next move there; a lock keeps it
+                // where it is.
+                let locked = self.activate_constraint(&pointer);
+                if locked != self.pointer_locked {
+                    self.pointer_locked = locked;
+                    self.host.pointer_lock(locked);
+                }
+                if locked {
+                    let scale = self.placed().iter().find(|p| get_parent(&p.surface).is_none()).map_or(1.0, |b| b.mapped.scale as f64);
+                    let delta: Point<f64, Logical> = (dx / scale, dy / scale).into();
+                    let focus = pointer.current_focus().map(|f| (f, Point::from((0.0, 0.0))));
+                    pointer.relative_motion(self, focus, &RelativeMotionEvent { delta, delta_unaccel: delta, utime: time_ms as u64 * 1000 });
+                    pointer.frame(self);
+                    return;
+                }
                 // In the window's surface coordinates, where each surface is
                 // placed: while a button is held, the surface under it keeps
                 // the pointer (Smithay's implicit grab) wherever it goes.
@@ -1074,6 +1103,14 @@ impl App {
                 };
                 let before = pointer.current_focus();
                 pointer.motion(self, focus.clone(), &MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time: time_ms });
+                // The mouse's own motion too (`zwp_relative_pointer_v1`:
+                // Xwayland's raw motion, which a game turns by), in the
+                // window's units.
+                let scale = placed.iter().find(|p| get_parent(&p.surface).is_none()).map_or(1.0, |b| b.mapped.scale as f64);
+                let delta: Point<f64, Logical> = (dx / scale, dy / scale).into();
+                if delta != Point::from((0.0, 0.0)) {
+                    pointer.relative_motion(self, focus.clone(), &RelativeMotionEvent { delta, delta_unaccel: delta, utime: time_ms as u64 * 1000 });
+                }
                 // A menu's grab that has ended (an item chosen) swallows the
                 // motion that finds out, re-entering where the pointer was:
                 // send it again.
@@ -1250,6 +1287,40 @@ delegate_shm!(App);
 smithay::delegate_dmabuf!(App);
 delegate_xdg_shell!(App);
 delegate_cursor_shape!(App);
+smithay::delegate_relative_pointer!(App);
+smithay::delegate_pointer_constraints!(App);
+
+/// A client may lock or confine the pointer to its surface while the
+/// pointer is over it ([`App::activate_constraint`] activates it; Smithay
+/// lifts it when the pointer leaves).
+impl PointerConstraintsHandler for App {
+    fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
+        if pointer.current_focus().as_ref() == Some(surface) {
+            with_pointer_constraint(surface, pointer, |c| {
+                if let Some(c) = c {
+                    c.activate();
+                }
+            });
+        }
+    }
+
+    fn cursor_position_hint(&mut self, _surface: &WlSurface, _pointer: &PointerHandle<Self>, _location: Point<f64, Logical>) {}
+}
+
+impl App {
+    /// Activate the constraint on the surface under the pointer, if it has
+    /// one and it isn't active; whether the pointer is locked there.
+    fn activate_constraint(&mut self, pointer: &PointerHandle<Self>) -> bool {
+        let Some(surface) = pointer.current_focus() else { return false };
+        with_pointer_constraint(&surface, pointer, |c| {
+            let Some(c) = c else { return false };
+            if !c.is_active() {
+                c.activate();
+            }
+            matches!(&*c, PointerConstraint::Locked(_))
+        })
+    }
+}
 
 /// Needed for cursor shapes (which tablet tools can have too; there are
 /// no tablets here).
@@ -1330,6 +1401,9 @@ pub fn run_with(host: Box<dyn Host>, options: Options) -> Result<(), Box<dyn std
         // test aid for that path).
         _cursor_shape_state: (std::env::var("MACWL_CURSOR_SHAPE").as_deref() != Ok("0"))
             .then(|| CursorShapeManagerState::new::<App>(&dh)),
+        _relative_pointer_state: RelativePointerManagerState::new::<App>(&dh),
+        _pointer_constraints_state: PointerConstraintsState::new::<App>(&dh),
+        pointer_locked: false,
         cursor_surface: None,
         cursor: None,
         cursor_shown: None,
