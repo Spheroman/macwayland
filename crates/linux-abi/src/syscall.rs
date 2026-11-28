@@ -9,6 +9,7 @@
 mod block;
 pub(crate) use block::can_block;
 pub use block::wait_woken;
+mod copy;
 mod epoll;
 mod futex;
 mod inotify;
@@ -769,9 +770,7 @@ fn dispatch_call<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &M, 
             Err(e) => Err(e),
         },
         nr::SENDFILE => io::sendfile(p, mem, a0, a1, a2, a3),
-        // "Not between these files": callers (coreutils' cp and cat) copy
-        // with read and write instead, as they must on older kernels.
-        nr::COPY_FILE_RANGE => Err(errno::EXDEV),
+        nr::COPY_FILE_RANGE => copy::copy_file_range(p, mem, a0, a1, a2, a3, a4, a5),
         nr::FTRUNCATE => io::ftruncate(p, a0, a1),
         nr::FALLOCATE => io::fallocate(p, a0, a1, a2, a3),
         nr::FSYNC | nr::FDATASYNC => io::fsync(p, a0),

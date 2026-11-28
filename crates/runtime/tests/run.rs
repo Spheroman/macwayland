@@ -278,6 +278,43 @@ fn guest_filesystem() {
     assert_eq!(exit, Exit::Code(0));
 }
 
+/// Bytes this process has written to disk (the kernel's count; writeback of
+/// mapped files isn't charged to it, but `write` and `fsync` are).
+fn disk_written() -> u64 {
+    let mut ri: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+    let r = unsafe { libc::proc_pid_rusage(std::process::id() as i32, libc::RUSAGE_INFO_V2, (&mut ri as *mut libc::rusage_info_v2).cast()) };
+    assert_eq!(r, 0);
+    ri.ri_diskio_byteswritten
+}
+
+/// A whole file copied with `copy_file_range` into a new one, as Proton
+/// copies its DLLs into a prefix at each launch, is an APFS clone: the copy
+/// (fsynced) writes next to nothing, where writing the source took all of it.
+#[test]
+#[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
+fn whole_file_copy_is_a_clone() {
+    use std::io::Write;
+    const LEN: usize = 8 << 20;
+    let dir = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(dir.path()).unwrap();
+    let (src, dst) = (dir.join("d3d11.dll"), dir.join("pfx-d3d11.dll"));
+    let before = disk_written();
+    let mut f = std::fs::File::create(&src).unwrap();
+    f.write_all(&(0..LEN).map(|i| (i * 31 % 253) as u8).collect::<Vec<_>>()).unwrap();
+    f.sync_all().unwrap();
+    drop(f);
+    let made = disk_written() - before;
+
+    let before = disk_written();
+    let (exit, out) = run_with(&guest("copyrange"), &[b"copyrange", src.as_os_str().as_encoded_bytes(), dst.as_os_str().as_encoded_bytes()], Process::new("/"));
+    let copied = disk_written() - before;
+    assert_eq!(String::from_utf8_lossy(&out), format!("copyrange ok, {LEN} bytes in 1 calls\n"));
+    assert_eq!(exit, Exit::Code(0));
+    println!("disk writes: making the source {} KiB, copying it {} KiB", made >> 10, copied >> 10);
+    assert!(made >= LEN as u64, "the counter sees writes: {made}");
+    assert!(copied < LEN as u64 / 8, "{copied} bytes written for the copy");
+}
+
 /// The Wayland data path under the hypervisor: the guest sends a memfd over a
 /// host Unix socket; the host maps it, sees the guest's frame, and writes into
 /// the same memory, which the guest then sees.

@@ -459,6 +459,31 @@ to 1 MiB. That is tier0's allocator reserving address space below 2 GiB
 on failure; the low 2 GiB can't hold it, as on Windows, and it falls back
 to an allocation anywhere, which succeeds.
 
+Disk writes at each launch (the SSD's wear): once the headless
+compositor's frame dumps were gone, a launch wrote ~0.28 GB, about half
+of it Proton copying DLLs into the prefix: DXVK's and vkd3d's (`d3d11`,
+`dxgi`, `d3d9`, `d3d12core`... in `system32` and `syswow64`, ~63 MB) and
+`steamclient.dll`/`steamclient64.dll` (~49 MB), every launch.
+Proton's `copyfile_reflink` opens the destination with O_TRUNC and calls
+`copy_file_range` for the source's size, which on btrfs is a reflink that
+writes nothing; macwl answered EXDEV, so it fell back to
+`shutil.copyfile` and wrote every byte. `copy_file_range` is a real copy
+now (`crates/linux-abi/src/syscall/copy.rs`: Linux's checks and errors,
+offsets or file positions), and a whole regular file copied into an empty
+one is an APFS clone: `fclonefileat` of the source next to the
+destination, `renamex_np(RENAME_SWAP)` into its name, and the guest fd's
+host fd moved onto the clone with `dup2`; the destination keeps its mode,
+flags and access time. Only when nothing else has that open file (a dup,
+a fork's child, another thread in a call) and the file has one link;
+otherwise, or off APFS, it copies. Open file descriptions of the
+destination outside the process (an fd passed over a socket, another
+`open` of the path) would keep the old empty file, as would POSIX locks
+on it: a reflink keeps the inode, a swap can't. Tests
+`copy_file_range_copies_and_clones` (linux-abi) and
+`whole_file_copy_is_a_clone` (guest/copyrange.c, Proton's loop and an
+fsync): 8 MiB copied for 4 KiB of the process's disk writes
+(`proc_pid_rusage`), where writing the source took 8 MiB.
+
 ## FEX
 
 Valve's FEX (the one Steam installs, `steamapps/common/FEX-Emu`) runs x86-64

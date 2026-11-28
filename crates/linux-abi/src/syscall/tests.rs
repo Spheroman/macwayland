@@ -1352,6 +1352,91 @@ fn sendfile_copies_and_advances() {
 }
 
 #[test]
+fn copy_file_range_copies_and_clones() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    const O_WRONLY: u64 = 1;
+    const O_TRUNC: u64 = 0o1000;
+    const O_APPEND: u64 = 0o2000;
+    let mut t = T::new();
+    let data: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    std::fs::write(t.root().join("src"), &data).unwrap();
+    std::fs::set_permissions(t.root().join("src"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    let src = t.open("/src", O_RDONLY);
+
+    // A whole file into a new one (Proton's copies): a clone, put in the
+    // destination's place, its fd and position following.
+    let dst = t.open("/dst", O_WRONLY | O_CREAT | O_TRUNC);
+    let before = std::fs::metadata(t.root().join("dst")).unwrap();
+    assert_eq!(t.ok(nr::COPY_FILE_RANGE, &[src, 0, dst, 0, data.len() as u64, 0]), data.len() as u64);
+    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[src, 0, dst, 0, 1 << 20, 0]), 0, "at the source's end");
+    assert_eq!(t.ok(nr::LSEEK, &[src, 0, 1]), data.len() as u64);
+    assert_eq!(t.ok(nr::LSEEK, &[dst, 0, 1]), data.len() as u64);
+    let after = std::fs::metadata(t.root().join("dst")).unwrap();
+    assert_ne!(after.ino(), before.ino(), "cloned");
+    assert_eq!(after.mode() & 0o7777, before.mode() & 0o7777, "the destination's mode, not the source's");
+    t.write_str(dst, "tail");
+    let mut want = data.clone();
+    want.extend(b"tail");
+    assert_eq!(std::fs::read(t.root().join("dst")).unwrap(), want);
+    assert_eq!(std::fs::read(t.root().join("src")).unwrap(), data, "the source untouched");
+    let left: Vec<_> = std::fs::read_dir(t.root()).unwrap().map(|e| e.unwrap().file_name()).filter(|n| n.to_string_lossy().starts_with(".macwl")).collect();
+    assert!(left.is_empty(), "{left:?}");
+
+    // Explicit offsets: they advance; the file positions don't move.
+    let part = t.open("/part", O_RDWR | O_CREAT);
+    let (oi, oo) = (t.put(&1000i64.to_le_bytes()), t.put(&5i64.to_le_bytes()));
+    assert_eq!(t.ok(nr::COPY_FILE_RANGE, &[src, oi, part, oo, 100, 0]), 100);
+    assert_eq!((u64_at(&t, oi), u64_at(&t, oo)), (1100, 105));
+    assert_eq!(t.ok(nr::LSEEK, &[part, 0, 1]), 0);
+    let got = std::fs::read(t.root().join("part")).unwrap();
+    assert_eq!((&got[..5], &got[5..]), (&[0u8; 5][..], &data[1000..1100]));
+    // Short at the source's end, from the file position.
+    t.ok(nr::LSEEK, &[src, data.len() as u64 - 10, 0]);
+    assert_eq!(t.ok(nr::COPY_FILE_RANGE, &[src, 0, part, oo, 1000, 0]), 10);
+    assert_eq!(t.ok(nr::LSEEK, &[src, 0, 1]), data.len() as u64);
+
+    // A shared open file is copied into, not swapped: the other fd would
+    // keep the empty file.
+    let shared = t.open("/shared", O_RDWR | O_CREAT);
+    let other = t.ok(nr::DUP, &[shared]);
+    let ino = std::fs::metadata(t.root().join("shared")).unwrap().ino();
+    let at0 = t.put(&0i64.to_le_bytes());
+    assert_eq!(t.ok(nr::COPY_FILE_RANGE, &[src, at0, shared, 0, data.len() as u64, 0]), data.len() as u64);
+    assert_eq!(std::fs::metadata(t.root().join("shared")).unwrap().ino(), ino);
+    assert_eq!(t.ok(nr::LSEEK, &[other, 0, 1]), data.len() as u64);
+    assert_eq!(std::fs::read(t.root().join("shared")).unwrap(), data);
+
+    // Linux's refusals.
+    let z = t.put(&0i64.to_le_bytes());
+    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[src, z, part, 0, 10, 1]), -errno::EINVAL, "flags");
+    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[src, z, part, z, 0, 1 << 32]), 0, "flags: an unsigned int");
+    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[99, 0, part, 0, 10, 0]), -errno::EBADF);
+    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[part, z, src, 0, 10, 0]), -errno::EBADF, "into a read-only fd");
+    let wo = t.open("/wo", O_WRONLY | O_CREAT);
+    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[wo, z, part, 0, 10, 0]), -errno::EBADF, "from a write-only fd");
+    let app = t.open("/app", O_WRONLY | O_CREAT | O_APPEND);
+    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[src, z, app, 0, 10, 0]), -errno::EBADF, "into an O_APPEND fd");
+    let dir = t.open("/", O_RDONLY | O_DIRECTORY);
+    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[dir, 0, part, 0, 10, 0]), -errno::EISDIR);
+    let pipe = t.buf(8);
+    t.ok(nr::PIPE2, &[pipe, 0]);
+    let wr = t.u32_at(pipe + 4) as u64;
+    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[src, z, wr, 0, 10, 0]), -errno::EINVAL, "into a pipe");
+    let neg = t.put(&(-1i64).to_le_bytes());
+    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[src, neg, part, 0, 10, 0]), -errno::EINVAL);
+    let (o1, o2) = (t.put(&0i64.to_le_bytes()), t.put(&50i64.to_le_bytes()));
+    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[part, o1, part, o2, 100, 0]), -errno::EINVAL, "overlapping, in one file");
+    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[src, z, part, neg, u64::MAX, 0]), -errno::EINVAL);
+    let ten = t.put(&10i64.to_le_bytes());
+    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[src, ten, part, z, u64::MAX, 0]), -errno::EOVERFLOW, "an end past 2^64");
+    let name = t.s("m");
+    let memfd = t.ok(nr::MEMFD_CREATE, &[name, 0]);
+    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[src, z, memfd, 0, 10, 0]), -errno::EXDEV, "memory files: another filesystem");
+    let past = t.put(&(data.len() as i64 + 5).to_le_bytes());
+    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[src, past, part, 0, 10, 0]), 0, "past the end");
+}
+
+#[test]
 fn terminal_ioctls_on_a_non_terminal() {
     let mut t = T::new();
     let fd = t.open("/", O_RDONLY | O_DIRECTORY);
@@ -1693,7 +1778,6 @@ fn record_locks_and_copy_fallbacks() {
 
     // Callers copy with read and write when these say no.
     assert_eq!(t.call(nr::IOCTL, &[fd, 0x4004_9409, 3]), -errno::EOPNOTSUPP, "FICLONE");
-    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[3, 0, fd, 0, 10, 0]), -errno::EXDEV);
     assert_eq!(t.call(nr::PRCTL, &[35, 0, 0]), -errno::EPERM, "PR_SET_MM");
 }
 
