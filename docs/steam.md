@@ -90,7 +90,14 @@ copy patched to the screen's refresh (`xwayland-hz.py`), 119.98 Hz here.
 A game's mouse-look: the compositor has `zwp_relative_pointer_v1` and
 `zwp_pointer_constraints_v1`, and the shell holds the Mac's cursor still
 while a client has the pointer locked. A game's exclusive full screen
-(a mode switch through Wine's XRandR) still hangs it: borderless only. Steam's UI is scaled to match
+(a mode switch through Wine's XRandR) still hangs it: borderless only.
+For games, `STEAM_SCREEN=1920x1200` makes the X screen that size,
+stretched over the display (`-fullscreen -geometry`, through the
+compositor's viewport): a borderless game at that size fills the display
+and reaches it without a copy into a bigger X screen (Deadlock's menu,
+headless at 3600x2262: p99 23 -> 16.5 ms, 1% low 42 -> 55 fps, 624 -> 38
+frames a minute over 16.7 ms). Steam's UI is drawn at that size then,
+and looks softer. Steam's UI is scaled to match
 by `Xft.dpi` (192: Chromium and GTK read it; Steam's own
 `STEAM_FORCE_DESKTOPUI_SCALING` isn't in this build), and the output says a
 physical size of 96 dpi per point for X clients that scale by RandR. GLX: the
