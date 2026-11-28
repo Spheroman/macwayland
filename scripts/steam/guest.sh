@@ -41,8 +41,11 @@ fi
 # scale 2: without -hidpi it drew in points, at half the size), and the
 # UI is scaled up to match: Chromium (Steam's web helper) and GTK take
 # their scale from Xft.dpi.
-for _ in $(seq 300); do [ -e /tmp/.X11-unix/X$X ] && break; sleep 0.1; done
 export DISPLAY=:$X
+# Until the server answers, not until its socket's file is there: a killed
+# run leaves the file, and then the window manager and xrdb below found no
+# server (no window manager: no keyboard focus for a game's window).
+for _ in $(seq 300); do LD_LIBRARY_PATH= "$XRDB" -query > /dev/null 2>&1 && break; sleep 0.1; done
 # Cursors at the UI's scale too: a theme, 24 points.
 export XCURSOR_SIZE=$((24 * ${STEAM_SCALE:-1}))
 if [ -n "${CURSORS:-}" ]; then
