@@ -27,7 +27,7 @@ py() { python3 -I "$here/steamroot.py" "$@"; }
 (cd "$here/../.." && cargo build -q -p macwl-runtime && scripts/sign-hv.sh target/debug/macwl-run >/dev/null 2>&1)
 
 # From nixpkgs (aarch64-linux, from the binary cache): Xwayland, Mesa, xrdb,
-# matchbox (a window manager that keeps windows full screen), a cursor theme,
+# openbox (a window manager), a cursor theme,
 # and Python for Valve's FEX compatibility layer (a Python script, which
 # on other systems runs with the host's).
 root() {
@@ -43,7 +43,7 @@ root() {
 xwayland=$(root xwayland aarch64-linux.xwayland)
 mesa=$(root mesa aarch64-linux.mesa.out)
 xrdb=$(root xrdb aarch64-linux.xorg.xrdb)
-matchbox=$(root matchbox aarch64-linux.matchbox)
+openbox=$(root openbox aarch64-linux.openbox)
 cursors=$(root cursors aarch64-linux.vanilla-dmz)
 python=$(root python3 aarch64-linux.python3)
 glibc_bin=$(root glibc aarch64-linux.glibc.bin)
@@ -223,8 +223,9 @@ fi
 
 {
     echo '#!/bin/bash'
-    echo "XW=$xwayland/bin/Xwayland XW_MESA=$mesa XRDB=$xrdb/bin/xrdb WM=$matchbox/bin/matchbox-window-manager CURSORS=$cursors/share/icons"
+    echo "XW=$xwayland/bin/Xwayland XW_MESA=$mesa XRDB=$xrdb/bin/xrdb WM=$openbox/bin/.openbox-wrapped CURSORS=$cursors/share/icons"
     tail -n +2 "$here/guest.sh"
 } > "$S/home/bin/steam-guest.sh"
 chmod +x "$S/home/bin/steam-guest.sh"
+cp "$here/openbox.xml" "$S/home/bin/openbox.xml"
 echo "Steam is set up in $S; scripts/steam/run.sh starts it."

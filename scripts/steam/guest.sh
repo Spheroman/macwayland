@@ -5,7 +5,8 @@
 #
 #   XW, XW_MESA, XRDB    Xwayland, the Mesa it draws GLX with, xrdb (nixpkgs')
 #   WM                   a window manager for the X display (nixpkgs'
-#                        matchbox): it keeps each window full screen
+#                        openbox's binary, not its script, which needs
+#                        nixpkgs' bash; openbox.xml next to this script)
 #   STEAM_NO_WM=1        none: windows keep the size they ask for
 #   CURSORS              cursor themes (nixpkgs' vanilla-dmz): without one,
 #                        X's own cursors, 16 pixels in a 2x screen's pixels
@@ -54,9 +55,12 @@ fi
 printf 'Xft.dpi: %s\nXcursor.size: %s\nXcursor.theme: Vanilla-DMZ\n' "$((96 * ${STEAM_SCALE:-1}))" "$XCURSOR_SIZE" | LD_LIBRARY_PATH= "$XRDB" -nocpp -merge
 # A window manager: without one, nothing gives Steam's window (or its
 # maximize button) the screen, and the rest of the display stays black.
-# matchbox keeps each application window full screen, without a title bar.
+# openbox (openbox.xml): a window fills the screen unless it's a dialog,
+# a new one takes the focus, a game gets full screen when it asks, Alt-Tab
+# goes between windows.
 if [ -n "${WM:-}" ] && [ -z "${STEAM_NO_WM:-}" ]; then
-    LD_LIBRARY_PATH= "$WM" -use_titlebar no > "/tmp/wm-$$.log" 2>&1 &
+    LD_LIBRARY_PATH= XDG_DATA_DIRS=$(dirname "$WM")/../share \
+        "$WM" --config-file "$(dirname "$0")/openbox.xml" > "/tmp/wm-$$.log" 2>&1 &
 fi
 
 STEAMROOT=$HOME/.local/share/Steam
