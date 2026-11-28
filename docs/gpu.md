@@ -1129,8 +1129,8 @@ and KosmicKrisp honours it by emitting Metal's `precise::` functions
 `cos`, `floor`...: ~1,600 calls in the 21 compute shaders of a frame)
 and a compare-and-select around each min and max to keep the sign of
 zero. D3D asks for neither. With `MESA_KK_D3D_FLOAT=1`
-(`gpu/kosmickrisp-macwl/0004`, set by `gpu/build.sh`'s environment;
-`=0` turns it off) min and max lose the select and those functions use
+(`gpu/kosmickrisp-macwl/0004`; `scripts/steam/run.sh` sets it, as it suits
+D3D only, not every client of the render server; `=0` turns it off) min and max lose the select and those functions use
 Metal's default versions; NaN and infinity still behave as the float
 controls say (comparisons stay `math_mode(safe)`, the rest `relaxed`).
 GPU time per encoder (two sessions before, one with the patch, two with

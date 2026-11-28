@@ -33,6 +33,9 @@ cargo build -q --release -p $compositor
 if [ -n "${STEAM_GPU:-}" ]; then
     gpu_env=$(gpu/build.sh)
     eval "$gpu_env"
+    # D3D's float rules in shaders (KosmicKrisp, gpu/kosmickrisp-macwl/0004):
+    # right for Proton's D3D games, not for every GPU client, so here only.
+    export MESA_KK_D3D_FLOAT=${MESA_KK_D3D_FLOAT-1}
     # A KosmicKrisp of your own (its ICD's JSON), to try a change to it
     # without a Nix build.
     [ -n "${STEAM_VK_ICD:-}" ] && export VK_ICD_FILENAMES=$STEAM_VK_ICD
