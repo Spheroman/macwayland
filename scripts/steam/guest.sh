@@ -4,6 +4,11 @@
 # $HOME/bin by scripts/steam/setup.sh; scripts/steam/run.sh starts it.
 #
 #   XW, XW_MESA, XRDB    Xwayland, the Mesa it draws GLX with, xrdb (nixpkgs')
+#   WM                   a window manager for the X display (nixpkgs'
+#                        matchbox): it keeps each window full screen
+#   STEAM_NO_WM=1        none: windows keep the size they ask for
+#   CURSORS              cursor themes (nixpkgs' vanilla-dmz): without one,
+#                        X's own cursors, 16 pixels in a 2x screen's pixels
 #   XWAYLAND_GEOMETRY    "-geometry WxH" (default: full screen, in the
 #                        screen's pixels: -hidpi)
 #   STEAM_SCALE          the UI's scale (default 1; run.sh gives the
@@ -38,7 +43,18 @@ fi
 # their scale from Xft.dpi.
 for _ in $(seq 300); do [ -e /tmp/.X11-unix/X$X ] && break; sleep 0.1; done
 export DISPLAY=:$X
-echo "Xft.dpi: $((96 * ${STEAM_SCALE:-1}))" | LD_LIBRARY_PATH= "$XRDB" -nocpp -merge
+# Cursors at the UI's scale too: a theme, 24 points.
+export XCURSOR_SIZE=$((24 * ${STEAM_SCALE:-1}))
+if [ -n "${CURSORS:-}" ]; then
+    export XCURSOR_PATH=$CURSORS XCURSOR_THEME=Vanilla-DMZ
+fi
+printf 'Xft.dpi: %s\nXcursor.size: %s\nXcursor.theme: Vanilla-DMZ\n' "$((96 * ${STEAM_SCALE:-1}))" "$XCURSOR_SIZE" | LD_LIBRARY_PATH= "$XRDB" -nocpp -merge
+# A window manager: without one, nothing gives Steam's window (or its
+# maximize button) the screen, and the rest of the display stays black.
+# matchbox keeps each application window full screen, without a title bar.
+if [ -n "${WM:-}" ] && [ -z "${STEAM_NO_WM:-}" ]; then
+    LD_LIBRARY_PATH= "$WM" -use_titlebar no > "/tmp/wm-$$.log" 2>&1 &
+fi
 
 STEAMROOT=$HOME/.local/share/Steam
 # GL: nixpkgs' Mesa, set up in the root by setup.sh (glvnd's vendor
