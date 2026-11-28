@@ -484,6 +484,38 @@ on it: a reflink keeps the inode, a swap can't. Tests
 fsync): 8 MiB copied for 4 KiB of the process's disk writes
 (`proc_pid_rusage`), where writing the source took 8 MiB.
 
+#### Startup time
+
+From `run.sh` to Deadlock's title screen (2026-11-28, headless, Steam's
+`logs/console_log.txt` and `shader_log.txt`, the Proton log, and the
+compositor's commits), warm and with Steam's shader cache invalidated:
+
+| | warm | cache invalidated |
+|---|---|---|
+| Steam up, `LaunchApp` | 6 s | 5 s |
+| `CheckShaderDepotManifest` (network) | 10 s | 0 s |
+| `ProcessingInstallScript`: a whole Proton container for `iscriptevaluator.exe` | 9 s | 10 s |
+| `ProcessingShaderCache`: `fossilize_replay` of the 1.8 GB `.foz` | 0 | 35 s |
+| game process to DXVK's swapchain | 14 s | 22 s |
+| swapchain to title (the game loading; few frames) | ~35 s | ~45 s |
+| title | ~80 s | ~120 s |
+
+- Steam invalidates the cache ("Current buckets changed! Pruning old
+  entries", then a replay for every installed game at the next launch)
+  when the set of local driver buckets changes: a new Mesa build (the
+  `venus / L7:` hash), or the GL bucket, `llvmpipe / L7:`, appearing or
+  not. With the web helper on llvmpipe it's there; with `STEAM_UI_GPU=1`
+  it isn't, so switching between the two costs a replay each time.
+- pressure-vessel copies the runtime for each container (two a launch:
+  the install script's and the game's) by applying `usr-mtree.txt.gz`,
+  7,800 entries: ~4 s, most of it APFS itself. A `linkat` is ~200 µs
+  natively too (a C loop on the same volume), and an
+  open/`fchmod`/`futimens`/close ~105 µs; it writes no data (hard links).
+- While the game loads, the guest is mostly idle (all threads' guest time
+  under 20% of a CPU, `MACWL_SYSCALL_STATS=1`), and the host's vCPU threads
+  run the guest ~0.8 cores' worth (`sample`), with some contention on
+  one futex bucket's lock (~0.2 cores waiting) from the game's job threads.
+
 ## FEX
 
 Valve's FEX (the one Steam installs, `steamapps/common/FEX-Emu`) runs x86-64
