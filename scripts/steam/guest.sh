@@ -10,8 +10,11 @@
 #   STEAM_NO_WM=1        none: windows keep the size they ask for
 #   CURSORS              cursor themes (nixpkgs' vanilla-dmz): without one,
 #                        X's own cursors, 16 pixels in a 2x screen's pixels
-#   XWAYLAND_GEOMETRY    "-geometry WxH" (default: full screen, in the
-#                        screen's pixels: -hidpi)
+#   XWAYLAND_GEOMETRY    "-geometry WxH" (default: -hidpi, the window's
+#                        size in the screen's pixels: the screen, as the
+#                        compositor fills it; not -fullscreen, which with
+#                        wp_viewporter keeps the X screen at its -geometry,
+#                        640x480 without one, and scales it to the output)
 #   STEAM_SCALE          the UI's scale (default 1; run.sh gives the
 #                        shell's), as Xft.dpi = 96 x scale
 #   STEAM_DIRECT=1       run steamrtarm64/steam itself, not steam.sh
@@ -29,14 +32,16 @@ rm -f /tmp/.X$X-lock
 # glamor; GLX then comes from Mesa's software driver, which needs
 # LIBGL_DRIVERS_PATH. With glamor, its EGL and GBM are nixpkgs' Mesa's,
 # Zink on Venus (what NixOS's /run/opengl-driver would give it).
+# Its modes at the screen's refresh (run.sh's patched copy), if there's one.
+[ -n "${XW_HZ:-}" ] && XW=$XW_HZ
 if [ -n "${XW_GLAMOR:-}" ]; then
     LD_LIBRARY_PATH= LIBGL_DRIVERS_PATH=$XW_MESA/lib/dri MESA_LOADER_DRIVER_OVERRIDE=zink \
         __EGL_VENDOR_LIBRARY_FILENAMES=$XW_MESA/share/glvnd/egl_vendor.d/50_mesa.json GBM_BACKENDS_PATH=$XW_MESA/lib/gbm \
         VK_ICD_FILENAMES=$XW_MESA/share/vulkan/icd.d/virtio_icd.aarch64.json \
-        "$XW" :$X ${XWAYLAND_GEOMETRY:--fullscreen -hidpi} -noreset > "/tmp/xwayland-$$.log" 2>&1 &
+        "$XW" :$X ${XWAYLAND_GEOMETRY:--hidpi} -noreset > "/tmp/xwayland-$$.log" 2>&1 &
 else
     LD_LIBRARY_PATH= LIBGL_DRIVERS_PATH=$XW_MESA/lib/dri MESA_LOADER_DRIVER_OVERRIDE= \
-        "$XW" :$X -shm ${XWAYLAND_GEOMETRY:--fullscreen -hidpi} -noreset > "/tmp/xwayland-$$.log" 2>&1 &
+        "$XW" :$X -shm ${XWAYLAND_GEOMETRY:--hidpi} -noreset > "/tmp/xwayland-$$.log" 2>&1 &
 fi
 # Full screen, Xwayland draws in the screen's pixels (a Retina screen's
 # scale 2: without -hidpi it drew in points, at half the size), and the

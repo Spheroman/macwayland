@@ -65,9 +65,23 @@ export XDG_RUNTIME_DIR=$dir WAYLAND_DISPLAY=wayland-mac HOME=$S/home
 export MACWL_ENV_LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu:/usr/lib
 # The shell's scale (2 on a Retina screen; STEAM_SCALE to say otherwise).
 if [ -n "${STEAM_HEADLESS:-}" ]; then
-    export MACWL_ENV_XWAYLAND_GEOMETRY="-geometry 1920x1200"
+    # (STEAM_XWAYLAND_GEOMETRY=-fullscreen: as on screen, a game's mode scaled
+    # to the screen by a viewport.)
+    export MACWL_ENV_XWAYLAND_GEOMETRY="${STEAM_XWAYLAND_GEOMETRY:--geometry 1920x1200}"
 else
     export MACWL_ENV_STEAM_SCALE=${STEAM_SCALE:-2}
+    # Rootful Xwayland's display modes at the screen's refresh, not its
+    # fixed 60 Hz, where games cap their frame rate: a copy of it patched
+    # (xwayland-hz.py), made once for each Xwayland and refresh.
+    hz=$(osascript -l JavaScript -e 'ObjC.import("AppKit"); $.NSScreen.mainScreen.maximumFramesPerSecond' 2>/dev/null || echo 60)
+    xw=$(sed -n '2s/^XW=\([^ ]*\) .*/\1/p' "$S/home/bin/steam-guest.sh")
+    if [ "${hz:-60}" != 60 ] && [ -x "$xw" ]; then
+        patched="$S/home/bin/Xwayland-$(basename "$(dirname "$(dirname "$xw")")" | cut -c1-12)-${hz}hz"
+        # (macOS's own Python: a version manager's python3 may not run here.)
+        [ -x "$patched" ] || { /usr/bin/python3 -I "$here/xwayland-hz.py" "$xw" "$hz" "$patched" && chmod +x "$patched"; } \
+            || { rm -f "$patched"; echo "Xwayland's modes stay at 60 Hz" >&2; }
+        [ -x "$patched" ] && export MACWL_ENV_XW_HZ=$patched
+    fi
 fi
 cd "$S/home"
 "$run_bin" --root "$S/root" /bin/bash "$S/home/bin/steam-guest.sh" "$@" > "$dir/steam.out" 2> "$dir/steam.err" &
