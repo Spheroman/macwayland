@@ -12,7 +12,9 @@
 # client presents through DRI3), STEAM_RELEASE=1 a release macwl-run (a debug
 # one is several times slower in system-call-heavy code, as games are).
 # STEAM_BIN=PATH runs that macwl-run (signed) instead of building one: a
-# copy set aside for comparisons while the tree changes.
+# copy set aside for comparisons while the tree changes. STEAM_VK_ICD=JSON
+# gives the render server that Vulkan ICD instead of gpu/build.sh's
+# KosmicKrisp (a build of your own, docs/gpu.md).
 # Run it under `caffeinate -d` when unattended (docs/steam.md).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -31,6 +33,9 @@ cargo build -q --release -p $compositor
 if [ -n "${STEAM_GPU:-}" ]; then
     gpu_env=$(gpu/build.sh)
     eval "$gpu_env"
+    # A KosmicKrisp of your own (its ICD's JSON), to try a change to it
+    # without a Nix build.
+    [ -n "${STEAM_VK_ICD:-}" ] && export VK_ICD_FILENAMES=$STEAM_VK_ICD
     # Xwayland on the GPU too (glamor): DRI3 for Vulkan's X11 presents.
     export MACWL_ENV_XW_GLAMOR=${MACWL_ENV_XW_GLAMOR-1}
 fi
