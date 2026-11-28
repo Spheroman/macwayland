@@ -982,6 +982,24 @@ allocations without `GBM_BO_USE_LINEAR` still make images that can't be
 exported (Zink needs modifiers for that), and dumb buffers
 (`GBM_BO_USE_WRITE`) fail as on any render node.
 
+Two more, found with Steam's web helper on Zink (docs/steam.md, "Steam's
+UI on the GPU"), where Mesa's GLX on DRI3 shares Xwayland's buffers:
+
+- **A render node sent over a socket** (DRI3Open's answer) arrived as
+  `/dev/null`, the host fd a render node's entry stands on; its state is
+  the entry's kind, which a host fd can't carry. It goes as a marker now,
+  a socket with an `SO_SNDLOWAT` Linux programs can't set, and arrives as
+  the same node (the same open file, as on Linux), held until received by
+  the message's receipt (`syscall/net.rs`, `render_nodes`).
+- **PRIME imports found the wrong blob**: by the fd's device and inode,
+  which macOS gives as 0 for every POSIX shm object, so each import was
+  the blob exported last. Now by the shm object's name, as the compositor
+  and virglrenderer already know buffers (`drm/fences.rs`, `buffer_key`).
+
+`gpu/gbmshare.c` now sends two buffers and a render node: the child
+makes its GBM device on the node it receives and reads each buffer's own
+pattern.
+
 Found on the way, not about the GPU:
 
 - **`about:support` never loaded** with audio on: its media section asks

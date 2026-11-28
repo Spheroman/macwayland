@@ -21,6 +21,9 @@
 #   XW_GLAMOR=1          Xwayland with glamor, on the GPU (Zink on Venus:
 #                        run.sh's STEAM_GPU=1), and so DRI3 for Vulkan's
 #                        X11 presents
+#   STEAM_UI_GPU=1       with XW_GLAMOR, Steam's own GL on the GPU too (Zink
+#                        on Venus): its web helper's UI (run.sh's
+#                        STEAM_UI_GPU=1); else llvmpipe
 # XDISPLAY: the display number (default 5; another for a second session).
 X=${XDISPLAY:-5}
 rm -f /tmp/.X$X-lock
@@ -63,8 +66,15 @@ STEAMROOT=$HOME/.local/share/Steam
 # before the runtime's, as its RUNPATH ($ORIGIN) made them when the
 # runtime's ld.so.cache was in use (glibc 2.44 has none).
 export LD_LIBRARY_PATH=/usr/lib/macwl-mesa:$STEAMROOT/steamrtarm64:/usr/lib/aarch64-linux-gnu:/usr/lib
-unset MESA_LOADER_DRIVER_OVERRIDE
-export LIBGL_ALWAYS_SOFTWARE=1
+# With STEAM_UI_GPU and the GPU on, Zink on Venus instead (macwl-run's
+# MESA_LOADER_DRIVER_OVERRIDE): for the web helper's GPU process (ANGLE on
+# GLX) and its own compositor (SDL on GLX; with Steam's
+# LIBGL_KOPPER_DISABLE, Mesa's GLX on DRI3). With llvmpipe, scrolling the
+# store took ~9 cores (docs/steam.md, "Steam's UI on the GPU").
+if [ -z "${STEAM_UI_GPU:-}" ] || [ -z "${XW_GLAMOR:-}" ]; then
+    unset MESA_LOADER_DRIVER_OVERRIDE
+    export LIBGL_ALWAYS_SOFTWARE=1
+fi
 
 cd "$STEAMROOT" || exit 1
 if [ -n "$GUEST_PS" ]; then

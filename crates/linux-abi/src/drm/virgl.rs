@@ -102,9 +102,9 @@ struct Gpu {
     next_res: AtomicU32,
     /// Fences not yet retired, by context and ring, by fence id.
     pending: Mutex<HashMap<(u32, u32), BTreeMap<u64, Arc<Fence>>>>,
-    /// Blobs whose fds the guest holds, by the fd's (device, inode): a
-    /// PRIME import of one finds it again.
-    exported: Mutex<HashMap<(u64, u64), Weak<Resource>>>,
+    /// Blobs whose fds the guest holds, by what names their memory
+    /// ([`identity`]): a PRIME import of one finds it again.
+    exported: Mutex<HashMap<[u8; 64], Weak<Resource>>>,
     /// Contexts whose worker went (Metal aborting, say): their fences
     /// failed, their calls ENODEV, as a lost device.
     lost: Mutex<std::collections::HashSet<u32>>,
@@ -403,9 +403,12 @@ impl Resource {
     }
 }
 
-fn identity(fd: i32) -> Option<(u64, u64)> {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    (unsafe { libc::fstat(fd, &mut st) } == 0).then_some((st.st_dev as u64, st.st_ino))
+/// What names a blob's memory, through any fd of it: its POSIX shm
+/// object's name. Not `fstat`'s device and inode, which macOS gives as 0
+/// for every shm object: every dma-buf imported was the one exported last
+/// (Steam's store view showed its own window's earlier frames).
+fn identity(fd: i32) -> Option<[u8; 64]> {
+    super::fences::buffer_key(fd)
 }
 
 fn page_round(n: u64) -> u64 {

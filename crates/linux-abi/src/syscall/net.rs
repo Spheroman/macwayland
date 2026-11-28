@@ -666,9 +666,10 @@ fn received_dir_path(p: &Process, host: i32) -> Option<Vec<u8>> {
 }
 
 /// Parse Linux control messages; only SCM_RIGHTS is supported. Returns the
-/// host fds to pass.
-fn guest_rights(p: &Process, control: &[u8]) -> Result<Vec<i32>, i64> {
-    let mut fds = Vec::new();
+/// host fds to pass, and what must stay open until they're sent (the
+/// markers of render nodes).
+fn guest_rights(p: &Process, control: &[u8]) -> Result<Rights, i64> {
+    let mut r = Rights::default();
     let mut off = 0;
     while off + CMSG_HDR as usize <= control.len() {
         let len = u64::from_le_bytes(control[off..off + 8].try_into().unwrap()) as usize;
@@ -689,11 +690,99 @@ fn guest_rights(p: &Process, control: &[u8]) -> Result<Vec<i32>, i64> {
             return Err(errno::EINVAL);
         }
         for fd in control[off + CMSG_HDR as usize..off + len].chunks_exact(4) {
-            fds.push(p.fds.host(i32::from_le_bytes(fd.try_into().unwrap()) as u64)?);
+            let fd = i32::from_le_bytes(fd.try_into().unwrap()) as u64;
+            if let crate::fs::FileKind::Drm(node) = &p.fds.get(fd)?.kind {
+                let marker = render_nodes::marker(node)?;
+                r.fds.push(marker.as_raw_fd());
+                r.markers.push(marker);
+                r.nodes.push(node.clone());
+                continue;
+            }
+            r.fds.push(p.fds.host(fd)?);
         }
         off += len.next_multiple_of(8);
     }
-    Ok(fds)
+    Ok(r)
+}
+
+/// What a message's SCM_RIGHTS pass.
+#[derive(Default)]
+struct Rights {
+    /// The host fds.
+    fds: Vec<i32>,
+    /// Open until sent: render nodes' markers.
+    markers: Vec<OwnedFd>,
+    /// Kept until received: the render nodes (an fd in flight keeps its
+    /// file open, though the sender closes it at once, as Xwayland does).
+    nodes: Vec<std::sync::Arc<crate::drm::node::Node>>,
+}
+
+/// Render nodes passed over sockets: DRI3's `DRI3Open`, for one, which
+/// Xwayland answers with a render node it opens for the client (Mesa's GLX
+/// on DRI3, Zink's without kopper, asks for one). A render node's host fd is
+/// only a stand-in (`/dev/null`, `drm::render_entry`) and its state is the
+/// guest entry's kind, which a host fd can't carry: the receiver got
+/// `/dev/null` (libdrm's `drmGetDevice2` then failed on it: "MESA-LOADER:
+/// failed to retrieve device information"). So each goes as a marker, a
+/// socket with [`MARK_LOWAT`] (an option Linux programs can't set) known by
+/// its identity, and comes back as the same node: the same open file, as on
+/// Linux. A marker this host didn't make (sent by another host's process)
+/// is a render node opened afresh.
+mod render_nodes {
+    use std::{
+        collections::HashMap,
+        os::fd::{AsRawFd, FromRawFd, OwnedFd},
+        sync::{Arc, Mutex, Weak},
+    };
+
+    use crate::{drm::node::Node, errno};
+
+    /// `SO_SNDLOWAT` of a marker (receipts have 1847).
+    const MARK_LOWAT: i32 = 1848;
+
+    /// The nodes sent, by their markers' identities.
+    static SENT: Mutex<Option<HashMap<u64, Weak<Node>>>> = Mutex::new(None);
+
+    /// A marker to send for `node`.
+    pub(super) fn marker(node: &Arc<Node>) -> Result<OwnedFd, i64> {
+        let mut pair = [0; 2];
+        if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, pair.as_mut_ptr()) } != 0 {
+            return Err(crate::syscall::last_errno());
+        }
+        let (mark, other) = unsafe { (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1])) };
+        unsafe { libc::fcntl(mark.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        // Before its peer goes: a socket without one takes no options.
+        let lowat = MARK_LOWAT;
+        if unsafe { libc::setsockopt(mark.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDLOWAT, (&lowat as *const i32).cast(), 4) } != 0 {
+            return Err(crate::syscall::last_errno());
+        }
+        drop(other);
+        let id = super::inode(mark.as_raw_fd()).ok_or(errno::ENOMEM)?;
+        let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
+        let sent = sent.get_or_insert_with(HashMap::new);
+        // Nodes no one has open any more are done with.
+        sent.retain(|_, n| n.strong_count() > 0);
+        sent.insert(id, Arc::downgrade(node));
+        Ok(mark)
+    }
+
+    /// The node `fd` (just received) stands for, if it's a marker; a peek
+    /// leaves it to be received again.
+    pub(super) fn received(fd: i32, peek: bool) -> Option<Arc<Node>> {
+        let mut v: libc::c_int = 0;
+        let mut len = 4 as libc::socklen_t;
+        if unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDLOWAT, (&mut v as *mut i32).cast(), &mut len) } != 0 || v != MARK_LOWAT {
+            return None;
+        }
+        let id = super::inode(fd);
+        let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
+        let node = id.and_then(|id| {
+            let sent = sent.as_mut()?;
+            if peek { sent.get(&id).cloned() } else { sent.remove(&id) }
+        });
+        // Unknown: a render node opened afresh.
+        Some(node.and_then(|n| n.upgrade()).unwrap_or_default())
+    }
 }
 
 /// Sockets in flight, kept reachable until they arrive.
@@ -727,6 +816,7 @@ mod in_flight {
     struct Held {
         _watch: OwnedFd,
         _sockets: Vec<OwnedFd>,
+        _nodes: Vec<std::sync::Arc<crate::drm::node::Node>>,
     }
 
     fn is_socket(fd: i32) -> bool {
@@ -747,6 +837,9 @@ mod in_flight {
         pub(super) sent: OwnedFd,
         watch: OwnedFd,
         sockets: Vec<OwnedFd>,
+        /// Render nodes sent (as markers, which are sockets: a message
+        /// with one always has a receipt).
+        pub(super) nodes: Vec<std::sync::Arc<crate::drm::node::Node>>,
     }
 
     impl Receipt {
@@ -772,7 +865,7 @@ mod in_flight {
             }
             let lowat = RECEIPT_LOWAT;
             unsafe { libc::setsockopt(sent.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDLOWAT, (&lowat as *const i32).cast(), 4) };
-            Some(Receipt { sent, watch, sockets })
+            Some(Receipt { sent, watch, sockets, nodes: Vec::new() })
         }
 
         /// The message went: hold its sockets until the receipt closes.
@@ -781,7 +874,7 @@ mod in_flight {
             let watch = self.watch.as_raw_fd();
             HELD.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(
                 watch,
-                Held { _watch: self.watch, _sockets: self.sockets },
+                Held { _watch: self.watch, _sockets: self.sockets, _nodes: self.nodes },
             );
             let ev = libc::kevent { ident: watch as usize, filter: libc::EVFILT_READ, flags: libc::EV_ADD | libc::EV_ONESHOT, fflags: 0, data: 0, udata: std::ptr::null_mut() };
             if unsafe { libc::kevent(kq, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) } != 0 {
@@ -824,7 +917,7 @@ pub(super) fn sendmsg<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M,
         return super::netlink::send(p, fd, &data);
     }
     let name = if m.name != 0 && m.namelen > 0 { Some(addr_to_host(p, mem, m.name, m.namelen as u64)?) } else { None };
-    let fds = if m.control != 0 && m.controllen > 0 {
+    let rights = if m.control != 0 && m.controllen > 0 {
         if m.controllen > CONTROL_MAX {
             return Err(errno::ENOBUFS);
         }
@@ -832,9 +925,13 @@ pub(super) fn sendmsg<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M,
         mem.read(m.control, &mut control)?;
         guest_rights(p, &control)?
     } else {
-        Vec::new()
+        Rights::default()
     };
-    let receipt = in_flight::Receipt::new(&fds);
+    let Rights { fds, markers: _markers, nodes } = rights;
+    let mut receipt = in_flight::Receipt::new(&fds);
+    if let Some(r) = &mut receipt {
+        r.nodes = nodes;
+    }
     let fds = match &receipt {
         Some(r) => fds.into_iter().chain([r.sent.as_raw_fd()]).collect(),
         None => fds,
@@ -970,6 +1067,12 @@ pub(super) fn recvmsg<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M,
                     }
                     if received.len() == max_fds {
                         truncated = true; // dropping `host` closes it
+                        continue;
+                    }
+                    // A render node's marker: the node.
+                    if let Some(node) = render_nodes::received(host.as_raw_fd(), flags & MSG_PEEK != 0) {
+                        let entry = crate::drm::render_entry(node, b"/dev/dri/renderD128".to_vec())?.cloexec(flags & MSG_CMSG_CLOEXEC != 0);
+                        received.push(p.fds.insert(entry) as i32);
                         continue;
                     }
                     let mut entry = FdEntry::new(host).cloexec(flags & MSG_CMSG_CLOEXEC != 0);

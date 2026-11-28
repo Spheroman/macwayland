@@ -649,13 +649,17 @@ fn firefoxs_gpu_probe_finds_zink_on_venus() {
 }
 
 /// GBM's dma-bufs between processes (docs/gpu.md, "Real apps"), as Firefox
-/// shares its WebGL frames: `gpu/gbmshare.c` makes a linear buffer
-/// (`GBM_BO_USE_LINEAR`; Zink makes it only with VK_EXT_queue_family_foreign,
+/// shares its WebGL frames: `gpu/gbmshare.c` makes two linear buffers
+/// (`GBM_BO_USE_LINEAR`; Zink makes them only with VK_EXT_queue_family_foreign,
 /// which virglrenderer offers, and KosmicKrisp renders to linear images
-/// only with our patch), writes a pattern into it, and sends its fd to a
-/// child on a GBM device of its own (an fd with no GPU context: PRIME
-/// imports there too), which imports it (the blob another context made:
-/// host memory over the same pages) and reads the pattern back.
+/// only with our patch), writes a pattern of each one's own into it, and
+/// sends their fds to a child with a render node it closes at once (as
+/// Xwayland answers DRI3Open). The child makes its GBM device on that node
+/// (an fd with no GPU context: PRIME imports there too; the node itself,
+/// device 226:128, not the `/dev/null` its host fd is), imports both (the
+/// blobs another context made: host memory over the same pages) and reads
+/// each one's pattern back: each import its own blob, though macOS gives
+/// every shm object the same device and inode.
 #[test]
 #[ignore = "needs nix and gpu/build.sh (virglrenderer, KosmicKrisp)"]
 fn gbm_dma_bufs_between_processes() {

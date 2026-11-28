@@ -11,6 +11,8 @@
 # builds the Mac side first; Xwayland draws with glamor then, and a Vulkan
 # client presents through DRI3), STEAM_RELEASE=1 a release macwl-run (a debug
 # one is several times slower in system-call-heavy code, as games are).
+# STEAM_UI_GPU=1 (with STEAM_GPU) draws Steam's own UI on the GPU too (its
+# web helper: docs/steam.md, "Steam's UI on the GPU"), not with llvmpipe.
 # STEAM_BIN=PATH runs that macwl-run (signed) instead of building one: a
 # copy set aside for comparisons while the tree changes. STEAM_VK_ICD=JSON
 # gives the render server that Vulkan ICD instead of gpu/build.sh's
@@ -41,6 +43,7 @@ if [ -n "${STEAM_GPU:-}" ]; then
     [ -n "${STEAM_VK_ICD:-}" ] && export VK_ICD_FILENAMES=$STEAM_VK_ICD
     # Xwayland on the GPU too (glamor): DRI3 for Vulkan's X11 presents.
     export MACWL_ENV_XW_GLAMOR=${MACWL_ENV_XW_GLAMOR-1}
+    if [ -n "${STEAM_UI_GPU:-}" ]; then export MACWL_ENV_STEAM_UI_GPU=1; fi
 fi
 
 dir=${STEAM_HEADLESS:-/tmp/macwl-steam-$(id -u)}
