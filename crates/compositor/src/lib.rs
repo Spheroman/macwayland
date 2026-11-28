@@ -58,7 +58,7 @@ use smithay::{
         viewporter::{ViewportCachedState, ViewporterState, ensure_viewport_valid},
         seat::CURSOR_IMAGE_ROLE,
         tablet_manager::TabletSeatHandler,
-        output::OutputHandler,
+        output::{OutputHandler, OutputManagerState},
         compositor::{
             BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, Damage, SUBSURFACE_ROLE,
             SubsurfaceCachedState, SurfaceAttributes, SurfaceData, TraversalAction, get_parent, get_role, is_sync_subsurface,
@@ -347,6 +347,9 @@ struct App {
     _relative_pointer_state: RelativePointerManagerState,
     _pointer_constraints_state: PointerConstraintsState,
     _viewporter_state: ViewporterState,
+    /// `zxdg_output_v1`: the output's size in points (rootful Xwayland
+    /// sizes its viewport by it; by `wl_output`'s mode, in pixels, without).
+    _output_manager_state: OutputManagerState,
     /// Whether the host was last told the pointer is locked.
     pointer_locked: bool,
     /// The surface the client under the pointer has as its cursor, if it
@@ -1447,6 +1450,7 @@ pub fn run_with(host: Box<dyn Host>, options: Options) -> Result<(), Box<dyn std
         _relative_pointer_state: RelativePointerManagerState::new::<App>(&dh),
         _pointer_constraints_state: PointerConstraintsState::new::<App>(&dh),
         _viewporter_state: ViewporterState::new::<App>(&dh),
+        _output_manager_state: OutputManagerState::new_with_xdg_output::<App>(&dh),
         pointer_locked: false,
         cursor_surface: None,
         cursor: None,
