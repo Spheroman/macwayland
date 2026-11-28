@@ -68,8 +68,18 @@ if [ -n "${STEAM_HEADLESS:-}" ]; then
     # (STEAM_XWAYLAND_GEOMETRY=-fullscreen: as on screen, a game's mode scaled
     # to the screen by a viewport.)
     export MACWL_ENV_XWAYLAND_GEOMETRY="${STEAM_XWAYLAND_GEOMETRY:--geometry 1920x1200}"
+elif [ -n "${STEAM_SCREEN:-}" ]; then
+    # STEAM_SCREEN=WxH: an X screen that big, stretched over the display (a
+    # viewport). A game filling it reaches the screen without a copy into a
+    # bigger one (Deadlock's menu at 1920x1200 borderless: p99 23 -> 16.5
+    # ms, 1% low 42 -> 55 fps, and it fills the display); Steam's UI, drawn
+    # at that size, looks softer.
+    export MACWL_ENV_XWAYLAND_GEOMETRY="-fullscreen -geometry $STEAM_SCREEN"
+    export MACWL_ENV_STEAM_SCALE=${STEAM_SCALE:-1}
 else
     export MACWL_ENV_STEAM_SCALE=${STEAM_SCALE:-2}
+fi
+if [ -z "${STEAM_HEADLESS:-}" ]; then
     # Rootful Xwayland's display modes at the screen's refresh, not its
     # fixed 60 Hz, where games cap their frame rate: a copy of it patched
     # (xwayland-hz.py), made once for each Xwayland and refresh.

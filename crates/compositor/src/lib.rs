@@ -445,6 +445,7 @@ impl App {
     /// Take the buffer `surface` committed, if any: a window's, a popup's or
     /// a subsurface's goes to the host, a cursor's becomes the cursor.
     fn take_buffer(&mut self, surface: &WlSurface) {
+        let output_scale = (self.screen_px.0 / self.screen.w.max(1)).max(1);
         let (assignment, damage, scale) = with_states(surface, |states| {
             let mut attrs = states.cached_state.get::<SurfaceAttributes>();
             let current = attrs.current();
@@ -487,14 +488,14 @@ impl App {
                             let rects = buffer_damage(&damage, scale, data.width, data.height);
                             let declined = host.frame_shared(id, pool, &data, &rects, release);
                             if declined.is_none() {
-                                set_mapped(surface, Some(Mapped::of(surface, (data.width, data.height), scale)));
+                                set_mapped(surface, Some(Mapped::of(surface, (data.width, data.height), scale, output_scale)));
                             }
                             declined
                         }
                         (_, Some(dmabuf)) => {
                             let data = dmabuf_data(&dmabuf);
                             let rects = buffer_damage(&damage, scale, data.width, data.height);
-                            set_mapped(surface, Some(Mapped::of(surface, (data.width, data.height), scale)));
+                            set_mapped(surface, Some(Mapped::of(surface, (data.width, data.height), scale, output_scale)));
                             let ready = {
                                 use std::os::fd::AsRawFd;
                                 let fd = dmabuf.handles().next().map(|fd| fd.as_raw_fd());
@@ -519,7 +520,7 @@ impl App {
                         let result = with_buffer_contents(&buffer, |ptr, len, data| {
                             let pixels = unsafe { std::slice::from_raw_parts(ptr, len) };
                             host.frame(id, pixels, &data, &buffer_damage(&damage, scale, data.width, data.height));
-                            set_mapped(surface, Some(Mapped::of(surface, (data.width, data.height), scale)));
+                            set_mapped(surface, Some(Mapped::of(surface, (data.width, data.height), scale, output_scale)));
                         });
                         if let Err(e) = result {
                             warn!("not an shm buffer: {e:?}");
@@ -548,7 +549,7 @@ impl App {
             // The same buffer, maybe a new viewport.
             None => {
                 if let Some(m) = mapped(surface) {
-                    set_mapped(surface, Some(Mapped::of(surface, m.buffer, m.scale)));
+                    set_mapped(surface, Some(Mapped::of(surface, m.buffer, m.buffer_scale, output_scale)));
                 }
             }
         }
@@ -601,21 +602,24 @@ fn set_cursor_image(surface: &WlSurface, image: Option<CursorBuffer>) {
 }
 
 /// A surface's current buffer: its size on screen in pixels (the buffer's,
-/// or its viewport's), its scale (pixels per surface unit), the buffer's
-/// own size, and the part of it shown ([`Layer::src`]).
+/// or its viewport's), its scale (screen pixels per surface unit), the
+/// buffer's own size and scale, and the part of it shown ([`Layer::src`]).
 #[derive(Debug, Clone, Copy)]
 struct Mapped {
     size: (i32, i32),
     scale: i32,
     buffer: (i32, i32),
+    buffer_scale: i32,
     src: (i32, i32, i32, i32),
 }
 
 impl Mapped {
     /// `surface` with a `buffer` pixels big at `scale`: as big on screen,
-    /// unless its viewport crops or scales it.
-    fn of(surface: &WlSurface, buffer: (i32, i32), scale: i32) -> Mapped {
-        let whole = Mapped { size: buffer, scale, buffer, src: (0, 0, buffer.0, buffer.1) };
+    /// unless its viewport crops or scales it, to a size in the output's
+    /// units (`output_scale` pixels each, whatever the buffer's scale:
+    /// rootful Xwayland at scale 1 stretched over a 2x screen).
+    fn of(surface: &WlSurface, buffer: (i32, i32), scale: i32, output_scale: i32) -> Mapped {
+        let whole = Mapped { size: buffer, scale, buffer, buffer_scale: scale, src: (0, 0, buffer.0, buffer.1) };
         with_states(surface, |states| {
             if !ensure_viewport_valid(states, (buffer.0 / scale, buffer.1 / scale).into()) {
                 return whole;
@@ -625,8 +629,10 @@ impl Mapped {
                 let f = scale as f64;
                 ((r.loc.x * f).round() as i32, (r.loc.y * f).round() as i32, (r.size.w * f).round() as i32, (r.size.h * f).round() as i32)
             });
-            let size = viewport.size().map_or(buffer, |d| (d.w * scale, d.h * scale));
-            Mapped { size, scale, buffer, src }
+            match viewport.size() {
+                Some(d) => Mapped { size: (d.w * output_scale, d.h * output_scale), scale: output_scale, src, ..whole },
+                None => Mapped { src, ..whole },
+            }
         })
     }
 }
