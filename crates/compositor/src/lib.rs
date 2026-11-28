@@ -55,6 +55,7 @@ use smithay::{
         cursor_shape::CursorShapeManagerState,
         pointer_constraints::{PointerConstraint, PointerConstraintsHandler, PointerConstraintsState, with_pointer_constraint},
         relative_pointer::RelativePointerManagerState,
+        viewporter::{ViewportCachedState, ViewporterState, ensure_viewport_valid},
         seat::CURSOR_IMAGE_ROLE,
         tablet_manager::TabletSeatHandler,
         output::OutputHandler,
@@ -290,12 +291,18 @@ pub enum Cursor {
     Image { pixels: Vec<u8>, width: i32, height: i32, scale: i32, hotspot: (i32, i32) },
 }
 
-/// A surface on screen: its buffer's top left corner, in screen pixels.
+/// A surface on screen: its top left corner and size there, in screen
+/// pixels, and the part of its buffer shown there (`src`: x, y, width,
+/// height in the buffer's pixels), stretched to fit when a client scales
+/// it (`wp_viewporter`: rootful Xwayland full screen, at a game's mode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Layer {
     pub id: u32,
     pub x: i32,
     pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub src: (i32, i32, i32, i32),
 }
 
 /// Receives each buffer a window commits, as [`Host::frame`] (for hosts
@@ -339,6 +346,7 @@ struct App {
     _cursor_shape_state: Option<CursorShapeManagerState>,
     _relative_pointer_state: RelativePointerManagerState,
     _pointer_constraints_state: PointerConstraintsState,
+    _viewporter_state: ViewporterState,
     /// Whether the host was last told the pointer is locked.
     pointer_locked: bool,
     /// The surface the client under the pointer has as its cursor, if it
@@ -479,14 +487,14 @@ impl App {
                             let rects = buffer_damage(&damage, scale, data.width, data.height);
                             let declined = host.frame_shared(id, pool, &data, &rects, release);
                             if declined.is_none() {
-                                set_mapped(surface, Some(Mapped { size: (data.width, data.height), scale }));
+                                set_mapped(surface, Some(Mapped::of(surface, (data.width, data.height), scale)));
                             }
                             declined
                         }
                         (_, Some(dmabuf)) => {
                             let data = dmabuf_data(&dmabuf);
                             let rects = buffer_damage(&damage, scale, data.width, data.height);
-                            set_mapped(surface, Some(Mapped { size: (data.width, data.height), scale }));
+                            set_mapped(surface, Some(Mapped::of(surface, (data.width, data.height), scale)));
                             let ready = {
                                 use std::os::fd::AsRawFd;
                                 let fd = dmabuf.handles().next().map(|fd| fd.as_raw_fd());
@@ -511,7 +519,7 @@ impl App {
                         let result = with_buffer_contents(&buffer, |ptr, len, data| {
                             let pixels = unsafe { std::slice::from_raw_parts(ptr, len) };
                             host.frame(id, pixels, &data, &buffer_damage(&damage, scale, data.width, data.height));
-                            set_mapped(surface, Some(Mapped { size: (data.width, data.height), scale }));
+                            set_mapped(surface, Some(Mapped::of(surface, (data.width, data.height), scale)));
                         });
                         if let Err(e) = result {
                             warn!("not an shm buffer: {e:?}");
@@ -537,7 +545,12 @@ impl App {
                     self.focus_top();
                 }
             }
-            None => {}
+            // The same buffer, maybe a new viewport.
+            None => {
+                if let Some(m) = mapped(surface) {
+                    set_mapped(surface, Some(Mapped::of(surface, m.buffer, m.scale)));
+                }
+            }
         }
     }
 }
@@ -587,12 +600,35 @@ fn set_cursor_image(surface: &WlSurface, image: Option<CursorBuffer>) {
     })
 }
 
-/// A surface's current buffer: its size in pixels and scale (pixels per
-/// surface unit).
+/// A surface's current buffer: its size on screen in pixels (the buffer's,
+/// or its viewport's), its scale (pixels per surface unit), the buffer's
+/// own size, and the part of it shown ([`Layer::src`]).
 #[derive(Debug, Clone, Copy)]
 struct Mapped {
     size: (i32, i32),
     scale: i32,
+    buffer: (i32, i32),
+    src: (i32, i32, i32, i32),
+}
+
+impl Mapped {
+    /// `surface` with a `buffer` pixels big at `scale`: as big on screen,
+    /// unless its viewport crops or scales it.
+    fn of(surface: &WlSurface, buffer: (i32, i32), scale: i32) -> Mapped {
+        let whole = Mapped { size: buffer, scale, buffer, src: (0, 0, buffer.0, buffer.1) };
+        with_states(surface, |states| {
+            if !ensure_viewport_valid(states, (buffer.0 / scale, buffer.1 / scale).into()) {
+                return whole;
+            }
+            let viewport = *states.cached_state.get::<ViewportCachedState>().current();
+            let src = viewport.src.map_or(whole.src, |r| {
+                let f = scale as f64;
+                ((r.loc.x * f).round() as i32, (r.loc.y * f).round() as i32, (r.size.w * f).round() as i32, (r.size.h * f).round() as i32)
+            });
+            let size = viewport.size().map_or(buffer, |d| (d.w * scale, d.h * scale));
+            Mapped { size, scale, buffer, src }
+        })
+    }
 }
 
 fn set_mapped(surface: &WlSurface, mapped: Option<Mapped>) {
@@ -1007,7 +1043,7 @@ impl App {
     /// Tell the host what's on screen, if that changed.
     fn relayout(&mut self) {
         let layers: Vec<Layer> =
-            self.placed().iter().map(|p| Layer { id: surface_id(&p.surface), x: p.origin.0, y: p.origin.1 }).collect();
+            self.placed().iter().map(|p| Layer { id: surface_id(&p.surface), x: p.origin.0, y: p.origin.1, w: p.mapped.size.0, h: p.mapped.size.1, src: p.mapped.src }).collect();
         if layers != self.layout {
             self.host.layout(&layers);
             self.layout = layers;
@@ -1289,6 +1325,7 @@ delegate_xdg_shell!(App);
 delegate_cursor_shape!(App);
 smithay::delegate_relative_pointer!(App);
 smithay::delegate_pointer_constraints!(App);
+smithay::delegate_viewporter!(App);
 
 /// A client may lock or confine the pointer to its surface while the
 /// pointer is over it ([`App::activate_constraint`] activates it; Smithay
@@ -1403,6 +1440,7 @@ pub fn run_with(host: Box<dyn Host>, options: Options) -> Result<(), Box<dyn std
             .then(|| CursorShapeManagerState::new::<App>(&dh)),
         _relative_pointer_state: RelativePointerManagerState::new::<App>(&dh),
         _pointer_constraints_state: PointerConstraintsState::new::<App>(&dh),
+        _viewporter_state: ViewporterState::new::<App>(&dh),
         pointer_locked: false,
         cursor_surface: None,
         cursor: None,

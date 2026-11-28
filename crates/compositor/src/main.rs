@@ -138,18 +138,23 @@ impl Screen {
         let mut out = vec![0u8; sw * sh * 3];
         for layer in &self.layers {
             let Some((pixels, w, h, opaque)) = self.surfaces.get(&layer.id) else { continue };
-            for y in 0..*h {
+            // The layer's part of the buffer, stretched to its size on
+            // screen (a viewport), nearest pixel.
+            let (bx, by, bw, bh) = layer.src;
+            for y in 0..layer.h {
                 let sy = layer.y + y;
-                if !(0..sh as i32).contains(&sy) {
+                let ty = by + y * bh / layer.h.max(1);
+                if !(0..sh as i32).contains(&sy) || !(0..*h).contains(&ty) {
                     continue;
                 }
-                for x in 0..*w {
+                for x in 0..layer.w {
                     let sx = layer.x + x;
-                    if !(0..sw as i32).contains(&sx) {
+                    let tx = bx + x * bw / layer.w.max(1);
+                    if !(0..sw as i32).contains(&sx) || !(0..*w).contains(&tx) {
                         continue;
                     }
                     // wl_shm formats are little-endian: bytes are B, G, R, A.
-                    let p = &pixels[(y * w + x) as usize * 4..][..4];
+                    let p = &pixels[(ty * w + tx) as usize * 4..][..4];
                     let a = if *opaque { 255 } else { p[3] as u32 };
                     let o = &mut out[(sy as usize * sw + sx as usize) * 3..][..3];
                     for (dst, src) in o.iter_mut().zip([p[2], p[1], p[0]]) {

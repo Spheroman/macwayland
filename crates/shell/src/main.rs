@@ -571,7 +571,7 @@ const QUAD_SHADER: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
-struct Quad { float2 origin; float2 size; float2 screen; uint opaque; };
+struct Quad { float2 origin; float2 size; float2 src_origin; float2 src_size; float2 screen; uint opaque; };
 struct Vertex { float4 position [[position]]; float2 pixel; };
 
 vertex Vertex quad_vertex(uint id [[vertex_id]], constant Quad &q [[buffer(0)]]) {
@@ -579,13 +579,15 @@ vertex Vertex quad_vertex(uint id [[vertex_id]], constant Quad &q [[buffer(0)]])
     float2 p = q.origin + corner * q.size;
     Vertex v;
     v.position = float4(p.x / q.screen.x * 2 - 1, 1 - p.y / q.screen.y * 2, 0, 1);
-    v.pixel = corner * q.size;
+    v.pixel = q.src_origin + corner * q.src_size;
     return v;
 }
 
+// 1:1, each pixel its texel; stretched (a viewport), filtered.
 fragment float4 quad_fragment(Vertex v [[stage_in]], constant Quad &q [[buffer(0)]],
                               texture2d<float> tex [[texture(0)]]) {
-    float4 c = tex.read(uint2(v.pixel));
+    constexpr sampler s(coord::pixel, filter::linear, address::clamp_to_edge);
+    float4 c = all(q.size == q.src_size) ? tex.read(uint2(v.pixel)) : tex.sample(s, v.pixel);
     if (q.opaque) c.a = 1;
     return c;
 }
@@ -596,6 +598,8 @@ fragment float4 quad_fragment(Vertex v [[stage_in]], constant Quad &q [[buffer(0
 struct Quad {
     origin: [f32; 2],
     size: [f32; 2],
+    src_origin: [f32; 2],
+    src_size: [f32; 2],
     screen: [f32; 2],
     opaque: u32,
     _pad: u32,
@@ -862,7 +866,7 @@ impl Renderer {
         let size = self.layer.drawableSize();
         let full = (self.layers.len() == 1)
             .then(|| &self.layers[0])
-            .filter(|l| l.x == 0 && l.y == 0)
+            .filter(|l| l.x == 0 && l.y == 0 && (l.w, l.h) == (l.src.2, l.src.3) && l.src.0 == 0 && l.src.1 == 0)
             .and_then(|l| self.textures.get(&l.id).map(|e| (l.id, e)))
             .and_then(|(id, (tex, _, opaque, lease))| {
                 let key = lease.as_ref()?.key?;
@@ -1184,7 +1188,9 @@ impl Renderer {
             for (layer, tex, opaque) in popups {
                 let quad = Quad {
                     origin: [layer.x as f32, layer.y as f32],
-                    size: [tex.width() as f32, tex.height() as f32],
+                    size: [layer.w as f32, layer.h as f32],
+                    src_origin: [layer.src.0 as f32, layer.src.1 as f32],
+                    src_size: [layer.src.2 as f32, layer.src.3 as f32],
                     screen: [tw as f32, th as f32],
                     opaque: opaque as u32,
                     _pad: 0,
