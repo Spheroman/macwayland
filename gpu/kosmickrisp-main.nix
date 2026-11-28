@@ -18,7 +18,8 @@ in {
   # VK_EXT_transform_feedback for KosmicKrisp (ours, a series meant for
   # upstream; Zink needs it for GL 3.x and GLES 3).
   # Then ours alone (gpu/kosmickrisp-macwl/: importing a Metal texture as
-  # a dedicated image's memory, for drawing into the shell's drawable).
+  # a dedicated image's memory, for drawing into the shell's drawable;
+  # linear color attachments; fillModeNonSolid; D3D's float rules).
   patches = let dir = d: map (p: d + "/${p}") (builtins.sort builtins.lessThan (builtins.attrNames (builtins.readDir d)));
     in dir ./kosmickrisp-transform-feedback ++ dir ./kosmickrisp-macwl;
   # Options main no longer has.

@@ -1084,6 +1084,88 @@ for draws that don't capture.
   and primitive counting for draws that don't capture. Any capturing
   pipeline takes the compute VS + GS path, even with capture off.
 
+## Deadlock's main menu on the GPU, 2026-11-27
+
+Deadlock's main menu (docs/steam.md) through DXVK, Venus, virglrenderer
+and KosmicKrisp: where its GPU time goes. The short answer is in the
+game's own shaders, made slower by how KosmicKrisp translates float math,
+not in its render passes.
+
+**What a frame is**, from a KosmicKrisp with counters and a per-encoder
+log (an ad hoc build of our own, not in the tree, run with
+`STEAM_VK_ICD` in `scripts/steam/run.sh`): ~126
+Metal render encoders (DXVK's HUD says 85 render passes; the rest are its
+clear-only passes and one-draw mip steps), ~15 compute encoders, ~720
+draws, ~196 barriers. No render pass is split by KosmicKrisp's compute
+work (no index unrolls: `KK_WORKAROUND_12` is off on macOS 27), none by a
+barrier. DXVK asks STORE for every attachment, and nearly every barrier
+it records is fragment work -> all shader stages, vertex included.
+
+**The passes cost little.** In a microbenchmark (1920x1200, four color
+attachments and D32S8, one draw a pass) a pass whose draw covers the
+screen takes ~90 us of GPU time and one whose draw is a small triangle
+~12 us: Apple's GPU loads and stores only the tiles a primitive touches.
+Shared and private storage cost the same (KosmicKrisp's images live in
+shared placement heaps). Not storing attachments a pass never wrote
+halves a full-screen pass there (84 -> 37 us, colors; depth and stencil
+made no difference), but in the game, switching that on and off every
+15-20 s within one session (about a fifth of the stores went) showed no
+reliable change in GPU time per frame; nor did loosening the ALL -> ALL
+barrier KosmicKrisp puts at the end of every encoder so that a pass's
+vertex work may overlap the previous one's fragment work.
+
+**Where the time goes**, from Instruments' Metal System Trace
+(`xctrace record --template 'Metal System Trace' --attach <render
+server>`, with each encoder labelled with what it did): ~10.7 ms of GPU
+work a frame. One compute encoder a frame, six of the game's dispatches
+(screen-space effects at 1152x720 and 1920x1200), takes ~1.7 ms; alone,
+its full-resolution dispatch (240x150 groups of 8x8) takes 0.83 ms and a
+1152x720 one 0.26 ms. The G-buffer pass's fragment and vertex work take
+~0.46 and ~0.34 ms, a one-draw full-screen pass 0.17 ms.
+
+**Float math.** DXVK asks for `SignedZeroInfNanPreserve` in its shaders,
+and KosmicKrisp honours it by emitting Metal's `precise::` functions
+(`fma`, `fmin`/`fmax`, `sqrt`, `rsqrt`, `exp2`, `log2`, `pow`, `sin`,
+`cos`, `floor`...: ~1,600 calls in the 21 compute shaders of a frame)
+and a compare-and-select around each min and max to keep the sign of
+zero. D3D asks for neither. With `MESA_KK_D3D_FLOAT=1`
+(`gpu/kosmickrisp-macwl/0004`, set by `gpu/build.sh`'s environment;
+`=0` turns it off) min and max lose the select and those functions use
+Metal's default versions; NaN and infinity still behave as the float
+controls say (comparisons stay `math_mode(safe)`, the rest `relaxed`).
+GPU time per encoder (two sessions before, one with the patch, two with
+all fast math):
+
+| | before | `MESA_KK_D3D_FLOAT` | all fast math |
+|---|---|---|---|
+| compute, 240x150 groups | 828, 834 us | 634 | 598, 592 |
+| compute, 144x90 groups | 256, 268 | 153 | 154, 145 |
+| G-buffer pass, fragment | 461, 473 | 369 | 390, 378 |
+| G-buffer pass, vertex | 336, 358 | 244 | 256, 244 |
+| one-draw full-screen pass | 169, 181 | 51 | 49, 45 |
+| GPU per frame (vertex + fragment + compute) | 10.7 ms | 9.6 | 8.6 |
+
+(Traced sessions, each dispatch in an encoder of its own.) "All fast
+math" (every op without its float controls, an experiment only) gains
+more but would let the compiler assume no NaN or infinity, which D3D
+games do rely on.
+
+**On the menu**, with the Nix-built KosmicKrisp, three runs each,
+alternating `MESA_KK_D3D_FLOAT=0` and `=1`: 59.5, 57.1, 55.3 -> 61.9,
+61.1, 58.1 frames a second (57.3 -> 60.4; each run with it beat the one
+before it without), the GPU busy ~60% -> ~52% (`ioreg`'s Device
+Utilization): 10.5 -> 8.7 ms of GPU time a frame. Other work on the Mac
+held these runs to the CPU's pace (55-62 frames a second, against 66-90
+earlier the same day), so the frame rate moved less than the GPU time;
+where the GPU sets the pace, ~17% less of it is the gain.
+
+**The GPU waits between frames.** In these sessions the GPU was busy
+40-60% of the time; Metal's trace shows it idle for 1-6 ms before each
+frame's first command buffer (the one opening with the frame's buffer
+uploads): the CPU side, not the GPU, set the frame rate (66-90 frames a
+second, against ~97 on 2026-11-26: the game had updated, and ran without
+a Steam connection).
+
 ## Sources
 
 - KosmicKrisp: Mesa's docs (`docs/drivers/kosmickrisp.rst`, and its

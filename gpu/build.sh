@@ -7,6 +7,8 @@
 #   VK_ICD_FILENAMES             KosmicKrisp, for the render server
 #   MACWL_GPU_DYLD_LIBRARY_PATH  the Vulkan loader, for the render server
 #   MESA_KK_EXPERIMENTAL         custom border colours (Zink wants them)
+#   MESA_KK_D3D_FLOAT            D3D's float rules in shaders (faster; ours,
+#                                gpu/kosmickrisp-macwl/0004)
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 out=$here/../target/gpu
@@ -137,3 +139,4 @@ echo "export MACWL_GPU=$(cd "$out/bin" && pwd)"
 echo "export VK_ICD_FILENAMES=$kk/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json"
 echo "export MACWL_GPU_DYLD_LIBRARY_PATH=$loader/lib"
 echo "export MESA_KK_EXPERIMENTAL=\${MESA_KK_EXPERIMENTAL-custom_border}"
+echo "export MESA_KK_D3D_FLOAT=\${MESA_KK_D3D_FLOAT-1}"

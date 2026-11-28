@@ -422,7 +422,12 @@ submission queue waits in the kernel ~70% of the time, and the render
 server's ring thread, the one decoding the game's commands, works ~25%
 of it, a third of that opening Metal render encoders (one a render
 pass; each pass on Apple's tile GPU stores its tiles to memory). Fewer
-or lighter passes (DXVK, KosmicKrisp) is what's left there. On the way,
+or lighter passes (DXVK, KosmicKrisp) is what's left there. They turned
+out not to be (docs/gpu.md, "Deadlock's main menu on the GPU"): Apple's
+GPU loads and stores only the tiles a draw touches, and the time is in
+the game's shaders, which KosmicKrisp translated with the precise float
+math DXVK's float controls ask for; with D3D's rules
+(`MESA_KK_D3D_FLOAT`, now on) the menu takes ~17% less GPU time a frame. On the way,
 Wine's request/reply round trips got cheaper: blocking pipe and socket
 reads and epoll waits look for up to 20 µs before they sleep
 (`MACWL_FD_SPIN_US`), as one of the game's threads makes ~15,600
