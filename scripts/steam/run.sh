@@ -47,6 +47,9 @@ dir=${STEAM_HEADLESS:-/tmp/macwl-steam-$(id -u)}
 rm -rf "$dir"
 mkdir -p "$dir"
 chmod 700 "$dir"
+# STEAM_NOTCH=1: the whole screen, the notch's band too (macwl-shell's
+# MACWL_NOTCH: a borderless window, the menu bar and Dock hidden).
+[ -n "${STEAM_NOTCH:-}" ] && export MACWL_NOTCH=1
 if [ $compositor = macwl-compositor ]; then
     (cd "$dir" && XDG_RUNTIME_DIR=$dir exec "$root/target/release/$compositor" > "$dir/compositor.log" 2>&1) &
 else

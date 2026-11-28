@@ -1355,6 +1355,27 @@ fn start_refresh_ticks(screen: &NSScreen, refresh: macwl_compositor::RefreshSend
         .expect("refresh tick thread");
 }
 
+define_class!(
+    /// A borderless window over the whole screen (MACWL_NOTCH) that takes
+    /// the keyboard, which a borderless window doesn't by default.
+    #[unsafe(super(NSWindow))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "MacwlWholeScreenWindow"]
+    struct WholeScreenWindow;
+
+    impl WholeScreenWindow {
+        #[unsafe(method(canBecomeKeyWindow))]
+        fn can_become_key(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(canBecomeMainWindow))]
+        fn can_become_main(&self) -> bool {
+            true
+        }
+    }
+);
+
 /// Set once the window is full screen (and its transition has had time to
 /// finish); the `--auto` benchmarks wait for it.
 static FULL_SCREEN: AtomicBool = AtomicBool::new(false);
@@ -1455,7 +1476,14 @@ fn forward_mouse(keys: &macwl_compositor::InputSender, event: &NSEvent, ty: NSEv
         | NSEventType::RightMouseDragged
         | NSEventType::OtherMouseDragged => {
             let p = view.convertPoint_fromView(event.locationInWindow(), None);
-            let (bounds, drawable) = (view.bounds().size, layer.drawableSize());
+            // Over the Metal layer's frame (below the notch's band with
+            // MACWL_NOTCH, the view's bounds otherwise), clamped to it.
+            let frame = layer.frame();
+            let p = objc2_foundation::NSPoint::new(
+                (p.x - frame.origin.x).clamp(0.0, frame.size.width),
+                (p.y - frame.origin.y).clamp(0.0, frame.size.height),
+            );
+            let (bounds, drawable) = (frame.size, layer.drawableSize());
             let x = p.x / bounds.width * drawable.width;
             let y = (bounds.height - p.y) / bounds.height * drawable.height;
             // The mouse's motion, in pixels: it goes on at the screen's
@@ -1569,8 +1597,14 @@ fn main() {
     // but the notch's band on MacBooks that have one (safeAreaInsets.top).
     // The output and the drawable are this size: the whole screen's, the
     // picture was scaled down into the shorter window, black bars beside it.
+    // MACWL_NOTCH=1: the shell takes the whole screen, the notch's band
+    // too (a borderless window, the menu bar and Dock hidden, so the menu
+    // bar can't drop down over a game), and leaves the band black: the
+    // output is still the area below it.
+    let notch = std::env::var_os("MACWL_NOTCH").is_some_and(|v| v != "0");
+    let insets = screen.safeAreaInsets();
     let area = {
-        let (frame, insets) = (screen.frame().size, screen.safeAreaInsets());
+        let frame = screen.frame().size;
         objc2_foundation::NSSize { width: frame.width - insets.left - insets.right, height: frame.height - insets.top - insets.bottom }
     };
 
@@ -1627,14 +1661,27 @@ fn main() {
             .expect("compositor failed");
         });
     }
-    let window = unsafe {
-        NSWindow::initWithContentRect_styleMask_backing_defer(
-            NSWindow::alloc(mtm),
-            screen.frame(),
-            NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Resizable,
-            NSBackingStoreType::Buffered,
-            false,
-        )
+    let window: Retained<NSWindow> = if notch {
+        let w: Retained<WholeScreenWindow> = unsafe {
+            msg_send![
+                WholeScreenWindow::alloc(mtm),
+                initWithContentRect: screen.frame(),
+                styleMask: NSWindowStyleMask::Borderless,
+                backing: NSBackingStoreType::Buffered,
+                defer: false
+            ]
+        };
+        Retained::into_super(w)
+    } else {
+        unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                screen.frame(),
+                NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Resizable,
+                NSBackingStoreType::Buffered,
+                false,
+            )
+        }
     };
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(&NSString::from_str("macwayland"));
@@ -1653,8 +1700,22 @@ fn main() {
 
     window.setAcceptsMouseMovedEvents(true);
     let view = window.contentView().expect("no content view");
-    view.setWantsLayer(true);
-    view.setLayer(Some(&layer));
+    if notch {
+        // The view hosts a plain layer, the Metal layer on it below the
+        // band; the band is the window's black.
+        window.setBackgroundColor(Some(&objc2_app_kit::NSColor::blackColor()));
+        let root = objc2_quartz_core::CALayer::new();
+        view.setLayer(Some(&root));
+        view.setWantsLayer(true);
+        layer.setFrame(objc2_foundation::NSRect::new(
+            objc2_foundation::NSPoint::new(insets.left, insets.bottom),
+            area,
+        ));
+        root.addSublayer(&layer);
+    } else {
+        view.setWantsLayer(true);
+        view.setLayer(Some(&layer));
+    }
     // Size the drawable to the full-screen backing size up front; the window
     // only changes size during the full-screen transition.
     let scale = screen.backingScaleFactor();
@@ -1831,7 +1892,17 @@ fn main() {
     window.makeKeyAndOrderFront(None);
     #[allow(deprecated)]
     app.activateIgnoringOtherApps(true);
-    enter_full_screen(window, mtm);
+    if notch {
+        // While the shell is in front: no menu bar (not even at the top
+        // edge) and no Dock.
+        app.setPresentationOptions(
+            objc2_app_kit::NSApplicationPresentationOptions::HideDock | objc2_app_kit::NSApplicationPresentationOptions::HideMenuBar,
+        );
+        window.setFrame_display(screen.frame(), true);
+        FULL_SCREEN.store(true, Ordering::Release);
+    } else {
+        enter_full_screen(window, mtm);
+    }
     // First frame (on-demand pacing only draws when something changes).
     request_render();
     app.run();
