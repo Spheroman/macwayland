@@ -70,11 +70,27 @@ inside the root, `/nix` being bound in) on `:5` as one window of the
 compositor, then `steam.sh`. Steam's windows are X11 only: steamwebhelper
 links libX11, and Wayland serves Steam only for display information. Rootful
 Xwayland is an ordinary Wayland client, so the compositor needs nothing new.
-No X window manager: Steam's CEF windows draw their own frames. In
-macwl-shell Xwayland runs `-fullscreen -hidpi`: it draws in the screen's
-pixels (3600x2338 on the M5 Pro's display, scale 2), which it can tell
-since the compositor puts every window on its output (`wl_surface.enter`);
-before, it drew in points, at half the size. Steam's UI is scaled to match
+An X window manager, **openbox** (`scripts/steam/openbox.xml`): normal
+windows maximized without a frame (Steam's CEF windows draw their own),
+dialogs as dialogs, a new window focused (a game started from Steam gets
+the keyboard), full screen when a window asks, Alt-Tab between them.
+(matchbox before it showed one window at a time, Steam's over the game;
+none at all left a game without keyboard focus, so a Source 2 game, which
+idles unfocused, stayed black.) guest.sh waits for Xwayland to answer
+before starting it: a killed run's socket file is no sign of a server.
+In macwl-shell Xwayland runs `-hidpi`: it draws in the screen's pixels
+(3600x2262 below the notch on the M5 Pro's display, scale 2), which it
+can tell since the compositor puts every window on its output
+(`wl_surface.enter`); before, it drew in points, at half the size. Not
+`-fullscreen`: with `wp_viewporter`, which the compositor has now, that
+keeps the X screen at its `-geometry` (640x480 without one) and scales it
+to the output. Rootful Xwayland's RandR modes say 60 Hz whatever the
+output's refresh (and games cap their frame rate there): run.sh runs a
+copy patched to the screen's refresh (`xwayland-hz.py`), 119.98 Hz here.
+A game's mouse-look: the compositor has `zwp_relative_pointer_v1` and
+`zwp_pointer_constraints_v1`, and the shell holds the Mac's cursor still
+while a client has the pointer locked. A game's exclusive full screen
+(a mode switch through Wine's XRandR) still hangs it: borderless only. Steam's UI is scaled to match
 by `Xft.dpi` (192: Chromium and GTK read it; Steam's own
 `STEAM_FORCE_DESKTOPUI_SCALING` isn't in this build), and the output says a
 physical size of 96 dpi per point for X clients that scale by RandR. GLX: the
