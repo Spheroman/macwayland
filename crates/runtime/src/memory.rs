@@ -1173,11 +1173,8 @@ fn page_attrs(vma: Vma) -> u64 {
 
 /// An address space shared by a process's threads: what the dispatcher gets
 /// as its [`GuestMemory`]. Each access takes the lock briefly, so a thread
-/// blocked in a system call doesn't hold up the others. Every thread takes
-/// it on every system call (arguments, results, the TLB check as a call
-/// returns), so it's unfair ([`linux_abi::unfair`]): a fair one made
-/// convoys of a job system's threads, each waiting asleep for the next.
-pub struct Space(linux_abi::unfair::Mutex<AddressSpace>);
+/// blocked in a system call doesn't hold up the others.
+pub struct Space(Mutex<AddressSpace>);
 
 // Safety: the raw pointers in an address space are into host mappings it
 // owns; all access goes through the mutex.
@@ -1185,15 +1182,15 @@ unsafe impl Send for AddressSpace {}
 
 impl Space {
     pub fn new(space: AddressSpace) -> Self {
-        Space(linux_abi::unfair::Mutex::new(space))
+        Space(Mutex::new(space))
     }
 
-    pub fn lock(&self) -> linux_abi::unfair::MutexGuard<'_, AddressSpace> {
-        self.0.lock()
+    pub fn lock(&self) -> MutexGuard<'_, AddressSpace> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn into_inner(self) -> AddressSpace {
-        self.0.into_inner()
+        self.0.into_inner().unwrap_or_else(|e| e.into_inner())
     }
 }
 

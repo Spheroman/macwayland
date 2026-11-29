@@ -17,7 +17,7 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::{
         atomic::{AtomicI64, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
     },
     time::{Duration, Instant},
 };
@@ -280,41 +280,6 @@ struct WaitState {
     /// -1 until woken; then which of its futexes woke it.
     woken: AtomicI64,
     waker: Arc<Waker>,
-    /// The waiting thread is spinning on `woken` ([`spin`]): a wake needn't
-    /// trigger its waker (a system call, ~1 µs, and the park shard's lock),
-    /// as it will see `woken` itself. Both sides SeqCst: the waker claims
-    /// `woken` then reads this, the waiter clears this then reads `woken`,
-    /// so one of them sees the other.
-    spinning: std::sync::atomic::AtomicBool,
-}
-
-impl WaitState {
-    fn new(waker: Arc<Waker>) -> Arc<WaitState> {
-        Arc::new(WaitState { woken: AtomicI64::new(-1), waker, spinning: std::sync::atomic::AtomicBool::new(false) })
-    }
-
-    /// Claimed (`woken` set): wake the thread, unless it's spinning.
-    fn notify(&self) {
-        if !self.spinning.load(Ordering::SeqCst) {
-            self.waker.wake();
-        }
-    }
-}
-
-/// Waits claimed under a queue's lock, to be woken once it's let go: a
-/// wake (a system call, and the core's park shard lock) under the bucket's
-/// lock kept every other waiter and waker of the bucket waiting for it.
-/// Woken when dropped, so declared before the lock's guard (which then
-/// drops first).
-#[derive(Default)]
-struct Wakes(Vec<Arc<WaitState>>);
-
-impl Drop for Wakes {
-    fn drop(&mut self) {
-        for w in self.0.drain(..) {
-            w.notify();
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -338,25 +303,11 @@ impl Waiter {
     /// Wake its wait, unless something has already (another of a
     /// `futex_waitv`'s futexes): whether this did.
     fn wake(&self) -> bool {
-        let woke = self.claim();
+        let woke = self.wait.woken.compare_exchange(-1, self.index, Ordering::AcqRel, Ordering::Acquire).is_ok();
         if woke {
-            self.wait.notify();
+            self.wait.waker.wake();
         }
         woke
-    }
-
-    /// Mark its wait woken by this (as [`Waiter::wake`]), the thread to be
-    /// woken by `wakes`, once the caller lets go of its locks.
-    fn wake_later(&self, wakes: &mut Wakes) -> bool {
-        let woke = self.claim();
-        if woke {
-            wakes.0.push(self.wait.clone());
-        }
-        woke
-    }
-
-    fn claim(&self) -> bool {
-        self.wait.woken.compare_exchange(-1, self.index, Ordering::SeqCst, Ordering::Acquire).is_ok()
     }
 
     fn key(&self) -> Key {
@@ -371,19 +322,12 @@ type Queues = HashMap<Key, Vec<Arc<Waiter>>>;
 /// so a requeue or a wake from any process finds any waiter, and a waiter
 /// leaves its queue without knowing whose it is.
 struct Table {
-    buckets: Box<[Bucket]>,
+    buckets: Box<[Mutex<Queues>]>,
 }
 
-static TABLE: std::sync::LazyLock<Table> = std::sync::LazyLock::new(|| Table { buckets: (0..256).map(|_| Bucket::default()).collect() });
+static TABLE: std::sync::LazyLock<Table> = std::sync::LazyLock::new(|| Table { buckets: (0..256).map(|_| Mutex::default()).collect() });
 
-/// A bucket's queues and their lock: unfair (see `crate::unfair`). A job
-/// system's workers all wait on one futex, so they all queue in one bucket
-/// at once as a batch ends; with a fair lock they waited in line for each
-/// other, asleep, and a fan-out spent most of its time so.
-type Bucket = crate::unfair::Mutex<Queues>;
-type BucketGuard<'a> = crate::unfair::MutexGuard<'a, Queues>;
-
-fn bucket(key: &Key) -> &'static Bucket {
+fn bucket(key: &Key) -> &'static Mutex<Queues> {
     let h = match *key {
         Key::Private(space, addr) => space.rotate_left(32) ^ (addr >> 2),
         Key::Shared(k) => k.object[0] ^ k.object[1].rotate_left(21) ^ (k.offset >> 2),
@@ -393,15 +337,15 @@ fn bucket(key: &Key) -> &'static Bucket {
     &buckets[(h >> 56) as usize % buckets.len()]
 }
 
-fn lock(m: &Bucket) -> BucketGuard<'_> {
-    m.lock()
+fn lock(m: &Mutex<Queues>) -> MutexGuard<'_, Queues> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Two keys' buckets, locked in a fixed order (by address), so that two
 /// calls locking the same pair can't deadlock; one lock if they share one.
 struct Pair {
-    a: BucketGuard<'static>,
-    b: Option<BucketGuard<'static>>,
+    a: MutexGuard<'static, Queues>,
+    b: Option<MutexGuard<'static, Queues>>,
 }
 
 impl Pair {
@@ -410,7 +354,7 @@ impl Pair {
         if std::ptr::eq(a, b) {
             return Pair { a: lock(a), b: None };
         }
-        if (a as *const Bucket) < (b as *const Bucket) {
+        if (a as *const Mutex<Queues>) < (b as *const Mutex<Queues>) {
             let a = lock(a);
             Pair { a, b: Some(lock(b)) }
         } else {
@@ -459,7 +403,7 @@ fn key_of<M: GuestMemory + ?Sized>(p: &Process, mem: &M, uaddr: u64, private: bo
 
 /// Wake up to `n` waiters queued under `key` whose bitset meets `bitset`
 /// (not PI waiters, whom only an unlock wakes).
-fn wake_in(q: &mut Queues, key: &Key, n: u64, bitset: u32, wakes: &mut Wakes) -> i64 {
+fn wake_in(q: &mut Queues, key: &Key, n: u64, bitset: u32) -> i64 {
     let Some(queue) = q.get_mut(key) else { return 0 };
     let mut woken = 0;
     queue.retain(|w| {
@@ -468,7 +412,7 @@ fn wake_in(q: &mut Queues, key: &Key, n: u64, bitset: u32, wakes: &mut Wakes) ->
         }
         // A waiter something else woke first (another of its futexes) goes
         // too, uncounted.
-        if w.wake_later(wakes) {
+        if w.wake() {
             woken += 1;
         }
         false
@@ -480,9 +424,7 @@ fn wake_in(q: &mut Queues, key: &Key, n: u64, bitset: u32, wakes: &mut Wakes) ->
 }
 
 fn wake(key: Key, n: u64, bitset: u32) -> i64 {
-    let mut wakes = Wakes::default();
-    let mut q = lock(bucket(&key));
-    wake_in(&mut q, &key, n, bitset, &mut wakes)
+    wake_in(&mut lock(bucket(&key)), &key, n, bitset)
 }
 
 /// Take `entries` out of whatever queues they're in now.
@@ -693,7 +635,7 @@ fn poll_for(p: &Process, wants: &[Want], pi: bool) -> Option<Poll> {
 /// EAGAIN if a word differs (or, for `futex_waitv`, a wait one of the
 /// earlier futexes has woken by then: finished, it says which).
 fn enqueue<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, wants: &[Want], deadline: Option<Instant>) -> Result<FutexWait, i64> {
-    let wait = WaitState::new(t.waker.clone());
+    let wait = Arc::new(WaitState { woken: AtomicI64::new(-1), waker: t.waker.clone() });
     let mut entries = Vec::with_capacity(wants.len());
     for (i, want) in wants.iter().enumerate() {
         let me = Arc::new(Waiter { wait: wait.clone(), index: i as i64, bitset: want.bitset, tid: t.tid as u32, pi: false, key: Mutex::new(want.key) });
@@ -801,21 +743,15 @@ fn spin(w: &FutexWait, until: Option<Instant>) -> bool {
     }
     let end = Instant::now() + spin;
     let end = until.map_or(end, |u| u.min(end));
-    // Wakes meanwhile leave the waker alone (WaitState::spinning).
-    w.wait.spinning.store(true, Ordering::SeqCst);
     loop {
         for _ in 0..64 {
             if w.woken().is_some() {
-                w.wait.spinning.store(false, Ordering::SeqCst);
                 return true;
             }
             std::hint::spin_loop();
         }
         if Instant::now() >= end || super::signal::must_yield() {
-            w.wait.spinning.store(false, Ordering::SeqCst);
-            // A wake that saw it spinning claimed `woken` before this: seen
-            // here (SeqCst), not left to a waker that wasn't triggered.
-            return w.wait.woken.load(Ordering::SeqCst) >= 0;
+            return w.woken().is_some();
         }
     }
 }
@@ -845,7 +781,6 @@ fn requeue<M: GuestMemory + ?Sized>(mem: &M, k1: Key, k2: Key, n_wake: i64, n_re
     if n_wake < 0 || n_requeue < 0 {
         return Err(errno::EINVAL);
     }
-    let mut wakes = Wakes::default();
     let mut pair = Pair::lock(&k1, &k2);
     if let Some((uaddr, val)) = cmp
         && mem.read_pod::<u32>(uaddr)? != val
@@ -860,7 +795,7 @@ fn requeue<M: GuestMemory + ?Sized>(mem: &M, k1: Key, k2: Key, n_wake: i64, n_re
         } else if w.wait.woken.load(Ordering::Acquire) >= 0 {
             // Woken through another of its futexes: done with this queue.
         } else if woken < n_wake {
-            if w.wake_later(&mut wakes) {
+            if w.wake() {
                 woken += 1;
             }
         } else if (moved.len() as i64) < n_requeue {
@@ -897,7 +832,6 @@ fn wake_op<M: GuestMemory + ?Sized>(mem: &M, k1: Key, k2: Key, uaddr2: u64, n1: 
     if op > 4 || cmp > 5 {
         return Err(errno::ENOSYS);
     }
-    let mut wakes = Wakes::default();
     let mut pair = Pair::lock(&k1, &k2);
     let old = mem.update_u32(uaddr2, &mut |v| {
         let a = oparg as u32;
@@ -909,7 +843,7 @@ fn wake_op<M: GuestMemory + ?Sized>(mem: &M, k1: Key, k2: Key, uaddr2: u64, n1: 
             _ => v ^ a,
         })
     })?;
-    let mut woken = wake_in(pair.a(), &k1, n1, BITSET_ALL, &mut wakes);
+    let mut woken = wake_in(pair.a(), &k1, n1, BITSET_ALL);
     let (old, cmparg) = (old as i32, cmparg);
     let pass = match cmp {
         0 => old == cmparg,
@@ -920,7 +854,7 @@ fn wake_op<M: GuestMemory + ?Sized>(mem: &M, k1: Key, k2: Key, uaddr2: u64, n1: 
         _ => old >= cmparg,
     };
     if pass && n2 > 0 {
-        woken += wake_in(pair.b(), &k2, n2 as u64, BITSET_ALL, &mut wakes);
+        woken += wake_in(pair.b(), &k2, n2 as u64, BITSET_ALL);
     }
     Ok(woken)
 }
@@ -949,7 +883,7 @@ fn lock_pi<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, uaddr: u64
         _ if try_only => return Err(errno::EAGAIN),
         _ => {}
     }
-    let wait = WaitState::new(t.waker.clone());
+    let wait = Arc::new(WaitState { woken: AtomicI64::new(-1), waker: t.waker.clone() });
     let me = Arc::new(Waiter { wait: wait.clone(), index: 0, bitset: BITSET_ALL, tid, pi: true, key: Mutex::new(key) });
     q.entry(key).or_default().push(me.clone());
     let poll = poll_for(p, &[Want { key, uaddr, val: 0, bitset: BITSET_ALL }], true);
@@ -996,7 +930,6 @@ fn owner_died<M: GuestMemory + ?Sized>(p: &Process, mem: &M, uaddr: u64, tid: u3
     // Keyed as a shared futex: a robust mutex may be in shared memory, and
     // the waiters in other processes.
     let Ok(key) = key_of(p, mem, uaddr, false) else { return };
-    let mut wakes = Wakes::default();
     let mut q = lock(bucket(&key));
     // A PI futex goes to its first waiter whether or not the list marks
     // the entry as PI (musl doesn't), as Linux hands a dead owner's PI
@@ -1014,7 +947,7 @@ fn owner_died<M: GuestMemory + ?Sized>(p: &Process, mem: &M, uaddr: u64, tid: u3
     };
     if old & FUTEX_TID_MASK != tid {
         if pending && !pi && old & FUTEX_TID_MASK == 0 {
-            wake_in(&mut q, &key, 1, BITSET_ALL, &mut wakes);
+            wake_in(&mut q, &key, 1, BITSET_ALL);
         }
         return;
     }
@@ -1026,7 +959,7 @@ fn owner_died<M: GuestMemory + ?Sized>(p: &Process, mem: &M, uaddr: u64, tid: u3
         }
         heir.wake();
     } else if !pi && old & FUTEX_WAITERS != 0 {
-        wake_in(&mut q, &key, 1, BITSET_ALL, &mut wakes);
+        wake_in(&mut q, &key, 1, BITSET_ALL);
     }
 }
 
