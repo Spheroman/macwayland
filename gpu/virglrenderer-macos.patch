@@ -356,7 +356,7 @@ index be9abd3f..cc9003c2 100644
  vkr_find_struct(const void *s, VkStructureType type)
  {
 diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
-index cc82c42d..9d52cc1b 100644
+index cc82c42d..0ac7e492 100644
 --- a/src/venus/vkr_context.c
 +++ b/src/venus/vkr_context.c
 @@ -346,10 +346,25 @@ vkr_context_create_resource_from_device_memory(struct vkr_context *ctx,
@@ -386,6 +386,55 @@ index cc82c42d..9d52cc1b 100644
        close(blob.u.fd);
        return false;
     }
+@@ -445,6 +460,25 @@ vkr_context_get_wait_ring_seqno(struct vkr_context *ctx,
+    return wait_ring;
+ }
+ 
++void
++vkr_context_on_device_lost(struct vkr_context *ctx)
++{
++   /* The device is lost (a GPU fault, or a hang the GPU was reset for): its
++    * work is gone, and the driver drops every later submit. Venus learns of
++    * that only from a synchronous call's result, which an application that
++    * renders asynchronously may never make: a game drew into a dead device,
++    * a black screen, for good. With its rings fatal, the guest's driver
++    * aborts at its next submit, and the application ends instead. */
++   if (atomic_exchange(&ctx->device_lost, true))
++      return;
++   vkr_log("device lost: the context's rings are fatal");
++   mtx_lock(&ctx->ring_mutex);
++   list_for_each_entry (struct vkr_ring, ring, &ctx->rings, head)
++      vkr_ring_set_status_bits(ring, VK_RING_STATUS_FATAL_BIT_MESA);
++   mtx_unlock(&ctx->ring_mutex);
++   vkr_context_on_ring_fatal(ctx);
++}
++
+ void
+ vkr_context_on_ring_fatal(struct vkr_context *ctx)
+ {
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+index 3867f138..74837acb 100644
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -56,6 +56,8 @@ struct vkr_context {
+ 
+    mtx_t ring_mutex;
+    struct list_head rings;
++   /* vkr_context_on_device_lost has made the rings fatal */
++   atomic_bool device_lost;
+ 
+    struct {
+       mtx_t mutex;
+@@ -253,6 +255,9 @@ vkr_context_get_wait_ring_seqno(struct vkr_context *ctx,
+ void
+ vkr_context_on_ring_fatal(struct vkr_context *ctx);
+ 
++void
++vkr_context_on_device_lost(struct vkr_context *ctx);
++
+ bool
+ vkr_context_wait_ring_seqno(struct vkr_context *ctx,
+                             struct vkr_ring *ring,
 diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
 index 929254b8..2a300c3f 100644
 --- a/src/venus/vkr_device.c
@@ -1838,7 +1887,7 @@ index 1da0a554..ac9d03b6 100644
     /* the host cannot export memory as an fd, so memory the guest may map is
      * POSIX shm imported as host memory
 diff --git a/src/venus/vkr_queue.c b/src/venus/vkr_queue.c
-index d75a2294..b25624e3 100644
+index d75a2294..57e9139c 100644
 --- a/src/venus/vkr_queue.c
 +++ b/src/venus/vkr_queue.c
 @@ -4,6 +4,7 @@
@@ -1849,7 +1898,17 @@ index d75a2294..b25624e3 100644
  
  #include "vn_protocol_renderer_queue.h"
  
-@@ -364,6 +365,21 @@ vkr_dispatch_vkGetDeviceQueue(struct vn_dispatch_context *dispatch,
+@@ -182,6 +183,9 @@ vkr_queue_thread(void *arg)
+                                     ns_per_sec * 3);
+       }
+ 
++      if (result == VK_ERROR_DEVICE_LOST)
++         vkr_context_on_device_lost(ctx);
++
+       mtx_lock(&queue->sync_thread.mutex);
+ 
+       if (result == VK_TIMEOUT)
+@@ -364,6 +368,21 @@ vkr_dispatch_vkGetDeviceQueue(struct vn_dispatch_context *dispatch,
     return;
  }
  
@@ -1871,7 +1930,7 @@ index d75a2294..b25624e3 100644
  static void
  vkr_dispatch_vkQueueSubmit(UNUSED struct vn_dispatch_context *dispatch,
                             struct vn_command_vkQueueSubmit *args)
-@@ -372,11 +388,81 @@ vkr_dispatch_vkQueueSubmit(UNUSED struct vn_dispatch_context *dispatch,
+@@ -372,12 +391,84 @@ vkr_dispatch_vkQueueSubmit(UNUSED struct vn_dispatch_context *dispatch,
     struct vkr_queue *queue = vkr_queue_from_handle(args->queue);
     struct vn_device_proc_table *vk = &queue->device->proc_table;
  
@@ -1953,9 +2012,12 @@ index d75a2294..b25624e3 100644
 +         vk->QueueSubmit(args->queue, args->submitCount, args->pSubmits, args->fence);
 +   }
     mtx_unlock(&queue->vk_mutex);
++   if (args->ret == VK_ERROR_DEVICE_LOST)
++      vkr_context_on_device_lost(queue->context);
  }
  
-@@ -413,11 +499,55 @@ vkr_dispatch_vkQueueSubmit2(UNUSED struct vn_dispatch_context *dispatch,
+ static void
+@@ -413,12 +504,58 @@ vkr_dispatch_vkQueueSubmit2(UNUSED struct vn_dispatch_context *dispatch,
     struct vkr_queue *queue = vkr_queue_from_handle(args->queue);
     struct vn_device_proc_table *vk = &queue->device->proc_table;
  
@@ -2011,8 +2073,11 @@ index d75a2294..b25624e3 100644
 +         vk->QueueSubmit2(args->queue, args->submitCount, args->pSubmits, args->fence);
 +   }
     mtx_unlock(&queue->vk_mutex);
++   if (args->ret == VK_ERROR_DEVICE_LOST)
++      vkr_context_on_device_lost(queue->context);
  }
  
+ static void
 diff --git a/src/virgl_util.c b/src/virgl_util.c
 index b770a0a9..a2242039 100644
 --- a/src/virgl_util.c
