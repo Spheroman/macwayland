@@ -5,6 +5,10 @@
 //! leaving the guest so reports itself if its last report is a second old.
 //! And every ten seconds, the system calls that may block and have for
 //! longer than that (what a thread that isn't in the guest waits in).
+//!
+//! Not free for a program whose threads are latency-bound: Deadlock ran at
+//! about half its frame rate with it on (~40 fps against ~80), so turn it
+//! on to find where something is stuck, not while measuring speed.
 
 use std::{
     collections::HashMap,
