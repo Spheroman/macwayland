@@ -1,0 +1,21 @@
+--- a/src/modules/macosx/module-coreaudio-device.c	2026-11-28 23:57:46
++++ b/src/modules/macosx/module-coreaudio-device.c	2026-11-28 23:57:46
+@@ -891,8 +891,16 @@
+         goto fail;
+     }
+ 
+-    for (ca_sink = u->sinks; ca_sink; ca_sink = ca_sink->next)
+-        pa_sink_put(ca_sink->pa_sink);
++    for (ca_sink = u->sinks; ca_sink; ca_sink = ca_sink->next) {
++        /* The sink's latency is the device's: two IOProc buffers and what
++         * the device reports. Without this a sink without dynamic latency
++         * has the server's default fixed latency, 250 ms, and every
++         * client's buffer is sized to that (a stream asking for 40 ms got
++         * ~290). */
++        pa_sink *s = ca_sink->pa_sink;
++        pa_sink_set_fixed_latency(s, pa_bytes_to_usec(2 * frames * pa_frame_size(&s->sample_spec), &s->sample_spec) + get_latency_us(PA_OBJECT(s)));
++        pa_sink_put(s);
++    }
+ 
+     for (ca_source = u->sources; ca_source; ca_source = ca_source->next)
+         pa_source_put(ca_source->pa_source);

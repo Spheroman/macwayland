@@ -65,6 +65,25 @@ while [ ! -S "$dir/wayland-mac" ]; do
     sleep 0.05
 done
 
+# Sound: a PulseAudio server on the Mac (pulseaudio-mac.nix), playing
+# through CoreAudio, at $XDG_RUNTIME_DIR/pulse/native, where the guest's
+# clients look (Steam's, Wine's winepulse; pressure-vessel passes it into a
+# game's container). No shared memory: the guest's and the Mac's aren't
+# the same. Not headless (STEAM_AUDIO=1 to have it there), nor with
+# STEAM_NO_AUDIO=1.
+pulse=
+if [ -z "${STEAM_NO_AUDIO:-}" ] && { [ -z "${STEAM_HEADLESS:-}" ] || [ -n "${STEAM_AUDIO:-}" ]; }; then
+    [ -x "$S/roots/pulseaudio-mac/bin/pulseaudio" ] || nix build --impure --out-link "$S/roots/pulseaudio-mac" -f "$here/pulseaudio-mac.nix" >&2
+    mkdir -p "$dir/pulse" "$S/pulse-state"
+    HOME=$S/pulse-state PULSE_STATE_PATH=$S/pulse-state PULSE_RUNTIME_PATH=$dir/pulse \
+        "$S/roots/pulseaudio-mac/bin/pulseaudio" -n --daemonize=no --exit-idle-time=-1 --disable-shm=yes --use-pid-file=no \
+        -L module-coreaudio-detect -L "module-native-protocol-unix socket=$dir/pulse/native auth-anonymous=1" \
+        -L module-always-sink > "$dir/pulse.log" 2>&1 &
+    pulse=$!
+    trap 'kill $shell $pulse 2>/dev/null' EXIT
+    export MACWL_ENV_PULSE_SERVER=unix:$dir/pulse/native
+fi
+
 # The guest's HOME is Steam's own; LD_LIBRARY_PATH reaches the runtime's
 # libraries (nixpkgs' glibc has no ld.so.cache to find them by).
 export XDG_RUNTIME_DIR=$dir WAYLAND_DISPLAY=wayland-mac HOME=$S/home
@@ -102,7 +121,7 @@ fi
 cd "$S/home"
 "$run_bin" --root "$S/root" /bin/bash "$S/home/bin/steam-guest.sh" "$@" > "$dir/steam.out" 2> "$dir/steam.err" &
 app=$!
-trap 'kill $app $shell 2>/dev/null' EXIT
+trap 'kill $app $shell $pulse 2>/dev/null' EXIT
 if [ -n "${STEAM_SECONDS:-}" ]; then
     ( sleep "$STEAM_SECONDS"; kill $app 2>/dev/null; sleep 2; kill -9 $app 2>/dev/null ) &
 fi
