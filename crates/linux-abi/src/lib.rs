@@ -20,6 +20,7 @@ pub mod nr;
 mod proc;
 pub mod shm;
 pub mod syscall;
+pub mod unfair;
 pub mod wire;
 
 pub use memory::{Fault, GuestMemory, Region, SharedKey};
