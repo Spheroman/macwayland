@@ -13,7 +13,8 @@ gets to its main menu's first dialog, drawn by DXVK on lavapipe (see
 "arm64 Proton: Deadlock").
 Rendering is software by default (llvmpipe in each client, Xwayland
 without glamor); with `STEAM_GPU=1` games get Venus and Xwayland draws
-with glamor (see "On the GPU").
+with glamor (see "On the GPU"), and with `STEAM_UI_GPU=1` as well, Steam's
+own UI draws on the GPU too (see "Steam's UI on the GPU").
 
 ## Running it
 
@@ -192,8 +193,8 @@ memory have no test of their own yet (Steam is the only one so far).
   below either way.
 - **The GPU**: `STEAM_GPU=1` (Venus; Xwayland with glamor, so DRI3 for
   Vulkan clients: docs/gpu.md "DRM format modifiers"). Steam's own GL
-  clients still draw with llvmpipe. steamwebhelper's GPU
-  process runs, but with no GPU it composites in software (SwiftShader).
+  clients draw with llvmpipe unless `STEAM_UI_GPU=1` (opt-in for now:
+  "Steam's UI on the GPU").
 - **libnm crash**: the first web helper of some starts dies in libnm's
   initialization: `g_quark_from_static_string` compares against a quark
   string at an address in `steamclient.so`'s range of the web helper, then
@@ -538,6 +539,79 @@ compositor's commits), warm and with Steam's shader cache invalidated:
   under 20% of a CPU, `MACWL_SYSCALL_STATS=1`), and the host's vCPU threads
   run the guest ~0.8 cores' worth (`sample`), with some contention on
   one futex bucket's lock (~0.2 cores waiting) from the game's job threads.
+
+## Steam's UI on the GPU
+
+```sh
+STEAM_GPU=1 STEAM_UI_GPU=1 STEAM_RELEASE=1 scripts/steam/run.sh
+```
+
+Steam's UI is its web helper (`steamwebhelper`, CEF 126), and it draws
+with GL twice: its GPU process (Chromium's, ANGLE on GLX) rasterizes and
+composites each page, and the browser process composites the pages into
+its windows itself (`CCompositorGLThread`: an SDL3 window with a GLX
+context; pages reach it by readback, `CChromePainterSharedBuffer`).
+`guest.sh` gave Steam llvmpipe (`LIBGL_ALWAYS_SOFTWARE=1`), and the user
+saw ~13 cores busy and scrolling lag in macwl-shell: 18 `llvmpipe-N`
+threads in one process at ~71% each. With `STEAM_UI_GPU` (and the GPU on)
+`guest.sh` leaves Steam macwl-run's `MESA_LOADER_DRIVER_OVERRIDE=zink`
+instead: both draw with Zink on Venus (`webhelper_gpu.txt`: `ANGLE (Mesa,
+zink Vulkan 1.4(Virtio-GPU Venus (Apple M5 Pro) ...), OpenGL 3.3)`).
+
+That alone crash-looped the web helper: a new one every ~10 s, each
+right after creating its main window, and no window. Valve's
+`steamwebhelper.sh` sets `LIBGL_KOPPER_DISABLE=true` ("to get store
+working properly") and sends the web helper's output to
+`logs/steamwebhelper.log`, not Steam's. Three things, found with
+`MACWL_FAULTS=1`, a trace on a RAM disk, and Steam's own `cefsimple` and
+its libSDL3 (driven from Python with ctypes) in a macwl-run of their own:
+
+1. **A NULL call in Mesa's GLX.** The browser process died at pc 0 from
+   `libGLX_mesa.so+0x2df74`, `__glXQueryDrawable` asking the screen for
+   `GLX_SWAP_INTERVAL_EXT` (SDL's `SDL_GL_GetSwapInterval`). Without
+   kopper, GLX takes DRI3, and that had failed ("MESA-LOADER: failed to
+   retrieve device information / glx: failed to create dri3 screen"), so
+   Zink ran on drisw, whose screen has no swap interval to ask. A Mesa
+   bug, but only reached through 2.
+2. **The render node Xwayland sends lost what it was.** DRI3Open's
+   answer is a render node Xwayland opens for the client and sends over
+   the X socket. Ours is a `/dev/null` host fd standing in for state the
+   guest fd's entry holds, so the client received `/dev/null`: device
+   3:2, and libdrm's `drmGetDevice2` found nothing at
+   `/sys/dev/char/3:2`. A render node now crosses a socket as a marker (a
+   socket of our own, known by its identity) and arrives as the same node
+   (`syscall/net.rs`, `render_nodes`; docs/gpu.md).
+3. **Every dma-buf imported was the last one exported.** With DRI3 the
+   page views drew the window's own earlier frames, offset by each view's
+   position: the store showed copies of the window's header down to the
+   bottom. PRIME imports find their blob by the fd's identity, which was
+   `fstat`'s device and inode, and macOS gives every POSIX shm object 0
+   for both. Now it's the shm object's name (`drm/virgl.rs`; docs/gpu.md).
+
+Test `gbm_dma_bufs_between_processes` (`gpu/gbmshare.c`) covers 2 and 3.
+With them, Steam runs with Valve's settings, unchanged: the store, the
+library, menus (each a composer window of its own) and scrolling draw
+right, and the web helper starts once. Kopper (`LIBGL_KOPPER_DISABLE`
+taken out of Valve's script, tried once, with 2 but not 3) drew
+everything too.
+
+CPU (2026-11-28), headless (`MACWL_OUTPUT_SIZE`), release macwl-run, the
+store page signed in: macwl-run's, the render server's and the
+compositor's CPU time over 30 s, in cores. "Scrolling" is 15 wheel clicks
+a second through XTest (60 down, 60 up), over the page:
+
+| | llvmpipe | Zink on Venus |
+|---|---|---|
+| 1920x1200, idle | 0.56, 0.61 | 0.80, 0.86 |
+| 1920x1200, scrolling | 8.95, 9.12 | 1.56, 1.61 |
+| 3024x1890, idle | 0.33 | 1.09, 0.58 |
+| 3024x1890, scrolling | 9.74 | 1.70 |
+
+Scrolling takes about a sixth of the CPU. At rest it's about even, and
+varies from run to run with what the page animates. The GPU's share is
+the render server's (0.4 cores scrolling). Opt-in until it has had a
+session in macwl-shell (input, video in the store, a game's launch);
+then `STEAM_GPU` could imply it.
 
 ## FEX
 
