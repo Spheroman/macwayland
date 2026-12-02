@@ -38,6 +38,11 @@ if [ -n "${STEAM_GPU:-}" ]; then
     # D3D's float rules in shaders (KosmicKrisp, gpu/kosmickrisp-macwl/0004):
     # right for Proton's D3D games, not for every GPU client, so here only.
     export MESA_KK_D3D_FLOAT=${MESA_KK_D3D_FLOAT-1}
+    # Graphics pipeline libraries (gpu/kosmickrisp-gpl/): DXVK compiles a
+    # new pipeline's shaders on its own threads ahead of the draw, and
+    # links them when it's drawn, not a whole pipeline then (a new effect
+    # in a game a short hitch, not a freeze). MESA_KK_GPL=0 for without.
+    export MESA_KK_GPL=${MESA_KK_GPL-1}
     # A KosmicKrisp of your own (its ICD's JSON), to try a change to it
     # without a Nix build.
     [ -n "${STEAM_VK_ICD:-}" ] && export VK_ICD_FILENAMES=$STEAM_VK_ICD

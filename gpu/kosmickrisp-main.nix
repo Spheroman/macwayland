@@ -20,8 +20,10 @@ in {
   # Then ours alone (gpu/kosmickrisp-macwl/: importing a Metal texture as
   # a dedicated image's memory, for drawing into the shell's drawable;
   # linear color attachments; fillModeNonSolid; D3D's float rules).
-  patches = let dir = d: map (p: d + "/${p}") (builtins.sort builtins.lessThan (builtins.attrNames (builtins.readDir d)));
-    in dir ./kosmickrisp-transform-feedback ++ dir ./kosmickrisp-macwl;
+  # Then graphics pipeline libraries (gpu/kosmickrisp-gpl/, work in
+  # progress, on with MESA_KK_GPL=1).
+  patches = let dir = d: map (p: d + "/${p}") (builtins.sort builtins.lessThan (builtins.filter (f: lib.hasSuffix ".patch" f) (builtins.attrNames (builtins.readDir d))));
+    in dir ./kosmickrisp-transform-feedback ++ dir ./kosmickrisp-macwl ++ dir ./kosmickrisp-gpl;
   # Options main no longer has.
   mesonFlags = builtins.filter (f: f != clangFlag)
     (map (f: if lib.hasPrefix "-Dvulkan-layers" f then "-Dvulkan-layers=" else f) o.mesonFlags);

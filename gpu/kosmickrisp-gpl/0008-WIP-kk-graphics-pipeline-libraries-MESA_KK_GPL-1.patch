@@ -1,0 +1,1253 @@
+From cff1e45560f04b615b3e63f812493ccf4fc6cdaa Mon Sep 17 00:00:00 2001
+From: Jack Wen <noreply@example.invalid>
+Date: Sun, 29 Nov 2026 00:07:39 -0800
+Subject: [PATCH 8/8] WIP kk: graphics pipeline libraries (MESA_KK_GPL=1)
+
+---
+ src/kosmickrisp/bridge/mtl_compiler.h       |  16 +
+ src/kosmickrisp/bridge/mtl_compiler.m       |  30 ++
+ src/kosmickrisp/bridge/mtl_encoder.h        |   2 +
+ src/kosmickrisp/bridge/mtl_encoder.m        |   9 +
+ src/kosmickrisp/bridge/stubs/mtl_compiler.c |  13 +
+ src/kosmickrisp/bridge/stubs/mtl_encoder.c  |   5 +
+ src/kosmickrisp/compiler/nir_to_msl.c       |  10 +
+ src/kosmickrisp/compiler/nir_to_msl.h       |   6 +
+ src/kosmickrisp/vulkan/kk_cmd_draw.c        |  25 +-
+ src/kosmickrisp/vulkan/kk_device.c          |   7 +
+ src/kosmickrisp/vulkan/kk_device.h          |   7 +
+ src/kosmickrisp/vulkan/kk_gpl.c             | 341 ++++++++++++++++++++
+ src/kosmickrisp/vulkan/kk_gpl.h             |  33 ++
+ src/kosmickrisp/vulkan/kk_physical_device.c |   6 +
+ src/kosmickrisp/vulkan/kk_physical_device.h |   2 +
+ src/kosmickrisp/vulkan/kk_shader.c          | 180 +++++++++--
+ src/kosmickrisp/vulkan/kk_shader.h          |  13 +
+ src/kosmickrisp/vulkan/kk_vi_prolog.c       |  58 ++--
+ src/kosmickrisp/vulkan/kk_vi_prolog.h       |  11 +
+ src/kosmickrisp/vulkan/meson.build          |   2 +
+ 20 files changed, 733 insertions(+), 43 deletions(-)
+ create mode 100644 src/kosmickrisp/vulkan/kk_gpl.c
+ create mode 100644 src/kosmickrisp/vulkan/kk_gpl.h
+
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.h b/src/kosmickrisp/bridge/mtl_compiler.h
+index a8410a9..63ba3c1 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.h
++++ b/src/kosmickrisp/bridge/mtl_compiler.h
+@@ -54,6 +54,22 @@ void mtl_render_pipeline_descriptor_set_color_attachment_format(
+ void mtl_render_pipeline_descriptor_set_raster_sample_count(
+    mtl_render_pipeline_descriptor *descriptor, uint32_t sample_count);
+ 
++/* Fixed-function blending of a color attachment, in Metal's own values
++ * (MTLBlendFactor, MTLBlendOperation, MTLColorWriteMask) */
++struct mtl_blend_attachment {
++   bool enable;
++   uint8_t src_rgb, dst_rgb, op_rgb;
++   uint8_t src_alpha, dst_alpha, op_alpha;
++   uint8_t write_mask;
++};
++
++void mtl_render_pipeline_descriptor_set_color_attachment_blend(
++   mtl_render_pipeline_descriptor *descriptor, uint8_t index,
++   const struct mtl_blend_attachment *blend);
++
++void mtl_render_pipeline_descriptor_set_alpha_to_coverage(
++   mtl_render_pipeline_descriptor *descriptor, bool enabled);
++
+ void mtl_render_pipeline_descriptor_set_rasterization_enabled(
+    mtl_render_pipeline_descriptor *descriptor, bool enabled);
+ 
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index 849c8a5..b5144ce 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -154,6 +154,36 @@ mtl_render_pipeline_descriptor_set_color_attachment_format(mtl_render_pipeline_d
+    }
+ }
+ 
++void
++mtl_render_pipeline_descriptor_set_color_attachment_blend(
++   mtl_render_pipeline_descriptor *descriptor, uint8_t index,
++   const struct mtl_blend_attachment *blend)
++{
++   @autoreleasepool {
++      MTL4RenderPipelineDescriptor *desc = (MTL4RenderPipelineDescriptor *)descriptor;
++      MTL4RenderPipelineColorAttachmentDescriptor *att = desc.colorAttachments[index];
++      att.blendingState = blend->enable ? MTL4BlendStateEnabled : MTL4BlendStateDisabled;
++      att.sourceRGBBlendFactor = (MTLBlendFactor)blend->src_rgb;
++      att.destinationRGBBlendFactor = (MTLBlendFactor)blend->dst_rgb;
++      att.rgbBlendOperation = (MTLBlendOperation)blend->op_rgb;
++      att.sourceAlphaBlendFactor = (MTLBlendFactor)blend->src_alpha;
++      att.destinationAlphaBlendFactor = (MTLBlendFactor)blend->dst_alpha;
++      att.alphaBlendOperation = (MTLBlendOperation)blend->op_alpha;
++      att.writeMask = (MTLColorWriteMask)blend->write_mask;
++   }
++}
++
++void
++mtl_render_pipeline_descriptor_set_alpha_to_coverage(
++   mtl_render_pipeline_descriptor *descriptor, bool enabled)
++{
++   @autoreleasepool {
++      MTL4RenderPipelineDescriptor *desc = (MTL4RenderPipelineDescriptor *)descriptor;
++      desc.alphaToCoverageState =
++         enabled ? MTL4AlphaToCoverageStateEnabled : MTL4AlphaToCoverageStateDisabled;
++   }
++}
++
+ void
+ mtl_render_pipeline_descriptor_set_raster_sample_count(mtl_render_pipeline_descriptor *descriptor,
+                                                        uint32_t sample_count)
+diff --git a/src/kosmickrisp/bridge/mtl_encoder.h b/src/kosmickrisp/bridge/mtl_encoder.h
+index a7e1136..3a6a50c 100644
+--- a/src/kosmickrisp/bridge/mtl_encoder.h
++++ b/src/kosmickrisp/bridge/mtl_encoder.h
+@@ -94,6 +94,8 @@ void mtl_render_set_pipeline_state(mtl_render_encoder *encoder,
+ void mtl_set_depth_stencil_state(mtl_render_encoder *encoder,
+                                  mtl_depth_stencil_state *state);
+ 
++void mtl_set_blend_color(mtl_render_encoder *encoder, const float color[4]);
++
+ void mtl_set_stencil_references(mtl_render_encoder *encoder, uint32_t front,
+                                 uint32_t back);
+ 
+diff --git a/src/kosmickrisp/bridge/mtl_encoder.m b/src/kosmickrisp/bridge/mtl_encoder.m
+index b0764ec..f74af13 100644
+--- a/src/kosmickrisp/bridge/mtl_encoder.m
++++ b/src/kosmickrisp/bridge/mtl_encoder.m
+@@ -342,6 +342,15 @@ mtl_set_depth_stencil_state(mtl_render_encoder *encoder,
+    }
+ }
+ 
++void
++mtl_set_blend_color(mtl_render_encoder *encoder, const float color[4])
++{
++   @autoreleasepool {
++      id<MTL4RenderCommandEncoder> enc = (id<MTL4RenderCommandEncoder>)encoder;
++      [enc setBlendColorRed:color[0] green:color[1] blue:color[2] alpha:color[3]];
++   }
++}
++
+ void
+ mtl_set_stencil_references(mtl_render_encoder *encoder, uint32_t front,
+                            uint32_t back)
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_compiler.c b/src/kosmickrisp/bridge/stubs/mtl_compiler.c
+index 8f27b18..f9713b2 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_compiler.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_compiler.c
+@@ -74,6 +74,19 @@ mtl_render_pipeline_descriptor_set_color_attachment_format(
+ {
+ }
+ 
++void
++mtl_render_pipeline_descriptor_set_color_attachment_blend(
++   mtl_render_pipeline_descriptor *descriptor, uint8_t index,
++   const struct mtl_blend_attachment *blend)
++{
++}
++
++void
++mtl_render_pipeline_descriptor_set_alpha_to_coverage(
++   mtl_render_pipeline_descriptor *descriptor, bool enabled)
++{
++}
++
+ void
+ mtl_render_pipeline_descriptor_set_raster_sample_count(
+    mtl_render_pipeline_descriptor *descriptor, uint32_t sample_count)
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_encoder.c b/src/kosmickrisp/bridge/stubs/mtl_encoder.c
+index dfcacbc..4f84563 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_encoder.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_encoder.c
+@@ -168,6 +168,11 @@ mtl_set_depth_stencil_state(mtl_render_encoder *encoder,
+ {
+ }
+ 
++void
++mtl_set_blend_color(mtl_render_encoder *encoder, const float color[4])
++{
++}
++
+ void
+ mtl_set_stencil_references(mtl_render_encoder *encoder, uint32_t front,
+                            uint32_t back)
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+index d16bae3..a67bb76 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -2440,6 +2440,16 @@ msl_gather_info(struct nir_to_msl_ctx *ctx, struct nir_to_msl_options *options)
+        ctx->shader->info.stage == MESA_SHADER_FRAGMENT) {
+       msl_gather_io_info(ctx, ctx->inputs_info, ctx->outputs_info);
+ 
++      if (options->separate_varyings) {
++         for (unsigned slot = VARYING_SLOT_VAR0; slot <= VARYING_SLOT_VAR31;
++              slot++) {
++            if (ctx->inputs_info[slot].num_components)
++               ctx->inputs_info[slot].num_components = 4;
++            if (ctx->outputs_info[slot].num_components)
++               ctx->outputs_info[slot].num_components = 4;
++         }
++      }
++
+       if (ctx->shader->info.stage == MESA_SHADER_FRAGMENT) {
+          /* Metal does not have a system value for sample position but an
+           * entrypoint "get_sample_position" that take the sample index aka
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.h b/src/kosmickrisp/compiler/nir_to_msl.h
+index fcb8f3b..44fcab4 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.h
++++ b/src/kosmickrisp/compiler/nir_to_msl.h
+@@ -38,6 +38,12 @@ struct nir_to_msl_options {
+    /* Definitions of the vertex input prolog functions. When NULL, they are
+     * declared extern and linked into the pipeline. */
+    const char *vi_prolog;
++
++   /* The stage is compiled apart from the one it passes varyings to or from
++    * (a pipeline library): every user varying is a whole vec4, so a vertex
++    * shader's outputs and a fragment shader's inputs match whatever
++    * components each uses. */
++   bool separate_varyings;
+ };
+ 
+ /* Assumes nir_shader_gather_info has been called beforehand. */
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 8b03569..cf1178f 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -16,6 +16,7 @@
+ #include "kk_physical_device.h"
+ #include "kk_query_pool.h"
+ #include "kk_shader.h"
++#include "kk_gpl.h"
+ #include "kk_vi_prolog.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+@@ -1005,16 +1006,31 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
+    bool vi_prolog_dirty =
+       vs->info.vs.vi_prolog &&
+       (IS_DIRTY(VI) || IS_DIRTY(VI_BINDINGS_VALID) || gfx->vi_prolog_pending);
+-   if (IS_SHADER_DIRTY(VERTEX) || vi_prolog_dirty) {
++   /* A pipeline linked from libraries has its render pipeline made for the
++    * fragment shader and the fragment output state at draw time */
++   bool link_dirty =
++      vs->info.is_library &&
++      (IS_SHADER_DIRTY(FRAGMENT) || IS_DIRTY(CB_LOGIC_OP_ENABLE) ||
++       IS_DIRTY(CB_ATTACHMENT_COUNT) || IS_DIRTY(CB_COLOR_WRITE_ENABLES) ||
++       IS_DIRTY(CB_BLEND_ENABLES) || IS_DIRTY(CB_BLEND_EQUATIONS) ||
++       IS_DIRTY(CB_WRITE_MASKS) || IS_DIRTY(MS_RASTERIZATION_SAMPLES) ||
++       IS_DIRTY(MS_ALPHA_TO_COVERAGE_ENABLE) ||
++       IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) || IS_DIRTY(COLOR_ATTACHMENT_MAP));
++   if (IS_SHADER_DIRTY(VERTEX) || vi_prolog_dirty || link_dirty) {
+       mtl_render_pipeline_state *pipeline = vs->pipeline.gfx.render;
+       gfx->vi_prolog_pending = false;
+-      if (vs->info.vs.vi_prolog) {
++      if (vs->info.is_library) {
++         pipeline =
++            kk_gpl_pipeline(cmd, vs, cmd->state.shaders[MESA_SHADER_FRAGMENT],
++                            &gfx->vi_prolog_pending);
++      } else if (vs->info.vs.vi_prolog) {
+          struct kk_vi_prolog_key key;
+          kk_vi_prolog_key_init(&key, &vs->info, dyn->vi);
+          pipeline =
+             kk_vi_prolog_pipeline(device, vs, &key, &gfx->vi_prolog_pending);
+       }
+-      if (IS_SHADER_DIRTY(VERTEX) || pipeline != gfx->render_pipeline) {
++      if (pipeline &&
++          (IS_SHADER_DIRTY(VERTEX) || pipeline != gfx->render_pipeline)) {
+          mtl_render_set_pipeline_state(enc, pipeline);
+          gfx->render_pipeline = pipeline;
+       }
+@@ -1553,6 +1569,9 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
+       memcpy(desc->root.draw.blend_constant, dyn->cb.blend_constants,
+              sizeof(dyn->cb.blend_constants));
+       desc->root_dirty = true;
++
++      /* Fixed-function blending, for pipelines linked from libraries */
++      mtl_set_blend_color(enc, dyn->cb.blend_constants);
+    }
+ 
+    if (IS_DIRTY(VI) || IS_DIRTY(VI_BINDINGS_VALID) ||
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index c923929..649e153 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -339,6 +339,8 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+       goto fail_lib;
+    memset(dev->xfb_scratch->cpu, 0, KK_XFB_SCRATCH_SIZE);
+ 
++   simple_mtx_init(&dev->gpl_lock, mtx_plain);
++
+    if (!util_queue_init(
+           &dev->vi_prolog_queue, "kk_vi_prolog", 64, 1,
+           UTIL_QUEUE_INIT_RESIZE_IF_FULL | UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY,
+@@ -400,6 +402,11 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+    /* Meta first since it may destroy Vulkan objects */
+    kk_device_finish_meta(dev);
+    util_queue_destroy(&dev->vi_prolog_queue);
++   if (dev->gpl_empty_fs)
++      mtl_release(dev->gpl_empty_fs);
++   if (dev->gpl_empty_fs_library)
++      mtl_release(dev->gpl_empty_fs_library);
++   simple_mtx_destroy(&dev->gpl_lock);
+    kk_device_finish_lib(dev);
+    kk_query_table_finish(dev, &dev->occlusion_queries);
+    kk_destroy_sampler_heap(dev, &dev->samplers);
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index a7778cc..b9ce246 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -19,6 +19,7 @@
+ #include "libkk_shaders.h"
+ 
+ #include "util/u_dynarray.h"
++#include "util/simple_mtx.h"
+ #include "util/u_queue.h"
+ 
+ #include "vk_device.h"
+@@ -114,6 +115,12 @@ struct kk_device {
+    /* Compiles render pipelines for new vertex input layouts in the
+     * background, see kk_vi_prolog.c */
+    struct util_queue vi_prolog_queue;
++
++   /* Fragment function of pipelines linked from libraries without a
++    * fragment shader, made at the first (kk_gpl.c) */
++   simple_mtx_t gpl_lock;
++   mtl_library *gpl_empty_fs_library;
++   mtl_function_descriptor *gpl_empty_fs;
+ };
+ 
+ /* kk_device::xfb_scratch holds KK_XFB_ZERO_SIZE bytes that stay zero, the
+diff --git a/src/kosmickrisp/vulkan/kk_gpl.c b/src/kosmickrisp/vulkan/kk_gpl.c
+new file mode 100644
+index 0000000..6a0e0eb
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_gpl.c
+@@ -0,0 +1,341 @@
++/*
++ * Copyright 2026 macwl contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++/* VK_EXT_graphics_pipeline_library.
++ *
++ * The common runtime compiles a library's stages on their own, with only that
++ * library's state, and a pipeline linked from libraries reuses them as they
++ * are. KosmicKrisp otherwise builds a stage with the whole pipeline's state
++ * (vertex fetch from the vertex input state, blending from the color blend
++ * state) and one Metal render pipeline from both stages at once.
++ *
++ * A stage compiled into a library (kk_shader_info::is_library) is built
++ * without the other libraries' state instead: the vertex shader fetches
++ * through vertex input prologs (kk_vi_prolog.c), the fragment shader writes
++ * its outputs unblended, and varyings are whole vec4s so the two match
++ * whatever each one uses. Its MSL is compiled to AIR at once, which is most of
++ * the cost of a render pipeline (Metal's frontend). Linking, at the first draw
++ * with a combination of vertex shader, fragment shader and fragment output
++ * state, makes the render pipeline from the two AIR functions with
++ * fixed-function blending, which costs Metal's backend only.
++ */
++
++#include "kk_gpl.h"
++
++#include "kk_cmd_buffer.h"
++#include "kk_device.h"
++#include "kk_format.h"
++#include "kk_physical_device.h"
++#include "kk_shader.h"
++#include "kk_vi_prolog.h"
++
++#include "kosmickrisp/bridge/mtl_bridge.h"
++#include "kosmickrisp/bridge/vk_to_mtl_map.h"
++
++#include "util/format/u_format.h"
++#include "util/hash_table.h"
++#include "util/log.h"
++#include "util/ralloc.h"
++#include "util/simple_mtx.h"
++#include "util/u_atomic.h"
++#include "vk_format.h"
++#include "vk_graphics_state.h"
++
++/* What a linked render pipeline depends on besides its two shaders */
++struct kk_gpl_key {
++   uint64_t fs_id;
++   /* enum mtl_pixel_format, by color attachment location */
++   uint32_t formats[MAX_DRAW_BUFFERS];
++   struct mtl_blend_attachment blend[MAX_DRAW_BUFFERS];
++   uint32_t view_mask;
++   uint8_t samples;
++   uint8_t topology;
++   bool alpha_to_coverage;
++};
++
++struct kk_gpl_link {
++   struct kk_gpl_key key;
++   /* Without vertex input prologs */
++   mtl_render_pipeline_state *pipeline;
++   /* With */
++   struct kk_vi_prologs *prologs;
++};
++
++struct kk_gpl_links {
++   simple_mtx_t lock;
++   /* struct kk_gpl_key -> struct kk_gpl_link */
++   struct hash_table *links;
++};
++
++static uint64_t kk_gpl_next_id;
++
++static uint32_t
++key_hash(const void *key)
++{
++   return _mesa_hash_data(key, sizeof(struct kk_gpl_key));
++}
++
++static bool
++key_equal(const void *a, const void *b)
++{
++   return memcmp(a, b, sizeof(struct kk_gpl_key)) == 0;
++}
++
++VkResult
++kk_gpl_prepare_stage(struct kk_device *dev, struct kk_shader *shader)
++{
++   struct kk_physical_device *pdev = kk_device_physical(dev);
++   const struct msl_compile_data *data = &shader->msl_data[shader->info.stage];
++
++   shader->gpl_library = mtl_new_library(
++      dev->mtl_compiler_handle, data->code, pdev->info.msl_version,
++      MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++   if (!shader->gpl_library)
++      return VK_ERROR_INVALID_SHADER_NV;
++
++   shader->gpl_function = mtl_new_library_function_descriptor(
++      shader->gpl_library, data->entrypoint_name);
++   shader->gpl_id = p_atomic_inc_return(&kk_gpl_next_id);
++
++   if (shader->info.stage == MESA_SHADER_VERTEX) {
++      struct kk_gpl_links *l = rzalloc(NULL, struct kk_gpl_links);
++      if (!l)
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++      l->links = _mesa_hash_table_create(l, key_hash, key_equal);
++      if (!l->links) {
++         ralloc_free(l);
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++      }
++      simple_mtx_init(&l->lock, mtx_plain);
++      shader->gpl_links = l;
++   }
++
++   return VK_SUCCESS;
++}
++
++void
++kk_gpl_destroy_stage(struct kk_shader *shader)
++{
++   struct kk_gpl_links *l = shader->gpl_links;
++   if (l) {
++      hash_table_foreach(l->links, entry) {
++         struct kk_gpl_link *link = entry->data;
++         kk_vi_prologs_free(link->prologs);
++         if (link->pipeline)
++            mtl_release(link->pipeline);
++      }
++      simple_mtx_destroy(&l->lock);
++      ralloc_free(l);
++      shader->gpl_links = NULL;
++   }
++   if (shader->gpl_function)
++      mtl_release(shader->gpl_function);
++   if (shader->gpl_library)
++      mtl_release(shader->gpl_library);
++   shader->gpl_function = NULL;
++   shader->gpl_library = NULL;
++}
++
++/* VkBlendFactor -> MTLBlendFactor */
++static uint8_t
++blend_factor(uint8_t f)
++{
++   static const uint8_t map[] = {
++      [VK_BLEND_FACTOR_ZERO] = 0,
++      [VK_BLEND_FACTOR_ONE] = 1,
++      [VK_BLEND_FACTOR_SRC_COLOR] = 2,
++      [VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR] = 3,
++      [VK_BLEND_FACTOR_DST_COLOR] = 6,
++      [VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR] = 7,
++      [VK_BLEND_FACTOR_SRC_ALPHA] = 4,
++      [VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA] = 5,
++      [VK_BLEND_FACTOR_DST_ALPHA] = 8,
++      [VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA] = 9,
++      [VK_BLEND_FACTOR_CONSTANT_COLOR] = 11,
++      [VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR] = 12,
++      [VK_BLEND_FACTOR_CONSTANT_ALPHA] = 13,
++      [VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA] = 14,
++      [VK_BLEND_FACTOR_SRC_ALPHA_SATURATE] = 10,
++      [VK_BLEND_FACTOR_SRC1_COLOR] = 15,
++      [VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR] = 16,
++      [VK_BLEND_FACTOR_SRC1_ALPHA] = 17,
++      [VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA] = 18,
++   };
++   return f < ARRAY_SIZE(map) ? map[f] : 1;
++}
++
++/* VkColorComponentFlags (R = 1) -> MTLColorWriteMask (R = 8) */
++static uint8_t
++write_mask(uint8_t m)
++{
++   return ((m & 1) << 3) | ((m & 2) << 1) | ((m & 4) >> 1) | ((m & 8) >> 3);
++}
++
++static void
++warn_once(bool *warned, const char *what)
++{
++   if (!p_atomic_xchg(warned, true))
++      mesa_logw("kk: %s with a pipeline linked from libraries is not "
++                "supported; drawn without it",
++                what);
++}
++
++static void
++key_init(struct kk_gpl_key *key, struct kk_cmd_buffer *cmd,
++         struct kk_shader *fs)
++{
++   const struct vk_dynamic_graphics_state *dyn =
++      &cmd->vk.dynamic_graphics_state;
++   const struct kk_rendering_state *render = &cmd->state.gfx.render;
++   static bool warned_logic_op, warned_advanced;
++
++   memset(key, 0, sizeof(*key));
++   key->fs_id = fs ? fs->gpl_id : 0;
++
++   if (dyn->cb.logic_op_enable)
++      warn_once(&warned_logic_op, "a logic op");
++
++   for (uint32_t i = 0; i < render->color_att_count; i++) {
++      uint8_t location = dyn->cal.color_map[i];
++      VkFormat format = render->color_att[i].vk_format;
++      if (location == MESA_VK_ATTACHMENT_UNUSED ||
++          location >= MAX_DRAW_BUFFERS || format == VK_FORMAT_UNDEFINED)
++         continue;
++
++      key->formats[location] = vk_format_to_mtl_pixel_format(format);
++
++      const struct vk_color_blend_attachment_state *att =
++         &dyn->cb.attachments[i];
++      struct mtl_blend_attachment *blend = &key->blend[location];
++      bool write = dyn->cb.color_write_enables & BITFIELD_BIT(i);
++      blend->write_mask = write ? write_mask(att->write_mask) : 0;
++
++      enum pipe_format pformat = vk_format_to_pipe_format(format);
++      if (!att->blend_enable || util_format_is_pure_integer(pformat))
++         continue;
++      if (att->color_blend_op >= VK_BLEND_OP_ZERO_EXT) {
++         warn_once(&warned_advanced, "advanced blending");
++         continue;
++      }
++
++      blend->enable = true;
++      blend->src_rgb = blend_factor(att->src_color_blend_factor);
++      blend->dst_rgb = blend_factor(att->dst_color_blend_factor);
++      blend->op_rgb = att->color_blend_op;
++      blend->src_alpha = blend_factor(att->src_alpha_blend_factor);
++      blend->dst_alpha = blend_factor(att->dst_alpha_blend_factor);
++      blend->op_alpha = att->alpha_blend_op;
++   }
++
++   uint32_t samples = dyn->ms.rasterization_samples;
++   if (!samples)
++      samples = render->samples;
++   key->samples = MAX2(samples, 1);
++   key->alpha_to_coverage = dyn->ms.alpha_to_coverage_enable;
++   key->topology = vk_primitive_topology_to_mtl_primitive_topology_class(
++      dyn->ia.primitive_topology);
++   key->view_mask = render->view_mask;
++}
++
++static mtl_function_descriptor *
++empty_fs(struct kk_device *dev)
++{
++   struct kk_physical_device *pdev = kk_device_physical(dev);
++
++   simple_mtx_lock(&dev->gpl_lock);
++   if (!dev->gpl_empty_fs) {
++      static const char *src = "#include <metal_stdlib>\n"
++                               "using namespace metal;\n"
++                               "fragment void kk_gpl_empty_fs() {}\n";
++      dev->gpl_empty_fs_library = mtl_new_library(
++         dev->mtl_compiler_handle, src, pdev->info.msl_version,
++         MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++      if (dev->gpl_empty_fs_library)
++         dev->gpl_empty_fs = mtl_new_library_function_descriptor(
++            dev->gpl_empty_fs_library, "kk_gpl_empty_fs");
++   }
++   simple_mtx_unlock(&dev->gpl_lock);
++   return dev->gpl_empty_fs;
++}
++
++static void
++link_create(struct kk_device *dev, struct kk_gpl_link *link,
++            struct kk_shader *vs, struct kk_shader *fs)
++{
++   const struct kk_gpl_key *key = &link->key;
++
++   mtl_function_descriptor *fragment = fs ? fs->gpl_function : empty_fs(dev);
++   if (!vs->gpl_function || !fragment)
++      return;
++
++   mtl_render_pipeline_descriptor *desc = mtl_new_render_pipeline_descriptor();
++   mtl_render_pipeline_descriptor_set_vertex_shader(desc, vs->gpl_function);
++   mtl_render_pipeline_descriptor_set_fragment_shader(desc, fragment);
++   mtl_render_pipeline_descriptor_set_input_primitive_topology(desc,
++                                                               key->topology);
++   for (uint32_t i = 0; i < MAX_DRAW_BUFFERS; i++) {
++      if (key->formats[i] == MTL_PIXEL_FORMAT_INVALID)
++         continue;
++      mtl_render_pipeline_descriptor_set_color_attachment_format(
++         desc, i, key->formats[i]);
++      mtl_render_pipeline_descriptor_set_color_attachment_blend(
++         desc, i, &key->blend[i]);
++   }
++   if (key->view_mask)
++      mtl_render_pipeline_descriptor_set_max_vertex_amplification_count(
++         desc, util_bitcount(key->view_mask));
++   mtl_render_pipeline_descriptor_set_raster_sample_count(desc, key->samples);
++   mtl_render_pipeline_descriptor_set_alpha_to_coverage(
++      desc, key->alpha_to_coverage);
++
++   if (vs->info.vs.vi_prolog)
++      link->prologs = kk_vi_prologs_new(dev, &vs->info, desc);
++   else
++      link->pipeline = mtl_new_render_pipeline(dev->mtl_compiler_handle, desc);
++
++   mtl_release(desc);
++}
++
++mtl_render_pipeline_state *
++kk_gpl_pipeline(struct kk_cmd_buffer *cmd, struct kk_shader *vs,
++                struct kk_shader *fs, bool *pending)
++{
++   struct kk_device *dev = kk_cmd_buffer_device(cmd);
++   struct kk_gpl_links *l = vs->gpl_links;
++
++   *pending = false;
++   if (!l)
++      return NULL;
++
++   struct kk_gpl_key key;
++   key_init(&key, cmd, fs);
++   uint32_t hash = key_hash(&key);
++
++   simple_mtx_lock(&l->lock);
++   struct hash_entry *entry =
++      _mesa_hash_table_search_pre_hashed(l->links, hash, &key);
++   struct kk_gpl_link *link = entry ? entry->data : NULL;
++   if (!link) {
++      link = rzalloc(l, struct kk_gpl_link);
++      if (link) {
++         link->key = key;
++         link_create(dev, link, vs, fs);
++         _mesa_hash_table_insert_pre_hashed(l->links, hash, &link->key, link);
++      }
++   }
++   simple_mtx_unlock(&l->lock);
++
++   if (!link)
++      return NULL;
++
++   if (link->prologs) {
++      struct kk_vi_prolog_key vi_key;
++      kk_vi_prolog_key_init(&vi_key, &vs->info,
++                            cmd->vk.dynamic_graphics_state.vi);
++      return kk_vi_prologs_get(dev, link->prologs, &vs->info, &vi_key,
++                               pending);
++   }
++   return link->pipeline;
++}
+diff --git a/src/kosmickrisp/vulkan/kk_gpl.h b/src/kosmickrisp/vulkan/kk_gpl.h
+new file mode 100644
+index 0000000..9d34f4e
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_gpl.h
+@@ -0,0 +1,33 @@
++/*
++ * Copyright 2026 macwl contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef KK_GPL_H
++#define KK_GPL_H 1
++
++#include "kk_private.h"
++
++#include "kosmickrisp/bridge/mtl_types.h"
++
++struct kk_cmd_buffer;
++struct kk_device;
++struct kk_shader;
++
++/* A stage compiled alone into a graphics pipeline library: compile its MSL
++ * to AIR now, the expensive part of a render pipeline, and keep it for the
++ * render pipelines it's linked into. */
++VkResult kk_gpl_prepare_stage(struct kk_device *dev, struct kk_shader *shader);
++void kk_gpl_destroy_stage(struct kk_shader *shader);
++
++/* The render pipeline linking the bound library vertex shader with the bound
++ * fragment shader (or none) and the command buffer's fragment output state:
++ * attachment formats, blending, sample count. Made at its first use and kept
++ * with the vertex shader. With vertex input prologs, *pending as for
++ * kk_vi_prolog_pipeline(). NULL if Metal refused it. */
++mtl_render_pipeline_state *kk_gpl_pipeline(struct kk_cmd_buffer *cmd,
++                                           struct kk_shader *vs,
++                                           struct kk_shader *fs,
++                                           bool *pending);
++
++#endif /* KK_GPL_H */
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 9d26ec1..c5cc2e4 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -180,6 +180,8 @@ kk_get_device_extensions(const struct kk_instance *instance,
+       .EXT_depth_clip_control = true,
+       .EXT_depth_clip_enable = true,
+       .EXT_extended_dynamic_state3 = true,
++      .EXT_graphics_pipeline_library = pdev->settings.gpl,
++      .KHR_pipeline_library = pdev->settings.gpl,
+       .EXT_external_memory_metal = true,
+       .EXT_external_memory_host = true,
+       .EXT_hdr_metadata = true,
+@@ -526,6 +528,9 @@ kk_get_device_features(
+       /* VK_EXT_vertex_input_dynamic_state */
+       .vertexInputDynamicState = true,
+ 
++      /* VK_EXT_graphics_pipeline_library */
++      .graphicsPipelineLibrary = supported_extensions->EXT_graphics_pipeline_library,
++
+       /* EXT_ycbcr_2plane_444_formats */
+       .ycbcr2plane444Formats = true,
+    };
+@@ -1110,6 +1115,7 @@ kk_parse_environment_options(struct kk_physical_device *pdev)
+    settings->gpu_capture_enabled =
+       debug_get_bool_option("MESA_KK_GPU_CAPTURE", false);
+    settings->d3d_float = debug_get_bool_option("MESA_KK_D3D_FLOAT", false);
++   settings->gpl = debug_get_bool_option("MESA_KK_GPL", false);
+ 
+    if (settings->gpu_capture_enabled) {
+       settings->gpu_capture_dir =
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.h b/src/kosmickrisp/vulkan/kk_physical_device.h
+index 6be7372..bd908a1 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.h
++++ b/src/kosmickrisp/vulkan/kk_physical_device.h
+@@ -58,6 +58,8 @@ struct kk_env_settings {
+    uint64_t disabled_workarounds;
+    /* MESA_KK_D3D_FLOAT: nir_to_msl_options::d3d_float */
+    bool d3d_float;
++   /* MESA_KK_GPL: VK_EXT_graphics_pipeline_library (kk_gpl.c) */
++   bool gpl;
+ };
+ 
+ struct kk_physical_device {
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index e60dad9..a8e3a85 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -15,6 +15,7 @@
+ #include "kk_nir_lower_vbo.h"
+ #include "kk_physical_device.h"
+ #include "kk_sampler.h"
++#include "kk_gpl.h"
+ #include "kk_vi_prolog.h"
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+@@ -39,6 +40,10 @@
+ /* Temporary instrumentation (KK_TIMING=1, KK_NONCE=N): not for upstream. */
+ static thread_local int64_t kk_t_vslib, kk_t_fslib, kk_t_pso;
+ static thread_local const char *kk_vs_name, *kk_fs_name;
++
++/* Set while kk_compile_shaders() compiles stages into a graphics pipeline
++ * library, without the other libraries' state (kk_gpl.c) */
++static thread_local bool kk_compiling_library;
+ static bool
+ kk_timing(void)
+ {
+@@ -388,7 +393,9 @@ kk_hw_vs_is_point(const nir_shader *nir,
+    if (nir->info.stage == MESA_SHADER_TESS_EVAL)
+       return nir->info.tess.point_mode;
+ 
+-   return state->ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
++   /* A library's vertex shader doesn't know its topology */
++   return state->ia &&
++          state->ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+ }
+ 
+ static void
+@@ -581,7 +588,9 @@ kk_lower_fs(struct kk_device *dev, nir_shader *nir,
+ 
+    NIR_PASS(_, nir, msl_nir_fs_force_output_signedness, rts);
+ 
+-   if (state->rp->depth_attachment_format == VK_FORMAT_UNDEFINED ||
++   /* A library's fragment shader doesn't know its attachments */
++   if ((state->rp->depth_attachment_format == VK_FORMAT_UNDEFINED &&
++        !kk_compiling_library) ||
+        nir->info.fs.early_fragment_tests) {
+       NIR_PASS(_, nir, msl_nir_fs_remove_depth_write);
+    }
+@@ -754,7 +763,8 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
+ 
+    /* Massage IO related variables to please Metal */
+    if (nir->info.stage == MESA_SHADER_VERTEX) {
+-      NIR_PASS(_, nir, kk_nir_lower_vs_multiview, state->mv->view_mask);
++      NIR_PASS(_, nir, kk_nir_lower_vs_multiview,
++               state->mv ? state->mv->view_mask : 0);
+ 
+       /* kk_nir_lower_vs_multiview may create a temporary array to assign the
+        * correct view index. Since we don't handle derefs, we need to get rid of
+@@ -763,7 +773,8 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
+                glsl_get_natural_size_align_bytes,
+                glsl_get_natural_size_align_bytes);
+    } else if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+-      NIR_PASS(_, nir, kk_nir_lower_fs_multiview, state->mv->view_mask);
++      NIR_PASS(_, nir, kk_nir_lower_fs_multiview,
++               state->mv ? state->mv->view_mask : 0);
+ 
+       /* Run before nir_lower_input_attachments() below, which rewrites the
+        * subpass loads it looks for. */
+@@ -941,6 +952,8 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
+    ralloc_free((void *)shader->pre_gs.entrypoint_name);
+    ralloc_free((void *)shader->pre_gs.code);
+ 
++   kk_gpl_destroy_stage(shader);
++
+    vk_shader_free(&dev->vk, pAllocator, &shader->vk);
+ }
+ 
+@@ -1148,6 +1161,7 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
+       .disabled_workarounds = pdev->settings.disabled_workarounds,
+       .d3d_float = pdev->settings.d3d_float,
+       .vi_prolog = vi_prolog,
++      .separate_varyings = kk_compiling_library,
+    };
+ 
+    if (!apply_wa19)
+@@ -1334,12 +1348,12 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
+             count->info.stage = MESA_SHADER_COMPUTE;
+             memset(&count->info.cs, 0, sizeof(count->info.cs));
+             count->xfb_info = NULL;
+-            kk_compile_msl(pdev, count, state, &shader->gs_count, apply_wa19);
++            kk_compile_msl(pdev, count, state, NULL, &shader->gs_count, apply_wa19);
+          }
+ 
+          /* Advances the buffer offsets and counts queries before the GS */
+          msl_preprocess_nir(pre_gs);
+-         kk_compile_msl(pdev, pre_gs, state, &shader->pre_gs, false);
++         kk_compile_msl(pdev, pre_gs, state, NULL, &shader->pre_gs, false);
+       } else {
+          ralloc_free(count);
+          ralloc_free(pre_gs);
+@@ -2037,13 +2051,71 @@ kk_xfb_passthrough_create(nir_shader *last, nir_shader *tcs,
+    return xfb;
+ }
+ 
++/* Whether the stages are compiled into a graphics pipeline library, without
++ * the state of the libraries they'll be linked with (kk_gpl.c). The runtime
++ * compiles a library's stages with only the library's state, and a pipeline
++ * linked from libraries without link time optimization doesn't compile. A
++ * library is told apart by what its state lacks: fragment output state for
++ * pre-rasterization shaders (no attachment info, or none of the multisample
++ * state a monolithic pipeline that rasterizes has), a vertex shader for a
++ * fragment shader. A monolithic pipeline with rasterization discarded looks
++ * the same, and is linked at its first draw like one. */
++static bool
++kk_is_library_compile(struct kk_physical_device *pdev, uint32_t shader_count,
++                      const struct vk_shader_compile_info *infos,
++                      const struct vk_graphics_pipeline_state *state)
++{
++   if (!pdev->settings.gpl || state == NULL)
++      return false;
++
++   bool has_vs = false, has_fs = false;
++   for (uint32_t i = 0u; i < shader_count; ++i) {
++      has_vs |= infos[i].stage == MESA_SHADER_VERTEX;
++      has_fs |= infos[i].stage == MESA_SHADER_FRAGMENT;
++   }
++
++   if (has_fs && !has_vs)
++      return true;
++
++   if (!has_vs)
++      return false;
++
++   /* Without a fragment shader: a pre-rasterization library, whatever else
++    * it holds, or a monolithic pipeline drawing depth only or discarding
++    * rasterization, which links at its first draw like one. */
++   if (!has_fs)
++      return true;
++
++   /* Both stages, without the fragment output or vertex input state (the
++    * runtime always fills input assembly state with vertex input state) */
++   bool fo_known =
++      state->rp && vk_render_pass_state_has_attachment_info(state->rp);
++   return !fo_known || state->ia == NULL;
++}
++
++/* What a library can't hold yet: stages running as compute before the render
++ * pipeline (tessellation, geometry) and transform feedback. */
++static bool
++kk_library_compile_supported(uint32_t shader_count,
++                             const struct vk_shader_compile_info *infos)
++{
++   for (uint32_t i = 0u; i < shader_count; ++i) {
++      if (infos[i].stage != MESA_SHADER_VERTEX &&
++          infos[i].stage != MESA_SHADER_FRAGMENT)
++         return false;
++      if (infos[i].nir->xfb_info != NULL)
++         return false;
++   }
++   return true;
++}
++
+ static VkResult
+-kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+-                   struct vk_shader_compile_info *infos,
+-                   const struct vk_graphics_pipeline_state *state,
+-                   const struct vk_features *enabled_features,
+-                   const VkAllocationCallbacks *pAllocator,
+-                   struct vk_shader **shaders_out)
++kk_compile_shaders_impl(struct vk_device *device, uint32_t shader_count,
++                        struct vk_shader_compile_info *infos,
++                        const struct vk_graphics_pipeline_state *state,
++                        const struct vk_features *enabled_features,
++                        const VkAllocationCallbacks *pAllocator,
++                        struct vk_shader **shaders_out, bool library)
+ {
+    VkResult result = VK_SUCCESS;
+    struct kk_device *dev = container_of(device, struct kk_device, vk);
+@@ -2087,6 +2159,11 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+          xfb_index = i;
+       }
+ 
++      /* Linking would tell a stage what follows it; a library's stage is
++       * told by the runtime */
++      if (library && (info->next_stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT))
++         nir->info.next_stage = MESA_SHADER_FRAGMENT;
++
+       msl_preprocess_nir_workarounds(nir, pdev->settings.disabled_workarounds);
+       kk_lower_nir(dev, nir, emulated_stage, info->robustness,
+                    info->set_layout_count, info->set_layouts, state, features);
+@@ -2107,7 +2184,8 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+     * require both vertex and fragment, we may need to provide a pass-through
+     * fragment. */
+    uint32_t total_shaders = shader_count;
+-   if (state && infos[shader_count - 1u].stage != MESA_SHADER_FRAGMENT) {
++   if (state && !library &&
++       infos[shader_count - 1u].stage != MESA_SHADER_FRAGMENT) {
+       nir_shaders[shader_count] =
+          get_empty_nir(dev, MESA_SHADER_FRAGMENT, state, features);
+       total_shaders += 1u;
+@@ -2125,13 +2203,17 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+       apply_wa19 = !(pdev->settings.disabled_workarounds & BITFIELD64_BIT(19));
+    }
+ 
+-   nir_opt_varyings_bulk(nir_shaders, total_shaders, true, UINT32_MAX,
+-                         UINT32_MAX, nir_opts, NULL);
+-   /* Second pass is required because some dEQP-VK.glsl.matrix.sub.dynamic.*
+-    * would fail otherwise due to vertex outputting vec4 while fragments reading
+-    * vec3 when in reality only vec3 is needed. */
+-   nir_opt_varyings_bulk(nir_shaders, total_shaders, true, UINT32_MAX,
+-                         UINT32_MAX, nir_opts, NULL);
++   /* A library's stages keep their whole interface: they're linked with
++    * stages compiled apart. */
++   if (!library) {
++      nir_opt_varyings_bulk(nir_shaders, total_shaders, true, UINT32_MAX,
++                            UINT32_MAX, nir_opts, NULL);
++      /* Second pass is required because some dEQP-VK.glsl.matrix.sub.dynamic.*
++       * would fail otherwise due to vertex outputting vec4 while fragments
++       * reading vec3 when in reality only vec3 is needed. */
++      nir_opt_varyings_bulk(nir_shaders, total_shaders, true, UINT32_MAX,
++                            UINT32_MAX, nir_opts, NULL);
++   }
+ 
+    /* The stage capturing transform feedback is linked to the FS. Describe the
+     * passthrough GS for it, compile a copy feeding that GS, and lower it for
+@@ -2210,7 +2292,18 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+     * 2. Graphics with all stages (since we don't support GPL nor shader
+     * objects for now). This will be addressed later.
+     */
+-   if (shaders[0]->vk.stage == MESA_SHADER_COMPUTE) {
++   if (library) {
++      /* Each stage to AIR now; render pipelines are linked at draw time */
++      for (uint32_t i = 0; i < shader_count && result == VK_SUCCESS; i++) {
++         int64_t t0 = os_time_get_nano();
++         shaders[i]->info.is_library = true;
++         result = kk_gpl_prepare_stage(dev, shaders[i]);
++         if (kk_timing())
++            fprintf(stderr, "kk-time library stage %u nir %.2f lib %.2f ms\n",
++                    shaders[i]->info.stage, (t0 - t_start) / 1e6,
++                    (os_time_get_nano() - t0) / 1e6);
++      }
++   } else if (shaders[0]->vk.stage == MESA_SHADER_COMPUTE) {
+       struct kk_shader *s = shaders[0];
+       uint32_t local_size_threads = s->info.cs.local_size.x *
+                                     s->info.cs.local_size.y *
+@@ -2253,6 +2346,49 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+    return result;
+ }
+ 
++static VkResult
++kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
++                   struct vk_shader_compile_info *infos,
++                   const struct vk_graphics_pipeline_state *state,
++                   const struct vk_features *enabled_features,
++                   const VkAllocationCallbacks *pAllocator,
++                   struct vk_shader **shaders_out)
++{
++   struct kk_device *dev = container_of(device, struct kk_device, vk);
++   struct kk_physical_device *pdev = kk_device_physical(dev);
++
++   bool library = kk_is_library_compile(pdev, shader_count, infos, state);
++   if (getenv("KK_GPL_DEBUG") && state) {
++      fprintf(stderr, "kk-gpl compile:");
++      for (uint32_t i = 0; i < shader_count; i++)
++         fprintf(stderr, " %s(next %x)", _mesa_shader_stage_to_abbrev(infos[i].stage),
++                 infos[i].next_stage_mask);
++      fprintf(stderr,
++              " library %d vi %p ia %p rs %p ms %p cb %p mv %p rp %p info %d\n",
++              library, state->vi, state->ia, state->rs, state->ms, state->cb,
++              state->mv, state->rp,
++              state->rp ? vk_render_pass_state_has_attachment_info(state->rp)
++                        : -1);
++   }
++   if (library && !kk_library_compile_supported(shader_count, infos)) {
++      for (uint32_t i = 0; i < shader_count; i++)
++         ralloc_free(infos[i].nir);
++      memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
++      return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
++                       "kk: no graphics pipeline libraries with "
++                       "tessellation, geometry shaders or transform "
++                       "feedback yet");
++   }
++
++   kk_compiling_library = library;
++   VkResult result =
++      kk_compile_shaders_impl(device, shader_count, infos, state,
++                              enabled_features, pAllocator, shaders_out,
++                              library);
++   kk_compiling_library = false;
++   return result;
++}
++
+ /* A GS and the VS holding its pipeline also carry the GS compute pass. */
+ static bool
+ kk_has_gs_main(const struct kk_shader_info *info)
+@@ -2440,6 +2576,8 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
+       result = kk_compile_compute_pipeline(
+          dev, &shader->msl_data[MESA_SHADER_COMPUTE], local_size_threads,
+          &shader->pipeline.cs);
++   } else if (info.is_library) {
++      result = kk_gpl_prepare_stage(dev, shader);
+    } else if (info.stage == MESA_SHADER_VERTEX) {
+       result = kk_compile_graphics_pipeline(dev, shader);
+    }
+diff --git a/src/kosmickrisp/vulkan/kk_shader.h b/src/kosmickrisp/vulkan/kk_shader.h
+index a9e2216..e99db2c 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.h
++++ b/src/kosmickrisp/vulkan/kk_shader.h
+@@ -57,6 +57,11 @@ struct kk_shader_info {
+    /* Outputs a VS, or a TES followed by a GS, writes for the next stage */
+    uint64_t outputs_written;
+ 
++   /* Compiled alone into a graphics pipeline library, without the state of
++    * the other libraries (VK_EXT_graphics_pipeline_library): no render
++    * pipeline of its own; one is linked at draw time (kk_gpl.c). */
++   bool is_library;
++
+    union {
+       /* Vertex shader is the pipeline, store all relevant data here. */
+       struct {
+@@ -197,6 +202,14 @@ struct kk_shader {
+    /* With info.vs.has_xfb_passthrough, in the VS holding the pipeline */
+    struct kk_xfb_passthrough *xfb;
+    bool is_passthrough;
++
++   /* With info.is_library: the stage compiled to AIR, and for a vertex
++    * shader, the render pipelines linked with it (kk_gpl.c) */
++   mtl_library *gpl_library;
++   mtl_function_descriptor *gpl_function;
++   struct kk_gpl_links *gpl_links;
++   /* Names a fragment shader in its vertex shaders' link keys */
++   uint64_t gpl_id;
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(kk_shader, vk.base, VkShaderEXT,
+diff --git a/src/kosmickrisp/vulkan/kk_vi_prolog.c b/src/kosmickrisp/vulkan/kk_vi_prolog.c
+index 9811481..c4fa2c6 100644
+--- a/src/kosmickrisp/vulkan/kk_vi_prolog.c
++++ b/src/kosmickrisp/vulkan/kk_vi_prolog.c
+@@ -43,7 +43,8 @@
+ struct kk_vi_prolog_variant {
+    struct kk_vi_prolog_key key;
+    struct kk_device *dev;
+-   struct kk_shader *vs;
++   const struct kk_shader_info *info;
++   struct kk_vi_prologs *prologs;
+    /* Signalled when the compile job finished, for destruction */
+    struct util_queue_fence ready;
+    /* Set with release semantics once pipeline is final; pipeline is NULL if
+@@ -280,12 +281,11 @@ kk_vi_prolog_source(void *mem_ctx, const struct kk_shader_info *info,
+ }
+ 
+ static mtl_render_pipeline_state *
+-compile_pipeline(struct kk_device *dev, struct kk_shader *vs,
++compile_pipeline(struct kk_device *dev, const struct kk_shader_info *info,
+                  mtl_render_pipeline_descriptor *base,
+                  const struct kk_vi_prolog_key *key)
+ {
+    struct kk_physical_device *pdev = kk_device_physical(dev);
+-   const struct kk_shader_info *info = &vs->info;
+    unsigned slots = util_bitcount(info->vs.attribs_read);
+ 
+    char *source = kk_vi_prolog_source(NULL, info, key, true);
+@@ -319,40 +319,46 @@ compile_pipeline(struct kk_device *dev, struct kk_shader *vs,
+    return pipeline;
+ }
+ 
+-VkResult
+-kk_vi_prologs_create(struct kk_device *dev, struct kk_shader *vs,
+-                     mtl_render_pipeline_descriptor *descriptor)
++struct kk_vi_prologs *
++kk_vi_prologs_new(struct kk_device *dev, const struct kk_shader_info *info,
++                  mtl_render_pipeline_descriptor *descriptor)
+ {
+-   assert(vs->info.vs.attribs_read);
++   assert(info->vs.attribs_read);
+ 
+    struct kk_vi_prologs *p = rzalloc(NULL, struct kk_vi_prologs);
+    if (!p)
+-      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++      return NULL;
+ 
+    p->variants = _mesa_hash_table_create(p, key_hash, key_equal);
+    if (!p->variants) {
+       ralloc_free(p);
+-      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++      return NULL;
+    }
+ 
+    /* The pipeline that works for every layout is compiled with the shader,
+     * so draws never wait for a compile. */
+-   p->generic = compile_pipeline(dev, vs, descriptor, NULL);
++   p->generic = compile_pipeline(dev, info, descriptor, NULL);
+    if (!p->generic) {
+       ralloc_free(p);
+-      return VK_ERROR_INVALID_SHADER_NV;
++      return NULL;
+    }
+ 
+    simple_mtx_init(&p->lock, mtx_plain);
+    p->descriptor = mtl_render_pipeline_descriptor_copy(descriptor);
+-   vs->vi_prologs = p;
+-   return VK_SUCCESS;
++   return p;
++}
++
++VkResult
++kk_vi_prologs_create(struct kk_device *dev, struct kk_shader *vs,
++                     mtl_render_pipeline_descriptor *descriptor)
++{
++   vs->vi_prologs = kk_vi_prologs_new(dev, &vs->info, descriptor);
++   return vs->vi_prologs ? VK_SUCCESS : VK_ERROR_INVALID_SHADER_NV;
+ }
+ 
+ void
+-kk_vi_prologs_destroy(struct kk_shader *vs)
++kk_vi_prologs_free(struct kk_vi_prologs *p)
+ {
+-   struct kk_vi_prologs *p = vs->vi_prologs;
+    if (!p)
+       return;
+ 
+@@ -366,6 +372,12 @@ kk_vi_prologs_destroy(struct kk_shader *vs)
+    mtl_release(p->descriptor);
+    simple_mtx_destroy(&p->lock);
+    ralloc_free(p);
++}
++
++void
++kk_vi_prologs_destroy(struct kk_shader *vs)
++{
++   kk_vi_prologs_free(vs->vi_prologs);
+    vs->vi_prologs = NULL;
+ }
+ 
+@@ -374,8 +386,8 @@ compile_variant(void *job, void *gdata, int thread_index)
+ {
+    struct kk_vi_prolog_variant *variant = job;
+    variant->pipeline =
+-      compile_pipeline(variant->dev, variant->vs,
+-                       variant->vs->vi_prologs->descriptor, &variant->key);
++      compile_pipeline(variant->dev, variant->info,
++                       variant->prologs->descriptor, &variant->key);
+    p_atomic_set(&variant->done, true);
+ }
+ 
+@@ -383,7 +395,14 @@ mtl_render_pipeline_state *
+ kk_vi_prolog_pipeline(struct kk_device *dev, struct kk_shader *vs,
+                       const struct kk_vi_prolog_key *key, bool *pending)
+ {
+-   struct kk_vi_prologs *p = vs->vi_prologs;
++   return kk_vi_prologs_get(dev, vs->vi_prologs, &vs->info, key, pending);
++}
++
++mtl_render_pipeline_state *
++kk_vi_prologs_get(struct kk_device *dev, struct kk_vi_prologs *p,
++                  const struct kk_shader_info *info,
++                  const struct kk_vi_prolog_key *key, bool *pending)
++{
+    uint32_t hash = key_hash(key);
+ 
+    *pending = false;
+@@ -399,7 +418,8 @@ kk_vi_prolog_pipeline(struct kk_device *dev, struct kk_shader *vs,
+       if (variant) {
+          variant->key = *key;
+          variant->dev = dev;
+-         variant->vs = vs;
++         variant->info = info;
++         variant->prologs = p;
+          util_queue_fence_init(&variant->ready);
+          _mesa_hash_table_insert_pre_hashed(p->variants, hash, &variant->key,
+                                             variant);
+diff --git a/src/kosmickrisp/vulkan/kk_vi_prolog.h b/src/kosmickrisp/vulkan/kk_vi_prolog.h
+index 3fe9d95..3f054fc 100644
+--- a/src/kosmickrisp/vulkan/kk_vi_prolog.h
++++ b/src/kosmickrisp/vulkan/kk_vi_prolog.h
+@@ -41,6 +41,17 @@ VkResult kk_vi_prologs_create(struct kk_device *dev, struct kk_shader *vs,
+                               mtl_render_pipeline_descriptor *descriptor);
+ void kk_vi_prologs_destroy(struct kk_shader *vs);
+ 
++/* The same, held by something other than the shader (a pipeline linked from
++ * libraries): info is the vertex shader's, and must outlive the prologs. */
++struct kk_vi_prologs *
++kk_vi_prologs_new(struct kk_device *dev, const struct kk_shader_info *info,
++                  mtl_render_pipeline_descriptor *descriptor);
++void kk_vi_prologs_free(struct kk_vi_prologs *p);
++mtl_render_pipeline_state *
++kk_vi_prologs_get(struct kk_device *dev, struct kk_vi_prologs *p,
++                  const struct kk_shader_info *info,
++                  const struct kk_vi_prolog_key *key, bool *pending);
++
+ /* Render pipeline for vs with key's layout. The first use of a layout starts
+  * compiling its pipeline in the background and returns the generic one, with
+  * *pending set until the layout's own pipeline is ready. */
+diff --git a/src/kosmickrisp/vulkan/meson.build b/src/kosmickrisp/vulkan/meson.build
+index 59f90dd..9a97fc6 100644
+--- a/src/kosmickrisp/vulkan/meson.build
++++ b/src/kosmickrisp/vulkan/meson.build
+@@ -80,6 +80,8 @@ kk_files = files(
+   'kk_event.c',
+   'kk_format.h',
+   'kk_format.c',
++  'kk_gpl.h',
++  'kk_gpl.c',
+   'kk_image_layout.h',
+   'kk_image_layout.c',
+   'kk_image_view.h',
+-- 
+2.55.0
+

@@ -540,6 +540,34 @@ compositor's commits), warm and with Steam's shader cache invalidated:
   run the guest ~0.8 cores' worth (`sample`), with some contention on
   one futex bucket's lock (~0.2 cores waiting) from the game's job threads.
 
+#### New effects: pipeline libraries
+
+The game's big stutters in play were pipelines it hadn't drawn before
+(an ability's first use): DXVK, without graphics pipeline libraries,
+compiles a whole pipeline at its first draw, and the draw waits. A cold
+one took ~400 ms on average (83% of it Metal's frontend, MSL to AIR), a
+warm one ~8 ms. And the draw-time compiles all went through Venus's
+primary ring, one at a time: the game's 266 cached pipelines took 83-97
+s on it, 16-19 s spread over 8 threads with their own rings.
+
+KosmicKrisp has `VK_EXT_graphics_pipeline_library` now
+(`gpu/kosmickrisp-gpl/`, work in progress, `MESA_KK_GPL=1`, which
+`scripts/steam/run.sh` sets): DXVK compiles each shader as a library on
+its worker threads, each on its own ring, ahead of the draw, and only
+links at the draw (30-60 ms now, most of it Metal's backend; compiling
+that at library time too is next). Deadlock plays with it at the same
+frame rate. Linked pipelines don't do logic ops or emulated formats yet
+(drawn without them, with a warning).
+
+Metal caches its frontend's output by the compiling program's path: a
+render server built in another place (another worktree) compiles
+everything once, cold. And a new KosmicKrisp build changes the pipeline
+cache's UUID: Steam replays its shader cache, and the game's first
+launch compiles every pipeline it had (minutes, Metal's compiler on all
+cores). Twice, right after such a compile (with and without pipeline
+libraries), the game sat on a black screen with its GPU worker idle,
+waiting on something not found yet; the next launch, warm, played.
+
 ## Steam's UI on the GPU
 
 ```sh

@@ -1,0 +1,434 @@
+From 8824282683171f5cb54a39c1292cd767f1898d74 Mon Sep 17 00:00:00 2001
+From: Nilton Perim Neto <niltonperimneto@gmail.com>
+Date: Fri, 20 Nov 2026 08:52:47 -0300
+Subject: [PATCH 6/8] kk: compile vertex input prolog pipelines in the
+ background
+
+Compiling a layout's pipeline when a draw first uses it stalls command
+recording. Compile it on a device queue instead and draw with a pipeline
+linked with the prologs that read the layout from the root table until it
+is ready. That generic pipeline is compiled with the shader, so pipeline
+creation pays the same compile a static pipeline does.
+
+MESA_KK_DEBUG=vi_prolog_sync waits for the layout's pipeline and
+vi_prolog_generic never compiles one, to test either deterministically.
+
+Signed-off-by: Nilton Perim Neto <niltonperimneto@gmail.com>
+Generated-by: LLM
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kosmickrisp/vulkan/kk_cmd_buffer.h |   4 +
+ src/kosmickrisp/vulkan/kk_cmd_draw.c   |  13 +-
+ src/kosmickrisp/vulkan/kk_debug.c      |   2 +
+ src/kosmickrisp/vulkan/kk_debug.h      |   5 +
+ src/kosmickrisp/vulkan/kk_device.c     |  11 ++
+ src/kosmickrisp/vulkan/kk_device.h     |   5 +
+ src/kosmickrisp/vulkan/kk_vi_prolog.c  | 183 +++++++++++++++----------
+ src/kosmickrisp/vulkan/kk_vi_prolog.h  |   6 +-
+ 8 files changed, 152 insertions(+), 77 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index 2ccc27e..92bae7b 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -36,6 +36,8 @@ struct kk_root_descriptor_table {
+          uint32_t buffer_strides[KK_MAX_VBUFS];
+          uint64_t attrib_base[KK_MAX_ATTRIBS];
+          uint32_t attrib_clamps[KK_MAX_ATTRIBS];
++         /* Dynamic vertex input layout, for the generic vertex input
++          * prologs (see kk_vi_prolog.c) */
+          uint32_t attrib_format[KK_MAX_ATTRIBS];
+          uint32_t attrib_divisor[KK_MAX_ATTRIBS];
+          uint32_t attrib_stride[KK_MAX_ATTRIBS];
+@@ -161,6 +163,8 @@ struct kk_graphics_state {
+    mtl_depth_stencil_state *depth_stencil_state;
+    /* Render pipeline bound on the current encoder */
+    mtl_render_pipeline_state *render_pipeline;
++   /* The bound layout's own pipeline is still compiling */
++   bool vi_prolog_pending;
+    mtl_render_pass_descriptor *render_pass_descriptor;
+    bool is_depth_stencil_dynamic;
+    bool is_cull_front_and_back;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 500ffe6..8b03569 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -1000,18 +1000,19 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
+    }
+ 
+    struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
++   /* While a layout's pipeline compiles, draws use the generic one; check
++    * again on every draw until it is ready. */
+    bool vi_prolog_dirty =
+-      vs->info.vs.vi_prolog && (IS_DIRTY(VI) || IS_DIRTY(VI_BINDINGS_VALID));
++      vs->info.vs.vi_prolog &&
++      (IS_DIRTY(VI) || IS_DIRTY(VI_BINDINGS_VALID) || gfx->vi_prolog_pending);
+    if (IS_SHADER_DIRTY(VERTEX) || vi_prolog_dirty) {
+       mtl_render_pipeline_state *pipeline = vs->pipeline.gfx.render;
++      gfx->vi_prolog_pending = false;
+       if (vs->info.vs.vi_prolog) {
+          struct kk_vi_prolog_key key;
+          kk_vi_prolog_key_init(&key, &vs->info, dyn->vi);
+-         pipeline = kk_vi_prolog_pipeline(device, vs, &key);
+-         if (!pipeline) {
+-            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
+-            return;
+-         }
++         pipeline =
++            kk_vi_prolog_pipeline(device, vs, &key, &gfx->vi_prolog_pending);
+       }
+       if (IS_SHADER_DIRTY(VERTEX) || pipeline != gfx->render_pipeline) {
+          mtl_render_set_pipeline_state(enc, pipeline);
+diff --git a/src/kosmickrisp/vulkan/kk_debug.c b/src/kosmickrisp/vulkan/kk_debug.c
+index 4108441..c90b7ad 100644
+--- a/src/kosmickrisp/vulkan/kk_debug.c
++++ b/src/kosmickrisp/vulkan/kk_debug.c
+@@ -11,6 +11,8 @@ const struct debug_named_value debug_flags[] = {
+    {"nir", KK_DEBUG_NIR},
+    {"msl", KK_DEBUG_MSL},
+    {"force_robustness", KK_DEBUG_FORCE_ROBUSTNESS},
++   {"vi_prolog_sync", KK_DEBUG_VI_PROLOG_SYNC},
++   {"vi_prolog_generic", KK_DEBUG_VI_PROLOG_GENERIC},
+    {NULL, 0},
+ };
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_debug.h b/src/kosmickrisp/vulkan/kk_debug.h
+index d29718a..7844d3a 100644
+--- a/src/kosmickrisp/vulkan/kk_debug.h
++++ b/src/kosmickrisp/vulkan/kk_debug.h
+@@ -12,6 +12,11 @@ enum kk_debug {
+    KK_DEBUG_MSL = 1ull << 1,
+    /* Forces robustness for all shaders */
+    KK_DEBUG_FORCE_ROBUSTNESS = 1ull << 2,
++   /* Wait for a new vertex input layout's pipeline instead of drawing with
++    * the generic one while it compiles */
++   KK_DEBUG_VI_PROLOG_SYNC = 1ull << 3,
++   /* Always draw dynamic vertex input with the generic pipeline */
++   KK_DEBUG_VI_PROLOG_GENERIC = 1ull << 4,
+ };
+ 
+ extern enum kk_debug kk_mesa_debug_flags;
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 0c2f436..c923929 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -339,6 +339,14 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+       goto fail_lib;
+    memset(dev->xfb_scratch->cpu, 0, KK_XFB_SCRATCH_SIZE);
+ 
++   if (!util_queue_init(
++          &dev->vi_prolog_queue, "kk_vi_prolog", 64, 1,
++          UTIL_QUEUE_INIT_RESIZE_IF_FULL | UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY,
++          NULL)) {
++      result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++      goto fail_xfb_scratch;
++   }
++
+    if (pdev->settings.gpu_capture_immediately) {
+       mtl_start_gpu_capture(dev->mtl_handle, pdev->settings.gpu_capture_dir);
+       dev->gpu_capture_active = true;
+@@ -348,6 +356,8 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+ 
+    return VK_SUCCESS;
+ 
++fail_xfb_scratch:
++   kk_destroy_bo(dev, dev->xfb_scratch);
+ fail_lib:
+    kk_device_finish_lib(dev);
+ fail_sampler_heap:
+@@ -389,6 +399,7 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+ 
+    /* Meta first since it may destroy Vulkan objects */
+    kk_device_finish_meta(dev);
++   util_queue_destroy(&dev->vi_prolog_queue);
+    kk_device_finish_lib(dev);
+    kk_query_table_finish(dev, &dev->occlusion_queries);
+    kk_destroy_sampler_heap(dev, &dev->samplers);
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index cf14df6..a7778cc 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -19,6 +19,7 @@
+ #include "libkk_shaders.h"
+ 
+ #include "util/u_dynarray.h"
++#include "util/u_queue.h"
+ 
+ #include "vk_device.h"
+ #include "vk_meta.h"
+@@ -109,6 +110,10 @@ struct kk_device {
+    struct kk_bo *xfb_scratch;
+ 
+    bool gpu_capture_active;
++
++   /* Compiles render pipelines for new vertex input layouts in the
++    * background, see kk_vi_prolog.c */
++   struct util_queue vi_prolog_queue;
+ };
+ 
+ /* kk_device::xfb_scratch holds KK_XFB_ZERO_SIZE bytes that stay zero, the
+diff --git a/src/kosmickrisp/vulkan/kk_vi_prolog.c b/src/kosmickrisp/vulkan/kk_vi_prolog.c
+index 4bcb8e2..9811481 100644
+--- a/src/kosmickrisp/vulkan/kk_vi_prolog.c
++++ b/src/kosmickrisp/vulkan/kk_vi_prolog.c
+@@ -33,15 +33,33 @@
+ #include "util/ralloc.h"
+ #include "util/simple_mtx.h"
+ #include "util/string_buffer.h"
++#include "util/u_atomic.h"
+ #include "util/u_math.h"
+ #include "vk_format.h"
+ #include "vk_graphics_state.h"
+ 
++/* A render pipeline for one layout, compiled on the device's vi_prolog
++ * queue. */
++struct kk_vi_prolog_variant {
++   struct kk_vi_prolog_key key;
++   struct kk_device *dev;
++   struct kk_shader *vs;
++   /* Signalled when the compile job finished, for destruction */
++   struct util_queue_fence ready;
++   /* Set with release semantics once pipeline is final; pipeline is NULL if
++    * the compile failed */
++   bool done;
++   mtl_render_pipeline_state *pipeline;
++};
++
+ struct kk_vi_prologs {
+    simple_mtx_t lock;
+-   /* struct kk_vi_prolog_key -> mtl_render_pipeline_state */
+-   struct hash_table *pipelines;
++   /* struct kk_vi_prolog_key -> struct kk_vi_prolog_variant */
++   struct hash_table *variants;
+    mtl_render_pipeline_descriptor *descriptor;
++   /* Linked with prologs that read the layout from the root table. Used
++    * while a layout's own pipeline is compiling. */
++   mtl_render_pipeline_state *generic;
+ };
+ 
+ void
+@@ -261,19 +279,70 @@ kk_vi_prolog_source(void *mem_ctx, const struct kk_shader_info *info,
+    return source;
+ }
+ 
++static mtl_render_pipeline_state *
++compile_pipeline(struct kk_device *dev, struct kk_shader *vs,
++                 mtl_render_pipeline_descriptor *base,
++                 const struct kk_vi_prolog_key *key)
++{
++   struct kk_physical_device *pdev = kk_device_physical(dev);
++   const struct kk_shader_info *info = &vs->info;
++   unsigned slots = util_bitcount(info->vs.attribs_read);
++
++   char *source = kk_vi_prolog_source(NULL, info, key, true);
++   if (KK_DEBUG(MSL))
++      mesa_logi("%s\n", source);
++   mtl_library *library = mtl_new_library(
++      dev->mtl_compiler_handle, source, pdev->info.msl_version,
++      MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++   ralloc_free(source);
++   if (!library)
++      return NULL;
++
++   mtl_function_descriptor *functions[KK_MAX_ATTRIBS];
++   for (unsigned slot = 0; slot < slots; slot++) {
++      char name[16];
++      snprintf(name, sizeof(name), MSL_VI_PROLOG_NAME, slot);
++      functions[slot] = mtl_new_library_function_descriptor(library, name);
++   }
++
++   mtl_render_pipeline_descriptor *descriptor =
++      mtl_render_pipeline_descriptor_copy(base);
++   mtl_render_pipeline_descriptor_set_vertex_linked_functions(descriptor,
++                                                              functions, slots);
++   mtl_render_pipeline_state *pipeline =
++      mtl_new_render_pipeline(dev->mtl_compiler_handle, descriptor);
++
++   mtl_release(descriptor);
++   for (unsigned slot = 0; slot < slots; slot++)
++      mtl_release(functions[slot]);
++   mtl_release(library);
++   return pipeline;
++}
++
+ VkResult
+ kk_vi_prologs_create(struct kk_device *dev, struct kk_shader *vs,
+                      mtl_render_pipeline_descriptor *descriptor)
+ {
++   assert(vs->info.vs.attribs_read);
++
+    struct kk_vi_prologs *p = rzalloc(NULL, struct kk_vi_prologs);
+    if (!p)
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+-   p->pipelines = _mesa_hash_table_create(p, key_hash, key_equal);
+-   if (!p->pipelines) {
++   p->variants = _mesa_hash_table_create(p, key_hash, key_equal);
++   if (!p->variants) {
+       ralloc_free(p);
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
++
++   /* The pipeline that works for every layout is compiled with the shader,
++    * so draws never wait for a compile. */
++   p->generic = compile_pipeline(dev, vs, descriptor, NULL);
++   if (!p->generic) {
++      ralloc_free(p);
++      return VK_ERROR_INVALID_SHADER_NV;
++   }
++
+    simple_mtx_init(&p->lock, mtx_plain);
+    p->descriptor = mtl_render_pipeline_descriptor_copy(descriptor);
+    vs->vi_prologs = p;
+@@ -287,89 +356,65 @@ kk_vi_prologs_destroy(struct kk_shader *vs)
+    if (!p)
+       return;
+ 
+-   hash_table_foreach(p->pipelines, entry)
+-      mtl_release(entry->data);
++   hash_table_foreach(p->variants, entry) {
++      struct kk_vi_prolog_variant *variant = entry->data;
++      util_queue_fence_wait(&variant->ready);
++      util_queue_fence_destroy(&variant->ready);
++      mtl_release(variant->pipeline);
++   }
++   mtl_release(p->generic);
+    mtl_release(p->descriptor);
+    simple_mtx_destroy(&p->lock);
+    ralloc_free(p);
+    vs->vi_prologs = NULL;
+ }
+ 
+-static mtl_render_pipeline_state *
+-compile_pipeline(struct kk_device *dev, struct kk_shader *vs,
+-                 const struct kk_vi_prolog_key *key)
++static void
++compile_variant(void *job, void *gdata, int thread_index)
+ {
+-   struct kk_physical_device *pdev = kk_device_physical(dev);
+-   const struct kk_shader_info *info = &vs->info;
+-   unsigned slots = util_bitcount(info->vs.attribs_read);
+-
+-   mtl_render_pipeline_descriptor *descriptor =
+-      mtl_render_pipeline_descriptor_copy(vs->vi_prologs->descriptor);
+-   mtl_library *library = NULL;
+-   mtl_function_descriptor *functions[KK_MAX_ATTRIBS];
+-
+-   if (slots) {
+-      char *source = kk_vi_prolog_source(NULL, info, key, true);
+-      if (KK_DEBUG(MSL))
+-         mesa_logi("%s\n", source);
+-      library = mtl_new_library(dev->mtl_compiler_handle, source,
+-                                pdev->info.msl_version, MTL_MATH_MODE_FAST,
+-                                MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
+-      ralloc_free(source);
+-      if (!library) {
+-         mtl_release(descriptor);
+-         return NULL;
+-      }
+-
+-      for (unsigned slot = 0; slot < slots; slot++) {
+-         char name[16];
+-         snprintf(name, sizeof(name), MSL_VI_PROLOG_NAME, slot);
+-         functions[slot] = mtl_new_library_function_descriptor(library, name);
+-      }
+-      mtl_render_pipeline_descriptor_set_vertex_linked_functions(
+-         descriptor, functions, slots);
+-   }
+-
+-   mtl_render_pipeline_state *pipeline =
+-      mtl_new_render_pipeline(dev->mtl_compiler_handle, descriptor);
+-
+-   for (unsigned slot = 0; slot < slots; slot++)
+-      mtl_release(functions[slot]);
+-   mtl_release(library);
+-   mtl_release(descriptor);
+-   return pipeline;
++   struct kk_vi_prolog_variant *variant = job;
++   variant->pipeline =
++      compile_pipeline(variant->dev, variant->vs,
++                       variant->vs->vi_prologs->descriptor, &variant->key);
++   p_atomic_set(&variant->done, true);
+ }
+ 
+ mtl_render_pipeline_state *
+ kk_vi_prolog_pipeline(struct kk_device *dev, struct kk_shader *vs,
+-                      const struct kk_vi_prolog_key *key)
++                      const struct kk_vi_prolog_key *key, bool *pending)
+ {
+    struct kk_vi_prologs *p = vs->vi_prologs;
+    uint32_t hash = key_hash(key);
+ 
++   *pending = false;
++   if (KK_DEBUG(VI_PROLOG_GENERIC))
++      return p->generic;
++
+    simple_mtx_lock(&p->lock);
+    struct hash_entry *entry =
+-      _mesa_hash_table_search_pre_hashed(p->pipelines, hash, key);
++      _mesa_hash_table_search_pre_hashed(p->variants, hash, key);
++   struct kk_vi_prolog_variant *variant = entry ? entry->data : NULL;
++   if (!variant) {
++      variant = rzalloc(p, struct kk_vi_prolog_variant);
++      if (variant) {
++         variant->key = *key;
++         variant->dev = dev;
++         variant->vs = vs;
++         util_queue_fence_init(&variant->ready);
++         _mesa_hash_table_insert_pre_hashed(p->variants, hash, &variant->key,
++                                            variant);
++         util_queue_add_job(&dev->vi_prolog_queue, variant, &variant->ready,
++                            compile_variant, NULL, 0);
++      }
++   }
+    simple_mtx_unlock(&p->lock);
+-   if (entry)
+-      return entry->data;
+ 
+-   /* Compile without the lock so other layouts are not blocked. */
+-   mtl_render_pipeline_state *pipeline = compile_pipeline(dev, vs, key);
+-   if (!pipeline)
+-      return NULL;
++   if (variant && KK_DEBUG(VI_PROLOG_SYNC))
++      util_queue_fence_wait(&variant->ready);
+ 
+-   simple_mtx_lock(&p->lock);
+-   entry = _mesa_hash_table_search_pre_hashed(p->pipelines, hash, key);
+-   if (entry) {
+-      /* Another thread compiled the same layout first */
+-      mtl_release(pipeline);
+-      pipeline = entry->data;
+-   } else {
+-      struct kk_vi_prolog_key *stored = ralloc(p, struct kk_vi_prolog_key);
+-      *stored = *key;
+-      _mesa_hash_table_insert_pre_hashed(p->pipelines, hash, stored, pipeline);
+-   }
+-   simple_mtx_unlock(&p->lock);
+-   return pipeline;
++   if (variant && p_atomic_read(&variant->done))
++      return variant->pipeline ? variant->pipeline : p->generic;
++
++   *pending = variant != NULL;
++   return p->generic;
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_vi_prolog.h b/src/kosmickrisp/vulkan/kk_vi_prolog.h
+index 8df49a0..3fe9d95 100644
+--- a/src/kosmickrisp/vulkan/kk_vi_prolog.h
++++ b/src/kosmickrisp/vulkan/kk_vi_prolog.h
+@@ -41,9 +41,11 @@ VkResult kk_vi_prologs_create(struct kk_device *dev, struct kk_shader *vs,
+                               mtl_render_pipeline_descriptor *descriptor);
+ void kk_vi_prologs_destroy(struct kk_shader *vs);
+ 
+-/* Render pipeline for vs with key's layout, compiled on first use. */
++/* Render pipeline for vs with key's layout. The first use of a layout starts
++ * compiling its pipeline in the background and returns the generic one, with
++ * *pending set until the layout's own pipeline is ready. */
+ mtl_render_pipeline_state *
+ kk_vi_prolog_pipeline(struct kk_device *dev, struct kk_shader *vs,
+-                      const struct kk_vi_prolog_key *key);
++                      const struct kk_vi_prolog_key *key, bool *pending);
+ 
+ #endif /* KK_VI_PROLOG_H */
+-- 
+2.55.0
+
