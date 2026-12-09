@@ -527,6 +527,115 @@ pub struct Filesystem {
     private: PathBuf,
     /// The mount table (shared by threads; a fork gets a copy).
     table: RwLock<Table>,
+    /// The tmpfs directories the table shows that it holds in [`TMPFS`].
+    tmpfs: Mutex<Vec<Vec<u8>>>,
+}
+
+impl Drop for Filesystem {
+    fn drop(&mut self) {
+        for dir in self.tmpfs.get_mut().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            release_tmpfs(&dir);
+        }
+    }
+}
+
+/// The tmpfs directories ([`Filesystem::new_tmpfs`]) this host's mount
+/// tables show: for each, how many do, and a shared `flock` of its
+/// `<dir>.ref` file, which tells other hosts it's in use here. As the last
+/// table anywhere that shows one goes (or unmounts it), the directory goes
+/// too.
+static TMPFS: Mutex<BTreeMap<Vec<u8>, (OwnedFd, usize)>> = Mutex::new(BTreeMap::new());
+
+fn tmpfs_registry() -> std::sync::MutexGuard<'static, BTreeMap<Vec<u8>, (OwnedFd, usize)>> {
+    TMPFS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Open a tmpfs directory's `.ref` file with `flags` (O_SHLOCK or
+/// O_EXLOCK, not waiting).
+fn tmpfs_ref(dir: &[u8], flags: i32) -> Option<OwnedFd> {
+    use std::os::fd::FromRawFd;
+    let path = CString::new([dir, b".ref"].concat()).ok()?;
+    let fd = unsafe { libc::open(path.as_ptr(), flags | libc::O_NONBLOCK | libc::O_CLOEXEC, 0o600) };
+    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// One more of this host's tables shows tmpfs `dir`; false if it's not one
+/// that can be held (being removed, or not a tmpfs of the runtime's).
+fn hold_tmpfs(dir: &[u8]) -> bool {
+    let mut held = tmpfs_registry();
+    if let Some((_, n)) = held.get_mut(dir) {
+        *n += 1;
+        return true;
+    }
+    let Some(lock) = tmpfs_ref(dir, libc::O_RDONLY | libc::O_SHLOCK) else { return false };
+    held.insert(dir.to_vec(), (lock, 1));
+    true
+}
+
+/// One fewer of this host's tables shows tmpfs `dir`: with none here, and
+/// no other host holding it, it's removed.
+fn release_tmpfs(dir: &[u8]) {
+    let mut held = tmpfs_registry();
+    let Some((_, n)) = held.get_mut(dir) else { return };
+    *n -= 1;
+    if *n > 0 {
+        return;
+    }
+    // Its shared lock goes with it; an exclusive one is had only if no
+    // other host has one. Holding that, nothing can take it up again.
+    drop(held.remove(dir));
+    let Some(gone) = tmpfs_ref(dir, libc::O_RDONLY | libc::O_EXLOCK) else { return };
+    drop(held);
+    remove_tmpfs(dir, gone);
+}
+
+/// Remove tmpfs `dir`, whose `.ref` is held exclusively by `lock`. The
+/// `.ref` file goes last, once the directory has: what's left behind is
+/// found again by [`sweep_tmpfs`].
+fn remove_tmpfs(dir: &[u8], lock: OwnedFd) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(dir));
+    // Its own mode may not let it be listed (`mode=0`).
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    match std::fs::remove_dir_all(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return,
+        _ => {}
+    }
+    let _ = std::fs::remove_file(std::ffi::OsStr::from_bytes(&[dir, b".ref"].concat()));
+    drop(lock);
+}
+
+/// Remove the tmpfs directories in `parent` no host holds (theirs ended
+/// without removing them): once per host, as it makes its first.
+fn sweep_tmpfs(parent: &std::path::Path) {
+    static SWEPT: std::sync::Once = std::sync::Once::new();
+    SWEPT.call_once(|| {
+        let Ok(entries) = std::fs::read_dir(parent) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path().into_os_string().into_vec();
+            let Some(dir) = path.strip_suffix(b".ref") else { continue };
+            if let Some(lock) = tmpfs_ref(dir, libc::O_RDONLY | libc::O_EXLOCK) {
+                remove_tmpfs(dir, lock);
+            }
+        }
+    });
+}
+
+/// A new tmpfs directory, held by its maker until it's mounted (and
+/// [`Filesystem::tmpfs_changed`] has the table hold it), or removed.
+#[derive(Debug)]
+pub struct NewTmpfs(Vec<u8>);
+
+impl NewTmpfs {
+    pub fn path(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for NewTmpfs {
+    fn drop(&mut self) {
+        release_tmpfs(&self.0);
+    }
 }
 
 fn components(path: &[u8]) -> impl DoubleEndedIterator<Item = &[u8]> {
@@ -596,6 +705,7 @@ impl Filesystem {
             cwd: RwLock::new(b"/".to_vec()),
             private: std::env::temp_dir().join(format!("macwl-{uid}")),
             table: RwLock::new(Table::new(root.as_os_str().as_bytes())),
+            tmpfs: Mutex::new(Vec::new()),
         }
     }
 
@@ -651,7 +761,72 @@ impl Filesystem {
     pub fn decode(d: &mut Decoder) -> Result<Self, Truncated> {
         let (cwd, private) = (d.bytes()?, PathBuf::from(std::ffi::OsString::from_vec(d.bytes()?)));
         let table = Table::decode(d)?;
-        Ok(Filesystem { cwd: RwLock::new(cwd), private, table: RwLock::new(table) })
+        let fs = Filesystem { cwd: RwLock::new(cwd), private, table: RwLock::new(table), tmpfs: Mutex::new(Vec::new()) };
+        // A copy of a table shows its tmpfs directories too.
+        fs.tmpfs_changed();
+        Ok(fs)
+    }
+
+    /// A new tmpfs: an empty directory of its own under the runtime's
+    /// private one (`mounts/<pid>-<host>-<n>`), with mode `mode`. Its
+    /// `.ref` file is made first, already locked, so no other host's
+    /// sweep takes it for one left behind.
+    pub fn new_tmpfs(&self, pid: i64, mode: u32) -> Result<NewTmpfs, i64> {
+        use std::os::unix::fs::PermissionsExt;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let parent = self.private_dir("mounts")?;
+        sweep_tmpfs(&parent);
+        loop {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = parent.join(format!("{pid}-{}-{n}", std::process::id())).into_os_string().into_vec();
+            let Some(lock) = tmpfs_ref(&dir, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_SHLOCK) else {
+                match last_errno() {
+                    errno::EEXIST => continue,
+                    e => return Err(e),
+                }
+            };
+            tmpfs_registry().insert(dir.clone(), (lock, 1));
+            let made = NewTmpfs(dir);
+            let path = std::path::Path::new(std::ffi::OsStr::from_bytes(made.path()));
+            std::fs::create_dir(path).map_err(|e| errno::from_io(&e))?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o7777)).map_err(|e| errno::from_io(&e))?;
+            return Ok(made);
+        }
+    }
+
+    /// The tmpfs directories the mount table shows, held in [`TMPFS`]
+    /// for as long as it does: called as it changes.
+    pub fn tmpfs_changed(&self) {
+        // Taken first, so that what two threads find is held in order.
+        let mut held = self.tmpfs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut prefix = self.private.join("mounts").into_os_string().into_vec();
+        prefix.push(b'/');
+        let mut shown: Vec<Vec<u8>> = {
+            let t = self.mounts();
+            t.mounts
+                .iter()
+                .filter_map(|m| {
+                    let Source::Host(h) = &m.source else { return None };
+                    let name = h.strip_prefix(prefix.as_slice())?.split(|&b| b == b'/').next()?;
+                    (!name.is_empty() && !name.ends_with(b".ref")).then(|| [prefix.as_slice(), name].concat())
+                })
+                .collect()
+        };
+        shown.sort();
+        shown.dedup();
+        if shown.is_empty() && held.is_empty() {
+            return;
+        }
+        for dir in held.iter().filter(|d| shown.binary_search(d).is_err()) {
+            release_tmpfs(dir);
+        }
+        held.retain(|d| shown.binary_search(d).is_ok());
+        for dir in shown {
+            if held.binary_search(&dir).is_err() && hold_tmpfs(&dir) {
+                let at = held.binary_search(&dir).unwrap_err();
+                held.insert(at, dir);
+            }
+        }
     }
 
     /// The host directory the guest's `/` started as (or is, after a
@@ -805,6 +980,9 @@ impl Filesystem {
             }
             match self.special(&t, &done, &todo, follow)? {
                 Step::Done(r) => {
+                    // Not with the table held: a writer waiting for it
+                    // would keep this from having it again.
+                    drop(t);
                     if let Some(through) = self.through_proc_link(fds, &r.target) {
                         return self.resolve(fds, at::FDCWD as u64, &through, follow);
                     }
@@ -930,6 +1108,14 @@ impl Filesystem {
             let (kind, read_only) = (*kind, m.flags & crate::mount::ms::RDONLY != 0);
             let mut comps: Vec<Vec<u8>> = components(sub).map(<[u8]>::to_vec).collect();
             let Some(below) = rest() else { return Ok(Step::Skip) };
+            // A mount below it the path reaches (a read-only bind over
+            // `/proc/sys`, a file bound onto `/dev/f`): on, a component at
+            // a time, to it.
+            let mut whole = done.to_vec();
+            whole.extend(below.iter().cloned());
+            if t.locate(&t.ns(&join(&whole))).is_some_and(|(i, _)| t.mounts[i].id != m.id) {
+                return Ok(Step::Walk);
+            }
             comps.extend(below.iter().cloned());
             return done_with(&below, self.special_target(kind, comps, follow)?, read_only);
         }

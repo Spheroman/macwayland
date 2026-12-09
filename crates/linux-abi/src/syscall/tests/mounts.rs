@@ -337,3 +337,116 @@ fn a_bubblewrap_container() {
     }
     let _ = proc_fd;
 }
+
+/// The host directory of the tmpfs mounted at `point`.
+fn tmpfs_dir(t: &T, point: &str) -> std::path::PathBuf {
+    let table = t.p.fs.mounts();
+    let m = table.mounts.iter().rev().find(|m| m.point == point.as_bytes()).unwrap();
+    let crate::mount::Source::Host(h) = &m.source else { panic!("{m:?}") };
+    std::path::PathBuf::from(std::ffi::OsStr::from_bytes(h))
+}
+
+/// A tmpfs's directory goes once no mount table shows it: on `umount2`,
+/// or as the last process (here, a table copied as a fork copies it)
+/// that has it mounted goes; not while another host holds it.
+#[test]
+fn a_tmpfs_goes_with_its_last_mount() {
+    let mut t = T::with_mounts();
+    t.mkdir("/tmp");
+    assert_eq!(t.mount(Some("tmpfs"), "/tmp", Some("tmpfs"), 0), 0);
+    let fd = t.open("/tmp/f", O_CREAT | O_RDWR);
+    t.ok(nr::CLOSE, &[fd]);
+    let dir = tmpfs_dir(&t, "/tmp");
+    let ref_file = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&[dir.as_os_str().as_bytes(), b".ref"].concat()));
+    assert!(dir.join("f").exists() && ref_file.exists());
+    assert_eq!(t.umount("/tmp", 0), 0);
+    assert!(!dir.exists() && !ref_file.exists(), "{dir:?}");
+    // A new directory no table came to show (its mount failed) goes.
+    let made = t.p.fs.new_tmpfs(t.p.pid, 0).unwrap();
+    let unmounted = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(made.path()));
+    assert!(unmounted.is_dir());
+    drop(made);
+    assert!(!unmounted.exists());
+    // A copy of the table keeps it, as a forked child does.
+    assert_eq!(t.mount(Some("tmpfs"), "/tmp", Some("tmpfs"), 0), 0);
+    let dir = tmpfs_dir(&t, "/tmp");
+    let mut e = crate::wire::Encoder::default();
+    t.p.fs.encode(&mut e);
+    let copy = Filesystem::decode(&mut crate::wire::Decoder(&e.0)).unwrap();
+    assert_eq!(t.umount("/tmp", 0), 0);
+    assert!(dir.exists());
+    drop(copy);
+    assert!(!dir.exists());
+    // Another host's lock keeps it (that host removes it, or a later
+    // host's sweep does).
+    assert_eq!(t.mount(Some("tmpfs"), "/tmp", Some("tmpfs"), 0), 0);
+    let dir = tmpfs_dir(&t, "/tmp");
+    let ref_path = std::ffi::CString::new([dir.as_os_str().as_bytes(), b".ref"].concat()).unwrap();
+    let other = unsafe { libc::open(ref_path.as_ptr(), libc::O_RDONLY | libc::O_SHLOCK | libc::O_NONBLOCK) };
+    assert!(other >= 0);
+    drop(t);
+    assert!(dir.exists());
+    unsafe { libc::close(other) };
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(std::ffi::OsStr::from_bytes(ref_path.as_bytes()));
+}
+
+/// Mounts below a mount of an emulated tree are reached: a read-only bind
+/// of a `/proc/sys` file over itself (as bubblewrap makes `/proc/sys`'s),
+/// a file bound onto a device's name in `/dev`.
+#[test]
+fn mounts_inside_proc_and_dev() {
+    let mut t = T::with_mounts();
+    let max = "/proc/sys/user/max_user_namespaces";
+    assert!(t.try_open(max, O_RDWR) >= 0);
+    assert_eq!(t.mount(Some(max), max, None, BIND | REC), 0);
+    assert_eq!(t.mount(Some("none"), max, None, BIND | REMOUNT | RDONLY), 0);
+    assert_eq!(t.read_whole(max), "15000\n");
+    assert_eq!(t.try_open(max, O_RDWR), -errno::EROFS);
+    assert!(t.try_open("/proc/self/comm", O_RDONLY) >= 0, "the rest of /proc is as it was");
+    // Under a proc mounted elsewhere too.
+    t.mkdir("/p");
+    assert_eq!(t.mount(Some("proc"), "/p", Some("proc"), 0), 0);
+    let max = "/p/sys/user/max_user_namespaces";
+    assert_eq!(t.mount(Some(max), max, None, BIND), 0);
+    assert_eq!(t.mount(Some("none"), max, None, BIND | REMOUNT | RDONLY), 0);
+    assert_eq!(t.try_open(max, O_RDWR), -errno::EROFS);
+    // A root file on /dev/null.
+    std::fs::write(t.root().join("f"), "not null").unwrap();
+    assert_eq!(t.mount(Some("/f"), "/dev/null", None, BIND), 0);
+    assert_eq!(t.read_whole("/dev/null"), "not null");
+    assert_eq!(t.mount(Some("none"), "/dev/null", None, BIND | REMOUNT | RDONLY), 0);
+    assert_eq!(t.try_open("/dev/null", O_RDWR), -errno::EROFS);
+    assert_eq!(t.umount("/dev/null", 0), 0);
+    assert_eq!(t.read_whole("/dev/null"), "");
+}
+
+/// A uid map written through a `/proc` mounted somewhere else is taken.
+#[test]
+fn uid_map_through_another_proc() {
+    let mut t = T::with_mounts();
+    t.mkdir("/p");
+    assert_eq!(t.mount(Some("proc"), "/p", Some("proc"), 0), 0);
+    let uid = unsafe { libc::getuid() };
+    let map = format!("0 {uid} 1\n");
+    let fd = t.open(&format!("/p/{}/uid_map", t.p.pid), O_RDWR);
+    let b = t.put(map.as_bytes());
+    assert_eq!(t.call(nr::WRITE, &[fd, b, map.len() as u64]), map.len() as i64);
+    assert_eq!(t.call(nr::GETUID, &[]), 0);
+    let b = t.put(map.as_bytes());
+    assert_eq!(t.call(nr::PWRITE64, &[fd, b, map.len() as u64, 0]), -errno::EPERM, "once only");
+}
+
+/// A new user namespace is had only by a process of one thread, as on
+/// Linux (CLONE_NEWUSER takes CLONE_THREAD with it).
+#[test]
+fn a_user_namespace_needs_a_single_thread() {
+    let mut t = T::new();
+    let mut other = Thread::main(&t.p);
+    other.tid += 1;
+    t.p.register_thread(&t.th, Box::new(|| {}));
+    t.p.register_thread(&other, Box::new(|| {}));
+    assert_eq!(t.call(nr::UNSHARE, &[CLONE_NEWUSER]), -errno::EINVAL);
+    t.p.unregister_thread(other.tid);
+    assert_eq!(t.call(nr::UNSHARE, &[CLONE_NEWUSER]), 0);
+}

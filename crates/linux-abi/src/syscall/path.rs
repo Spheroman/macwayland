@@ -51,14 +51,19 @@ fn creating(r: Resolved) -> Result<Resolved, i64> {
 }
 
 /// Opening `r` with `flags` on a read-only mount: EROFS for writing to (or
-/// truncating) a file, directory or link, or creating one; a device, FIFO or
+/// truncating) a file, directory or link, or creating one (in `/proc` too:
+/// bubblewrap binds `/proc/sys` over itself read-only); a device, FIFO or
 /// socket can still be written to, as on Linux.
 fn open_writable(r: &Resolved, flags: u64) -> Result<(), i64> {
-    let Target::Host(h) = &r.target else { return Ok(()) };
     if !r.read_only || flags & o::PATH != 0 {
         return Ok(());
     }
     let writes = flags & o::ACCMODE != 0 || flags & o::TRUNC != 0;
+    let h = match &r.target {
+        Target::Host(h) => h,
+        Target::Proc(_) if writes => return Err(errno::EROFS),
+        _ => return Ok(()),
+    };
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::stat(h.as_ptr(), &mut st) } < 0 {
         return if flags & o::CREAT != 0 { Err(errno::EROFS) } else { Ok(()) };
@@ -261,10 +266,12 @@ fn open_path<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd: u64, path: &[
             FdEntry::new(unsafe { OwnedFd::from_raw_fd(fd) }).path(guest)
         }
         Target::Proc(rest) => {
-            // Named where it's mounted (a `/proc` may be mounted anywhere).
+            // Named where it's mounted (a `/proc` may be mounted anywhere),
+            // unless a write to it changes something: that's found by its
+            // name in `/proc` (`ns::proc_write`).
             let mut entry = proc::open(p, &ByRef(mem), &rest)?;
             let at_proc = [b"/proc/", rest.as_slice()].concat();
-            if entry.path.as_deref().is_some_and(|path| path == at_proc || (rest.is_empty() && path == b"/proc")) {
+            if entry.read_only && entry.path.as_deref().is_some_and(|path| path == at_proc || (rest.is_empty() && path == b"/proc")) {
                 entry.path = Some(r.guest);
             }
             entry

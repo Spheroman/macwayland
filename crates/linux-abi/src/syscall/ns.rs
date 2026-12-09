@@ -276,11 +276,48 @@ fn gid_down(ns: &Ns, id: u32) -> Option<u32> {
     }
 }
 
-/// A new namespace number, unlikely to be another host's too.
+/// The first number a namespace made here gets: above Linux's initial
+/// namespaces' ([`INITIAL`], around 0xf0000000).
+const FIRST_ID: u32 = 0xf001_0000;
+/// Namespace numbers come to a host in blocks of this many.
+const ID_BLOCK: u32 = 256;
+
+/// A new namespace number, no other namespace's on any host: from a block
+/// of them this host has, handed out through a per-user counter
+/// (`$TMPDIR/macwl-$UID/nsids`, under `flock`), as pid ranges are.
 fn new_id() -> u32 {
-    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    0xf000_0000 + ((std::process::id() & 0xfff) << 16) + (n & 0xffff)
+    static NEXT: Mutex<(u32, u32)> = Mutex::new((0, 0));
+    let mut next = lock(&NEXT);
+    if next.0 == next.1 {
+        let blocks = (u32::MAX - FIRST_ID) / ID_BLOCK + 1;
+        // Without the counter, a block by chance.
+        let block = claim_id_block().map_or_else(|| unsafe { libc::arc4random_uniform(blocks) }, |n| (n % blocks as u64) as u32);
+        let first = FIRST_ID + block * ID_BLOCK;
+        *next = (first, first.wrapping_add(ID_BLOCK));
+    }
+    let id = next.0;
+    next.0 = next.0.wrapping_add(1);
+    id
+}
+
+/// The next block of namespace numbers from the per-user counter.
+fn claim_id_block() -> Option<u64> {
+    use std::io::{Read, Seek, Write};
+    use std::os::fd::AsRawFd;
+    let dir = std::env::temp_dir().join(format!("macwl-{}", unsafe { libc::getuid() }));
+    std::fs::create_dir_all(&dir).ok()?;
+    let mut file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("nsids")).ok()?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return None;
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text).ok()?;
+    let n: u64 = text.trim().parse().unwrap_or(0);
+    file.set_len(0).ok()?;
+    file.rewind().ok()?;
+    file.write_all(format!("{}\n", n.wrapping_add(1)).as_bytes()).ok()?;
+    // Closing the file unlocks it.
+    Some(n)
 }
 
 /// Capabilities, as Linux keeps them for a process.
@@ -633,9 +670,10 @@ pub(super) fn unshare(p: &Process, flags: u64) -> Result<i64, i64> {
     }
     // A process's own fd table, filesystem view and undo list are already
     // its own; sharing memory or handlers with other threads can't be
-    // undone (nor can a new user namespace be had with them).
-    let shared = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD | if flags & CLONE_NEWUSER != 0 { CLONE_FS } else { 0 };
-    if flags & shared != 0 && p.thread_count() > 1 {
+    // undone. A new user namespace is had only by a process of one thread
+    // (Linux takes CLONE_NEWUSER as CLONE_THREAD too).
+    let implied = if flags & CLONE_NEWUSER != 0 { CLONE_THREAD } else { 0 };
+    if (flags | implied) & (CLONE_VM | CLONE_SIGHAND | CLONE_THREAD) != 0 && p.thread_count() > 1 {
         return Err(errno::EINVAL);
     }
     if flags & CLONE_NEWPID != 0 {
@@ -1111,7 +1149,7 @@ pub(crate) fn sys_writable(file: SysFile) -> bool {
 
 /// A write to one of the `/proc` files this module answers for, by the
 /// open file's path (`/proc/<pid>/uid_map`, as [`crate::proc`] names
-/// them): None if it isn't one.
+/// them, wherever `/proc` is mounted): None if it isn't one.
 pub(super) fn proc_write(p: &Process, file: &crate::fs::OpenFile, data: &[u8], off: Option<u64>) -> Option<Result<i64, i64>> {
     use std::os::fd::AsRawFd;
     let rest = file.path.as_deref()?.strip_prefix(b"/proc/")?;
@@ -1278,4 +1316,21 @@ pub(crate) fn status_of(p: &Process, q: Option<&Process>) -> ([u32; 4], [u32; 4]
     let reader = p.creds.snapshot();
     let c = target.caps;
     (target.uid.map(|k| reader.uid_seen(k)), target.gid.map(|k| reader.gid_seen(k)), [c.inheritable, c.permitted, c.effective, c.bounding, c.ambient])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Namespace numbers don't come round again (they once did after
+    /// 65536), nor are they the initial namespaces'.
+    #[test]
+    fn namespace_numbers_are_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..70_000 {
+            let id = new_id();
+            assert!(id >= FIRST_ID && !INITIAL.contains(&id) && id != INITIAL_USER && id != INITIAL_PID, "{id:#x}");
+            assert!(seen.insert(id), "{id:#x} twice");
+        }
+    }
 }

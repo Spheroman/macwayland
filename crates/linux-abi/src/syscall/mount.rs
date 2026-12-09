@@ -4,18 +4,17 @@
 //!
 //! What can be mounted: binds of what the process sees (host directories
 //! and files, and the emulated trees), tmpfs (a fresh host directory of the
-//! runtime's own; `mqueue` and `sysfs` get one too, empty), `proc` and
+//! runtime's own, removed once no mount table shows it; `mqueue` and
+//! `sysfs` get one too, empty), `proc` and
 //! `devpts` (the emulated `/proc` and pseudo-terminals, wherever they're
 //! mounted). Propagation (`MS_SHARED` and the like) is taken and does
 //! nothing: no other process shares the table.
-
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{path_arg, Process};
 use crate::{
     abi::at,
     errno,
-    fs::Target,
+    fs::{NewTmpfs, Target},
     memory::{ByRef, GuestMemory, GuestMemoryExt},
     mount::{ms, Source, Special},
 };
@@ -75,26 +74,14 @@ fn string<M: GuestMemory + ?Sized>(mem: &M, addr: u64) -> Result<Option<Vec<u8>>
 }
 
 /// A new tmpfs: an empty host directory of its own, with the mode its
-/// options ask for (`mode=`; 1777 by default, as on Linux).
-fn fresh_dir(p: &Process, options: Option<&[u8]>) -> Result<Vec<u8>, i64> {
-    use std::os::unix::fs::PermissionsExt;
-    static NEXT: AtomicU64 = AtomicU64::new(0);
+/// options ask for (`mode=`; 1777 by default, as on Linux). It's removed
+/// once no mount table shows it ([`crate::fs::Filesystem::tmpfs_changed`]).
+fn fresh_dir(p: &Process, options: Option<&[u8]>) -> Result<NewTmpfs, i64> {
     let mode = options
         .and_then(|o| o.split(|&b| b == b',').find_map(|opt| opt.strip_prefix(b"mode=")))
         .and_then(|m| u32::from_str_radix(std::str::from_utf8(m).ok()?, 8).ok())
         .unwrap_or(0o1777);
-    let parent = p.fs.private_dir("mounts")?;
-    loop {
-        let dir = parent.join(format!("{}-{}", p.pid, NEXT.fetch_add(1, Ordering::Relaxed)));
-        match std::fs::create_dir(&dir) {
-            Ok(()) => {
-                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode & 0o7777)).map_err(|e| errno::from_io(&e))?;
-                return Ok(dir.into_os_string().into_encoded_bytes());
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(errno::from_io(&e)),
-        }
-    }
+    p.fs.new_tmpfs(p.pid, mode)
 }
 
 /// `mount(source, target, fstype, flags, data)`.
@@ -118,6 +105,8 @@ pub(super) fn mount<M: GuestMemory + ?Sized>(p: &Process, mem: &M, source: u64, 
         let mut t = p.fs.mounts_mut();
         let (from, to) = (t.ns(&from), t.ns(&to));
         t.bind(&from, &to, flags & ms::REC != 0)?;
+        drop(t);
+        p.fs.tmpfs_changed();
         return Ok(0);
     }
     if flags & ms::PROPAGATION != 0 {
@@ -133,8 +122,10 @@ pub(super) fn mount<M: GuestMemory + ?Sized>(p: &Process, mem: &M, source: u64, 
     let fstype = string(mem, fstype)?.ok_or(errno::EINVAL)?;
     let device = string(mem, source)?.unwrap_or_else(|| b"none".to_vec());
     let options = string(mem, data)?;
+    // Held until the mount table holds it (or, if it isn't mounted, gone).
+    let mut fresh = None;
     let source = match fstype.as_slice() {
-        b"tmpfs" | b"mqueue" | b"sysfs" => Source::Host(fresh_dir(p, options.as_deref())?),
+        b"tmpfs" | b"mqueue" | b"sysfs" => Source::Host(fresh.insert(fresh_dir(p, options.as_deref())?).path().to_vec()),
         b"proc" => Source::Special(Special::Proc, Vec::new()),
         b"devpts" => Source::Special(Special::Devpts, Vec::new()),
         _ => return Err(errno::ENODEV),
@@ -142,6 +133,9 @@ pub(super) fn mount<M: GuestMemory + ?Sized>(p: &Process, mem: &M, source: u64, 
     let mut t = p.fs.mounts_mut();
     let point = t.ns(&to);
     t.mount(&point, source, flags, &fstype, &device)?;
+    drop(t);
+    p.fs.tmpfs_changed();
+    drop(fresh);
     Ok(0)
 }
 
@@ -159,6 +153,9 @@ pub(super) fn umount2<M: GuestMemory + ?Sized>(p: &Process, mem: &M, target: u64
     let mut t = p.fs.mounts_mut();
     let point = t.ns(&guest);
     t.umount(&point, flags & DETACH != 0)?;
+    drop(t);
+    // A tmpfs no table shows any more goes.
+    p.fs.tmpfs_changed();
     Ok(0)
 }
 
