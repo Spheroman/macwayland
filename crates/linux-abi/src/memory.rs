@@ -73,6 +73,10 @@ pub trait GuestMemory {
 
     /// Unmap a range (`munmap`). Return 0 or a negative Linux errno.
     fn munmap(&self, addr: u64, len: u64) -> i64;
+    /// `mremap`; ENOSYS where there's no address space to remap in.
+    fn mremap(&self, _old: u64, _old_len: u64, _new_len: u64, _flags: u64, _new_addr: u64) -> i64 {
+        -crate::errno::ENOSYS
+    }
 
     /// Change protection on a range (`mprotect`). Return 0 or a negative errno.
     fn mprotect(&self, addr: u64, len: u64, prot: u64) -> i64;

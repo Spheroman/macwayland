@@ -209,6 +209,11 @@ fn kick() {
     }
 }
 
+/// Make every vCPU of this host leave the guest once (MACWL_SAMPLE).
+pub(crate) fn kick_all() {
+    kick();
+}
+
 /// The host signal one thread sends another to break it out of a blocking
 /// host call (`exit_group`, `execve`, a signal for that thread): SIGEMT,
 /// which no Linux signal maps to.

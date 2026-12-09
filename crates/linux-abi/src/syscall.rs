@@ -9,6 +9,7 @@
 mod block;
 pub(crate) use block::can_block;
 pub use block::wait_woken;
+mod copy;
 mod epoll;
 mod futex;
 mod inotify;
@@ -17,11 +18,16 @@ mod kernel;
 mod kfd;
 mod mem;
 mod misc;
+mod mount;
 mod net;
+mod netlink;
+pub(crate) mod ns;
 mod path;
 pub(crate) mod pidfd;
 mod process;
+mod sem;
 mod signal;
+mod sysvshm;
 mod signalfd;
 mod timer;
 pub mod tty;
@@ -38,7 +44,7 @@ pub use kernel::{ChildInfo, CpuClock, HostKernel, Kernel, MacPrograms, ProcStatu
 pub use inotify::Inotify;
 pub use kfd::{EventFd, TimerFd};
 pub use process::{mac_environment, mac_programs_allowed, mac_spawn, Exec, Fork, HostExec, MacSpawn, Spawn};
-pub use signal::{catch_host_signals, set_kick, set_yield_check, Delivery, HandlerCall, Inbox, SigInfo, StackT};
+pub use signal::{catch_host_signals, set_kick, set_sleep_mark, set_yield_check, Delivery, HandlerCall, Inbox, SigInfo, StackT};
 /// Signal numbers between Linux's and Darwin's (a client forwards the Mac
 /// side's to its Linux process, and ends as that process did).
 pub use signal::{from_darwin as signal_from_darwin, to_darwin as signal_to_darwin};
@@ -64,9 +70,10 @@ use crate::{
 /// Linux's IOV_MAX.
 const IOV_MAX: u64 = 1024;
 
-/// Largest single read or write we stage through a host buffer. Longer ones
-/// come back short, which Linux allows, so a bogus guest length can't make the
-/// host allocate without bound.
+/// Largest single read or write we stage through a host buffer, so a bogus
+/// guest length can't make the host allocate without bound. Longer ones come
+/// back short, which Linux allows, but of regular files, which it doesn't cut
+/// short: those are made a buffer at a time (`io::whole`).
 const MAX_IO: u64 = 16 << 20;
 
 /// The tids of threads other than a process's first ([`Process::new_tid`]):
@@ -87,8 +94,14 @@ pub struct Process {
     /// `prctl` flags.
     dumpable: AtomicBool,
     no_new_privs: AtomicBool,
+    /// `personality`'s flags (the domain is always PER_LINUX).
+    personality: std::sync::atomic::AtomicU32,
     /// Its private futexes' number, in the futex table's keys.
     futexes: futex::Futexes,
+    /// Its System V semaphore adjustments (`SEM_UNDO`), undone when it ends.
+    sem_undo: sem::Undo,
+    /// Its System V shared memory attachments.
+    sysv_shm: sysvshm::Attached,
     /// Each thread's robust futex list (`set_robust_list`), by tid: what
     /// the core lets go of as the thread ends ([`Process::release_robust`]).
     robust: Mutex<HashMap<i64, u64>>,
@@ -123,6 +136,8 @@ pub struct Process {
     /// Its name (`/proc/<pid>/comm`): its program's, or what its main
     /// thread called itself (PR_SET_NAME).
     comm: Mutex<Vec<u8>>,
+    /// Its ids, capabilities and namespaces.
+    pub(crate) creds: ns::Creds,
 }
 
 /// What other threads need of a thread: where to put signals for it, and how
@@ -161,6 +176,9 @@ pub struct Thread {
     /// had (Some(None): none), which the call keeps rather than starting
     /// its timeout over.
     retry: Option<Option<std::time::Instant>>,
+    /// It asked for x86's memory model (`prctl(PR_SET_MEM_MODEL)`,
+    /// [`crate::mem_model`]): the core runs it with TSO on.
+    pub tso: bool,
 }
 
 /// What a call waits for, having returned [`errno::PARK`] to the core: its
@@ -180,16 +198,21 @@ pub struct Park {
 }
 
 impl Thread {
+    /// The name it set (`prctl(PR_SET_NAME)`), empty if none.
+    pub fn comm(&self) -> &[u8] {
+        &self.comm
+    }
+
     /// The process's first thread (tid = pid).
     pub fn main(p: &Process) -> Thread {
         let waker = p.inbox.new_waker();
-        Thread { tid: p.pid, signals: signal::ThreadSignals::default(), comm: Vec::new(), waker, clear_child_tid: 0, inbox: p.inbox.clone(), park: Mutex::new(None), retry: None }
+        Thread { tid: p.pid, signals: signal::ThreadSignals::default(), comm: Vec::new(), waker, clear_child_tid: 0, inbox: p.inbox.clone(), park: Mutex::new(None), retry: None, tso: false }
     }
 
     /// A thread `self` creates (`clone` with CLONE_THREAD), as tid `tid`.
     pub fn spawn(&self, tid: i64) -> Thread {
         let waker = self.inbox.new_waker();
-        Thread { tid, signals: self.signals.spawned(), comm: self.comm.clone(), waker, clear_child_tid: 0, inbox: self.inbox.clone(), park: Mutex::new(None), retry: None }
+        Thread { tid, signals: self.signals.spawned(), comm: self.comm.clone(), waker, clear_child_tid: 0, inbox: self.inbox.clone(), park: Mutex::new(None), retry: None, tso: self.tso }
     }
 
     /// The signals it blocks (Linux numbering, bit n-1 for signal n).
@@ -237,7 +260,10 @@ impl Process {
             rlimits: Mutex::new(misc::default_rlimits()),
             dumpable: AtomicBool::new(true),
             no_new_privs: AtomicBool::new(false),
+            personality: std::sync::atomic::AtomicU32::new(0),
             futexes: futex::Futexes::default(),
+            sem_undo: sem::Undo::default(),
+            sysv_shm: sysvshm::Attached::default(),
             robust: Mutex::default(),
             exiting: AtomicBool::new(false),
             tids: std::sync::atomic::AtomicI64::new(0),
@@ -250,6 +276,7 @@ impl Process {
             itimers: Mutex::default(),
             arg_area: Mutex::default(),
             comm: Mutex::default(),
+            creds: ns::Creds::default(),
             started_ns: (crate::hostinfo::uptime() * 1e9) as u64,
         }
     }
@@ -281,6 +308,19 @@ impl Process {
     /// The file mapped at `addr` (its guest path), and the offset in it.
     pub fn mapped_file(&self, addr: u64) -> Option<(Vec<u8>, u64)> {
         self.file_maps().at(addr).map(|(path, offset)| (path.to_vec(), offset))
+    }
+
+    /// Where `addr` is, for diagnostics: in a mapped file (path+offset), or
+    /// so far past the end of the nearest one below it.
+    pub fn describe_addr(&self, addr: u64) -> String {
+        let maps = self.file_maps();
+        if let Some((path, off)) = maps.at(addr) {
+            return format!("{}+{off:#x}", String::from_utf8_lossy(path));
+        }
+        match maps.below(addr) {
+            Some((path, past)) if past < 1 << 24 => format!("{:#x} past {}", past, String::from_utf8_lossy(path)),
+            _ => "anonymous".into(),
+        }
     }
 
     /// Like [`Process::new`], with guest fds 0–2 duplicated from the host's
@@ -427,6 +467,19 @@ impl Process {
         }
     }
 
+    /// The process has ended: its System V semaphore adjustments
+    /// (`SEM_UNDO`) are undone.
+    pub fn release_ipc(&self) {
+        sem::exit(self);
+        sysvshm::detach_all(self);
+    }
+
+    /// It's replacing its program (`execve`): its System V shared memory
+    /// attachments go with the old program's memory.
+    pub fn release_ipc_at_exec(&self) {
+        sysvshm::detach_all(self);
+    }
+
     /// The process has ended: every thread's robust futexes still held,
     /// as for [`Process::release_robust`].
     pub fn release_all_robust<M: GuestMemory + ?Sized>(&self, mem: &M) {
@@ -544,23 +597,22 @@ fn dispatch_call<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &M, 
         nr::GETPID => Ok(p.pid),
         nr::GETTID => Ok(t.tid),
         nr::GETPPID => Ok(p.kernel.getppid(p)),
-        nr::GETUID => Ok(unsafe { libc::getuid() } as i64),
-        nr::GETEUID => Ok(unsafe { libc::geteuid() } as i64),
-        nr::GETGID => Ok(unsafe { libc::getgid() } as i64),
-        nr::GETEGID => Ok(unsafe { libc::getegid() } as i64),
-        nr::GETGROUPS => misc::getgroups(mem, a0, a1),
+        nr::GETUID => Ok(ns::getid(p, ns::Id::Uid)),
+        nr::GETEUID => Ok(ns::getid(p, ns::Id::Euid)),
+        nr::GETGID => Ok(ns::getid(p, ns::Id::Gid)),
+        nr::GETEGID => Ok(ns::getid(p, ns::Id::Egid)),
+        nr::GETGROUPS => ns::getgroups(p, mem, a0, a1),
+        nr::SETGROUPS => ns::setgroups(p, mem, a0, a1),
         nr::GETPGID => p.kernel.getpgid(p, a0 as i32 as i64),
         nr::SETPGID => p.kernel.setpgid(p, a0 as i32 as i64, a1 as i32 as i64),
         nr::GETSID => p.kernel.getsid(p, a0 as i32 as i64),
         nr::SETSID => p.kernel.setsid(p),
-        nr::SETUID => misc::setids(&[a0], false),
-        nr::SETGID => misc::setids(&[a0], true),
-        nr::SETREUID => misc::setids(&[a0, a1], false),
-        nr::SETREGID => misc::setids(&[a0, a1], true),
-        nr::SETRESUID => misc::setids(&[a0, a1, a2], false),
-        nr::SETRESGID => misc::setids(&[a0, a1, a2], true),
-        nr::GETRESUID => misc::getresids(mem, [a0, a1, a2], false),
-        nr::GETRESGID => misc::getresids(mem, [a0, a1, a2], true),
+        nr::SETUID | nr::SETREUID | nr::SETRESUID => ns::setids(p, nr, [a0, a1, a2], false),
+        nr::SETGID | nr::SETREGID | nr::SETRESGID => ns::setids(p, nr, [a0, a1, a2], true),
+        nr::GETRESUID => ns::getresids(p, mem, [a0, a1, a2], false),
+        nr::GETRESGID => ns::getresids(p, mem, [a0, a1, a2], true),
+        nr::UNSHARE => ns::unshare(p, a0),
+        nr::SETNS => ns::setns(p, a0),
         nr::SCHED_YIELD => Ok(0),
         #[cfg(debug_assertions)]
         nr::MACWL_TEST_PANIC => panic!("MACWL_TEST_PANIC from pid {} tid {}", p.pid, t.tid),
@@ -575,7 +627,9 @@ fn dispatch_call<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &M, 
         // SCHED_FIFO and SCHED_RR are 1 to 99; the others only 0.
         nr::SCHED_GET_PRIORITY_MAX => sched_priority(a0, 99),
         nr::SCHED_GET_PRIORITY_MIN => sched_priority(a0, 1),
-        nr::FLOCK => p.fds.host(a0).and_then(|host| ok(unsafe { libc::flock(host, a1 as i32) } as i64)),
+        // Linux locks any file; a host file that can't be locked (what
+        // stands in for a /proc file, a pipe) is one nothing else locks.
+        nr::FLOCK => p.fds.host(a0).and_then(|host| ok(unsafe { libc::flock(host, a1 as i32) } as i64)).or_else(|e| if e == errno::EOPNOTSUPP { Ok(0) } else { Err(e) }),
         // Restartable sequences need the kernel to notice preemption; without
         // them glibc falls back on atomics, as on kernels before 4.18.
         nr::RSEQ => Err(errno::ENOSYS),
@@ -591,6 +645,10 @@ fn dispatch_call<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &M, 
             Ok(action) => return action,
             Err(e) => Err(e),
         },
+        nr::EXECVEAT => match process::execveat(p, mem, a0, a1, a2, a3, a4) {
+            Ok(action) => return action,
+            Err(e) => Err(e),
+        },
         nr::WAIT4 => process::wait4(p, t, mem, a0 as i32 as i64 as u64, a1, a2, a3),
         nr::WAITID => process::waitid(p, t, mem, a0, a1, a2, a3, a4),
         // Advice only.
@@ -598,6 +656,15 @@ fn dispatch_call<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &M, 
         // Linux xattr names ("user.", "security."...) don't map onto Darwin's;
         // until they do, files look like they're on a filesystem without them.
         nr::SETXATTR..=nr::FREMOVEXATTR => Err(errno::EOPNOTSUPP),
+        nr::SEMGET => sem::semget(a0, a1, a2),
+        nr::SEMCTL => sem::semctl(p, mem, a0, a1, a2, a3),
+        nr::SEMOP => sem::semtimedop(p, t, mem, a0, a1, a2, 0),
+        nr::SEMTIMEDOP => sem::semtimedop(p, t, mem, a0, a1, a2, a3),
+        nr::SHMGET => sysvshm::shmget(a0, a1, a2),
+        nr::SHMAT => sysvshm::shmat(p, mem, a0, a1, a2),
+        nr::SHMDT => sysvshm::shmdt(p, mem, a0),
+        nr::SHMCTL => sysvshm::shmctl(mem, a0, a1, a2),
+        nr::MKNODAT => path::mknodat(p, mem, a0, a1, a2, a3),
         nr::FUTEX => {
             let r = futex::futex(p, t, mem, a0, a1, a2, a3, a4, a5);
             // What glibc takes as fatal ("The futex facility returned an
@@ -621,6 +688,9 @@ fn dispatch_call<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &M, 
         nr::GETRUSAGE => misc::getrusage(p, mem, a0, a1),
         nr::SYSINFO => misc::sysinfo(mem, a0),
         nr::SCHED_GETAFFINITY => misc::sched_getaffinity(mem, a1, a2),
+        nr::PERSONALITY => misc::personality(p, a0),
+        // Which CPU: the first, of the one node (as get_mempolicy says).
+        nr::GETCPU => [a0, a1].iter().filter(|&&at| at != 0).try_for_each(|&at| mem.write_pod(at, &0u32).map_err(i64::from)).map(|()| 0),
         // macOS has no CPU affinity: accept any mask, as if the scheduler
         // honoured it.
         nr::SCHED_SETAFFINITY => Ok(0),
@@ -629,9 +699,9 @@ fn dispatch_call<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &M, 
         nr::UNAME => misc::uname(mem, a0),
         nr::GETRANDOM => misc::getrandom(mem, a0, a1),
         nr::PRLIMIT64 => misc::prlimit64(p, mem, a0, a1, a2, a3),
-        nr::PRCTL => misc::prctl(p, t, mem, a0, a1, a2),
-        nr::CAPGET => misc::capget(mem, a0, a1),
-        nr::CAPSET => misc::capset(mem, a0, a1),
+        nr::PRCTL => misc::prctl(p, t, mem, a0, a1, a2, [a3, a4]),
+        nr::CAPGET => ns::capget(p, mem, a0, a1),
+        nr::CAPSET => ns::capset(p, mem, a0, a1),
         nr::GET_MEMPOLICY => misc::get_mempolicy(mem, a0, a1, a2, a3, a4),
         nr::PIDFD_OPEN => pidfd::pidfd_open(p, a0, a1),
         nr::PIDFD_SEND_SIGNAL => pidfd::pidfd_send_signal(p, a0, a1, a2, a3),
@@ -660,8 +730,10 @@ fn dispatch_call<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &M, 
         nr::BRK => Ok(mem.brk(a0) as i64),
         nr::MMAP => mem::mmap(p, mem, args),
         nr::MUNMAP => mem::munmap(p, mem, a0, a1),
+        nr::MREMAP => mem::mremap(p, mem, [a0, a1, a2, a3, a4]),
         nr::MPROTECT => neg(mem.mprotect(a0, a1, a2)),
         nr::MADVISE => mem::madvise(p, mem, a0, a1, a2),
+        nr::MINCORE => mem::mincore(mem, a0, a1, a2),
 
         nr::READ => io::read(p, t, mem, a0, a1, a2),
         nr::WRITE => io::write(p, t, mem, a0, a1, a2),
@@ -698,15 +770,14 @@ fn dispatch_call<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &M, 
             Err(e) => Err(e),
         },
         nr::SENDFILE => io::sendfile(p, mem, a0, a1, a2, a3),
-        // "Not between these files": callers (coreutils' cp and cat) copy
-        // with read and write instead, as they must on older kernels.
-        nr::COPY_FILE_RANGE => Err(errno::EXDEV),
+        nr::COPY_FILE_RANGE => copy::copy_file_range(p, mem, a0, a1, a2, a3, a4, a5),
         nr::FTRUNCATE => io::ftruncate(p, a0, a1),
         nr::FALLOCATE => io::fallocate(p, a0, a1, a2, a3),
         nr::FSYNC | nr::FDATASYNC => io::fsync(p, a0),
         nr::MEMFD_CREATE => io::memfd_create(p, mem, a0, a1),
 
         nr::OPENAT => path::openat(p, mem, a0, a1, a2, a3),
+        nr::OPENAT2 => path::openat2(p, mem, a0, a1, a2, a3),
         nr::GETDENTS64 => path::getdents64(p, mem, a0, a1, a2),
         nr::NEWFSTATAT => path::fstatat(p, mem, a0, a1, a2, a3),
         nr::STATX => path::statx(p, mem, a0, a1, a2, a3, a4),
@@ -724,13 +795,18 @@ fn dispatch_call<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &M, 
         nr::RENAMEAT2 => path::renameat2(p, mem, a0, a1, a2, a3, a4),
         nr::FCHMODAT => path::fchmodat(p, mem, a0, a1, a2),
         nr::FCHMOD => path::fchmod(p, a0, a1),
-        nr::FCHOWNAT => path::fchownat(p, mem, a0, a1, a2, a3, a4),
-        nr::FCHOWN => path::fchown(p, a0, a1, a2),
+        nr::FCHOWNAT => ns::chown_ids(p, a2, a3).and_then(|(uid, gid)| path::fchownat(p, mem, a0, a1, uid, gid, a4)),
+        nr::FCHOWN => ns::chown_ids(p, a1, a2).and_then(|(uid, gid)| path::fchown(p, a0, uid, gid)),
         nr::UTIMENSAT => path::utimensat(p, mem, a0, a1, a2, a3),
         nr::TRUNCATE => path::truncate(p, mem, a0, a1),
         nr::GETCWD => path::getcwd(p, mem, a0, a1),
         nr::CHDIR => path::chdir(p, mem, a0),
         nr::FCHDIR => path::fchdir(p, a0),
+        nr::MOUNT => mount::mount(p, mem, a0, a1, a2, a3, a4),
+        nr::UMOUNT2 => mount::umount2(p, mem, a0, a1),
+        nr::PIVOT_ROOT => mount::pivot_root(p, mem, a0, a1),
+        nr::CHROOT => mount::chroot(p, mem, a0),
+        nr::MOUNT_SETATTR => mount::mount_setattr(p, mem, a0, a1, a2, a3, a4),
         nr::UMASK => Ok(p.set_umask(a0 as u32) as i64),
 
         nr::SOCKET => net::socket(p, a0, a1, a2),

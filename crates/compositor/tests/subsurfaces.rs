@@ -18,7 +18,10 @@ use wayland_client::{
     Connection, Dispatch, QueueHandle, delegate_noop,
     protocol::{wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface},
 };
-use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols::{
+    wp::viewporter::client::{wp_viewport, wp_viewporter},
+    xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
+};
 
 #[derive(Debug)]
 enum Seen {
@@ -43,6 +46,7 @@ struct Client {
     subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     shm: Option<wl_shm::WlShm>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
+    viewporter: Option<wp_viewporter::WpViewporter>,
     configured: bool,
 }
 
@@ -54,6 +58,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Client {
                 "wl_subcompositor" => c.subcompositor = Some(registry.bind(name, 1, qh, ())),
                 "wl_shm" => c.shm = Some(registry.bind(name, 1, qh, ())),
                 "xdg_wm_base" => c.wm_base = Some(registry.bind(name, 1, qh, ())),
+                "wp_viewporter" => c.viewporter = Some(registry.bind(name, 1, qh, ())),
                 _ => {}
             }
         }
@@ -78,6 +83,8 @@ delegate_noop!(Client: ignore wl_buffer::WlBuffer);
 delegate_noop!(Client: ignore wl_surface::WlSurface);
 delegate_noop!(Client: ignore xdg_wm_base::XdgWmBase);
 delegate_noop!(Client: ignore xdg_toplevel::XdgToplevel);
+delegate_noop!(Client: ignore wp_viewporter::WpViewporter);
+delegate_noop!(Client: ignore wp_viewport::WpViewport);
 
 /// What the host saw, until `done` says so (or two seconds pass).
 fn wait(seen: &mpsc::Receiver<Seen>, mut done: impl FnMut(&Seen) -> bool) -> bool {
@@ -138,7 +145,7 @@ fn subsurfaces() {
     let mut top_id = 0;
     assert!(wait(&seen, |s| matches!(s, Seen::Frame { id, size: (200, 100) } if { top_id = *id; true })));
     // Centred on the 400x300 screen.
-    let top_layer = Layer { id: top_id, x: 100, y: 100 };
+    let top_layer = Layer { id: top_id, x: 100, y: 100, w: 200, h: 100, src: (0, 0, 200, 100) };
     assert!(wait(&seen, |s| matches!(s, Seen::Layout(l) if l == &[top_layer])));
 
     // A synchronized subsurface: nothing until its parent commits.
@@ -153,7 +160,7 @@ fn subsurfaces() {
     queue.roundtrip(&mut c).unwrap();
     let mut child_id = 0;
     assert!(wait(&seen, |s| matches!(s, Seen::Frame { id, size: (30, 20) } if { child_id = *id; true })));
-    let child_layer = Layer { id: child_id, x: 120, y: 110 };
+    let child_layer = Layer { id: child_id, x: 120, y: 110, w: 30, h: 20, src: (0, 0, 30, 20) };
     assert!(wait(&seen, |s| matches!(s, Seen::Layout(l) if l == &[top_layer, child_layer])));
 
     // Below its parent, moved (both with the parent's commit).
@@ -161,7 +168,7 @@ fn subsurfaces() {
     sub.set_position(-5, 0);
     top.commit();
     queue.roundtrip(&mut c).unwrap();
-    let moved = Layer { id: child_id, x: 95, y: 100 };
+    let moved = Layer { id: child_id, x: 95, y: 100, w: 30, h: 20, src: (0, 0, 30, 20) };
     assert!(wait(&seen, |s| matches!(s, Seen::Layout(l) if l == &[moved, top_layer])));
 
     // Desynchronized: its commits show at once.
@@ -176,4 +183,18 @@ fn subsurfaces() {
     child.commit();
     queue.roundtrip(&mut c).unwrap();
     assert!(wait(&seen, |s| matches!(s, Seen::Layout(l) if l == &[top_layer])));
+
+    // A viewport (rootful Xwayland full screen): the window's buffer
+    // stretched to 400x300, the whole screen; then its left half of it.
+    let viewport = c.viewporter.as_ref().expect("no wp_viewporter").get_viewport(&top, &qh, ());
+    viewport.set_destination(400, 300);
+    top.commit();
+    queue.roundtrip(&mut c).unwrap();
+    let stretched = Layer { id: top_id, x: 0, y: 0, w: 400, h: 300, src: (0, 0, 200, 100) };
+    assert!(wait(&seen, |s| matches!(s, Seen::Layout(l) if l == &[stretched])));
+    viewport.set_source(0.0, 0.0, 100.0, 100.0);
+    top.commit();
+    queue.roundtrip(&mut c).unwrap();
+    let cropped = Layer { src: (0, 0, 100, 100), ..stretched };
+    assert!(wait(&seen, |s| matches!(s, Seen::Layout(l) if l == &[cropped])));
 }

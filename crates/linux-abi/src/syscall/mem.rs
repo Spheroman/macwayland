@@ -70,6 +70,36 @@ pub(super) fn madvise<M: GuestMemory + ?Sized>(p: &Process, mem: &M, addr: u64, 
     }
 }
 
+/// `mincore`: every mapped page is in memory (nothing here is paged out
+/// to the guest's knowledge); a hole in the range is ENOMEM. What it's used
+/// for is that: libglvnd and Mesa ask it whether the pointer given to
+/// `eglGetDisplay` can be read, to tell a `wl_display` from other
+/// platforms' displays, and take any error as no.
+pub(super) fn mincore<M: GuestMemory + ?Sized>(mem: &M, addr: u64, len: u64, vec: u64) -> Result<i64, i64> {
+    const PAGE: u64 = 4096;
+    if !addr.is_multiple_of(PAGE) {
+        return Err(errno::EINVAL);
+    }
+    let end = addr.checked_add(len.next_multiple_of(PAGE)).ok_or(errno::ENOMEM)?;
+    // Covered from addr to end, region after region with no gap.
+    let mut at = addr;
+    for r in mem.regions() {
+        if r.end <= at {
+            continue;
+        }
+        if r.start > at || at >= end {
+            break;
+        }
+        at = r.end;
+    }
+    if at < end {
+        return Err(errno::ENOMEM);
+    }
+    let pages = ((end - addr) / PAGE) as usize;
+    mem.write(vec, &vec![1u8; pages]).map_err(|_| errno::EFAULT)?;
+    Ok(0)
+}
+
 /// The files mapped where, for `/proc/self/maps` (and for naming where a
 /// fault was): start to (end, guest path, offset in the file).
 #[derive(Debug, Default)]
@@ -122,6 +152,14 @@ impl FileMaps {
         (addr < *e).then(|| (path.as_slice(), offset + (addr - s)))
     }
 
+    /// The nearest file mapping at or below `addr`: its path, and how far
+    /// past its end `addr` is (0: inside it). A library's data after its
+    /// last mapping (its bss) is placed so.
+    pub fn below(&self, addr: u64) -> Option<(&[u8], u64)> {
+        let (_, (e, path, _)) = self.0.range(..=addr).next_back()?;
+        Some((path.as_slice(), addr.saturating_sub(*e)))
+    }
+
     /// The mappings overlapping `[start, end)`, in order: (start, end, path,
     /// offset), clipped to it.
     pub(crate) fn within(&self, start: u64, end: u64) -> Vec<(u64, u64, &[u8], u64)> {
@@ -157,8 +195,18 @@ pub(super) fn mmap<M: GuestMemory + ?Sized>(p: &Process, mem: &M, args: [u64; 6]
         p.file_maps().forget(base as u64, base as u64 + len.next_multiple_of(4096));
         return Ok(base);
     }
-    let host = p.fds.host(fd)?;
+    let mut host = p.fds.host(fd)?;
+    let mut offset = offset;
     let path = p.fds.get(fd)?.path.clone();
+    // The render node: a blob, at the offset `VIRTGPU_MAP` gave it.
+    let _blob;
+    if let crate::fs::FileKind::Drm(node) = &p.fds.get(fd)?.kind {
+        if !shared {
+            return Err(errno::EINVAL);
+        }
+        let (blob_fd, inner, keep) = crate::drm::mapping(node, offset)?;
+        (host, offset, _blob) = (blob_fd, inner, keep);
+    }
     // A memfd sealed against writing can't be mapped shared and writable.
     if shared && prot & mm::PROT_WRITE != 0 && ShmFile::of(host).is_some_and(|f| f.write_sealed()) {
         return Err(errno::EPERM);
@@ -170,6 +218,18 @@ pub(super) fn mmap<M: GuestMemory + ?Sized>(p: &Process, mem: &M, args: [u64; 6]
         base
     };
     if shared {
+        // A shared memory object open read-only is mapped through its
+        // writable twin (see `OpenFile::writable_twin`), read-only.
+        let file = p.fds.get(fd)?;
+        if file.read_only && prot & mm::PROT_WRITE != 0 {
+            return Err(errno::EACCES);
+        }
+        if let Some(twin) = &file.writable_twin {
+            if prot & mm::PROT_WRITE != 0 {
+                return Err(errno::EACCES);
+            }
+            return neg(mem.mmap_shared(addr, len, prot, flags, Some(std::os::fd::AsRawFd::as_raw_fd(twin)), offset)).map(named);
+        }
         return neg(mem.mmap_shared(addr, len, prot, flags, Some(host), offset)).map(named);
     }
     // Shared memory files can't be read, only mapped (see crate::shm); nor
@@ -185,7 +245,10 @@ pub(super) fn mmap<M: GuestMemory + ?Sized>(p: &Process, mem: &M, args: [u64; 6]
     // read-only files (a library's data) are still copied in, at once rather
     // than a page fault at a time.
     let rdwr = unsafe { libc::fcntl(host, libc::F_GETFL) } & libc::O_ACCMODE == libc::O_RDWR;
-    if (prot & mm::PROT_WRITE == 0 || rdwr) && shm.is_none() && foreign.is_none() && regular_file(host) {
+    // So is a shared memory file open read-write: wineserver's session
+    // object is a memfd, its clients' views of it private and read-only.
+    let live = regular_file(host) || (shm.is_some() && rdwr);
+    if (prot & mm::PROT_WRITE == 0 || rdwr) && foreign.is_none() && live {
         let base = mem.mmap_file(addr, len, prot, flags, host, offset);
         if base >= 0 {
             return Ok(named(base));
@@ -228,4 +291,18 @@ pub(super) fn munmap<M: GuestMemory + ?Sized>(p: &Process, mem: &M, addr: u64, l
     let r = neg(mem.munmap(addr, len))?;
     p.file_maps().forget(addr, addr.saturating_add(len.next_multiple_of(4096)));
     Ok(r)
+}
+
+/// `mremap(old, old_len, new_len, flags, new_addr)`; a moved file mapping
+/// keeps its name (`/proc/self/maps`).
+pub(super) fn mremap<M: GuestMemory + ?Sized>(p: &Process, mem: &M, [old, old_len, new_len, flags, new_addr]: [u64; 5]) -> Result<i64, i64> {
+    let named = p.file_maps().at(old).map(|(path, offset)| (path.to_vec(), offset));
+    let base = neg(mem.mremap(old, old_len, new_len, flags, new_addr))? as u64;
+    let mut maps = p.file_maps();
+    maps.forget(old, old.saturating_add(old_len.next_multiple_of(4096)));
+    if let Some((path, offset)) = named {
+        maps.forget(base, base + new_len.next_multiple_of(4096));
+        maps.record(base, base + new_len.next_multiple_of(4096), path, offset);
+    }
+    Ok(base as i64)
 }

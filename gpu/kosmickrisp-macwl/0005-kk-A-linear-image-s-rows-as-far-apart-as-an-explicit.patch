@@ -1,0 +1,139 @@
+From 7805c22e9ebc5fad93f38f7961a9eb217597e76d Mon Sep 17 00:00:00 2001
+From: Jack Wen <noreply@example.invalid>
+Date: Tue, 8 Dec 2026 22:48:26 -0800
+Subject: [PATCH] kk: A linear image's rows as far apart as an explicit layout
+ says
+
+An image over memory laid out elsewhere (an imported dma-buf) gets its
+rows as far apart as VkImageDrmFormatModifierExplicitCreateInfoEXT's
+plane says, if Metal can have that, instead of Metal's least linear
+pitch. virglrenderer's emulated linear modifier passes the importer's
+layout on with a linear image. Without it, a dma-buf whose rows were
+farther apart than Metal's least (256-byte aligned, from a window not a
+multiple of 64 pixels wide) was read with the shorter pitch: sheared.
+
+A layout Metal can't have (rows closer than its least, or off its
+alignment; a plane not at the memory's start; more planes than one) is
+VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT from
+vkCreateImage, as the spec has it, not an image read with a pitch other
+than the memory's.
+---
+ src/kosmickrisp/vulkan/kk_image.c        | 39 ++++++++++++++++++++++--
+ src/kosmickrisp/vulkan/kk_image_layout.c | 25 +++++++++++++++
+ src/kosmickrisp/vulkan/kk_image_layout.h |  3 ++
+ 3 files changed, 65 insertions(+), 2 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_image.c b/src/kosmickrisp/vulkan/kk_image.c
+index 899d9e4..7f2be6a 100644
+--- a/src/kosmickrisp/vulkan/kk_image.c
++++ b/src/kosmickrisp/vulkan/kk_image.c
+@@ -620,6 +620,35 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
+                            &image->planes[plane].layout);
+    }
+ 
++   /* A linear image over memory laid out elsewhere: its rows as far apart
++    * as they are there. (virglrenderer's emulated linear DRM modifier
++    * passes the importer's plane layout on with a linear image; without
++    * it, a dma-buf whose stride wasn't Metal's least, a window not a
++    * multiple of 64 pixels wide, came out sheared.) A layout Metal can't
++    * have is an error, the image's own layout left (vkGetDeviceImage*
++    * ask with it too, and can't fail). */
++   const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit =
++      vk_find_struct_const(pCreateInfo->pNext,
++                           IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
++   if (explicit && pCreateInfo->tiling != VK_IMAGE_TILING_OPTIMAL) {
++      if (image->plane_count != 1 || explicit->drmFormatModifierPlaneCount != 1)
++         return vk_errorf(dev, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT,
++                          "an explicit layout of %u planes for an image of %u",
++                          explicit->drmFormatModifierPlaneCount,
++                          (unsigned)image->plane_count);
++      const VkSubresourceLayout *plane = &explicit->pPlaneLayouts[0];
++      if (plane->offset != 0 ||
++          !kk_image_layout_set_row_pitch(&image->planes[0].layout,
++                                         plane->rowPitch))
++         return vk_errorf(dev, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT,
++                          "a linear image's plane at %" PRIu64 ", rows %" PRIu64
++                          " apart, isn't one Metal can have (at 0, rows of %u"
++                          " bytes, aligned to %u)",
++                          plane->offset, plane->rowPitch,
++                          image->planes[0].layout.linear_stride_B,
++                          (unsigned)image->planes[0].layout.align_B);
++   }
++
+    return VK_SUCCESS;
+ }
+ 
+@@ -793,8 +822,11 @@ kk_GetDeviceImageMemoryRequirements(VkDevice device,
+    ASSERTED VkResult result;
+    struct kk_image image = {0};
+ 
++   /* (Only an explicit layout Metal can't have fails, which
++    * vkCreateImage reports: the image keeps its own.) */
+    result = kk_image_init(dev, &image, pInfo->pCreateInfo);
+-   assert(result == VK_SUCCESS);
++   assert(result == VK_SUCCESS ||
++          result == VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+ 
+    const VkImageAspectFlags aspects =
+       image.disjoint ? pInfo->planeAspect : image.vk.aspects;
+@@ -876,8 +908,11 @@ kk_GetDeviceImageSubresourceLayoutKHR(
+    ASSERTED VkResult result;
+    struct kk_image image = {0};
+ 
++   /* (Only an explicit layout Metal can't have fails, which
++    * vkCreateImage reports: the image keeps its own.) */
+    result = kk_image_init(dev, &image, pInfo->pCreateInfo);
+-   assert(result == VK_SUCCESS);
++   assert(result == VK_SUCCESS ||
++          result == VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+ 
+    kk_get_image_subresource_layout(dev, &image, pInfo->pSubresource, pLayout);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_image_layout.c b/src/kosmickrisp/vulkan/kk_image_layout.c
+index 5458652..ead85fa 100644
+--- a/src/kosmickrisp/vulkan/kk_image_layout.c
++++ b/src/kosmickrisp/vulkan/kk_image_layout.c
+@@ -304,3 +304,28 @@ kk_image_layout_init(const struct kk_device *dev, const struct vk_image *image,
+ 
+    kk_image_layout_calc_offsets(dev, layout);
+ }
++
++/* A linear image's rows `row_pitch_B` apart instead of the least Metal
++ * allows: the layout of memory made elsewhere (a dma-buf's stride, through
++ * VkImageDrmFormatModifierExplicitCreateInfoEXT). False, and the layout
++ * left alone, if Metal can't have it: shorter than a row, or not a multiple
++ * of its linear alignment (or other than its own, with more than a level
++ * or layer). */
++bool
++kk_image_layout_set_row_pitch(struct kk_image_layout *layout,
++                              uint64_t row_pitch_B)
++{
++   if (layout->linear && row_pitch_B == layout->linear_stride_B)
++      return true;
++   if (!layout->linear || layout->levels != 1 || layout->layers != 1 ||
++       row_pitch_B < layout->linear_stride_B || row_pitch_B > UINT32_MAX ||
++       row_pitch_B % layout->align_B != 0)
++      return false;
++
++   layout->linear_stride_B = row_pitch_B;
++   layout->layer_stride_B = layout->linear_stride_B * layout->height_px;
++   layout->size_B = layout->layer_stride_B;
++   layout->level_offsets_B[0] = 0;
++   layout->level_offsets_B[1] = layout->layer_stride_B;
++   return true;
++}
+diff --git a/src/kosmickrisp/vulkan/kk_image_layout.h b/src/kosmickrisp/vulkan/kk_image_layout.h
+index d997f97..f28842e 100644
+--- a/src/kosmickrisp/vulkan/kk_image_layout.h
++++ b/src/kosmickrisp/vulkan/kk_image_layout.h
+@@ -221,4 +221,7 @@ void kk_image_layout_init(const struct kk_device *dev,
+                           const uint8_t width_scale, const uint8_t height_scale,
+                           struct kk_image_layout *layout);
+ 
++bool kk_image_layout_set_row_pitch(struct kk_image_layout *layout,
++                                   uint64_t row_pitch_B);
++
+ #endif /* KK_IMAGE_LAYOUT_H */
+-- 
+2.56.1
+

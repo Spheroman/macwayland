@@ -24,6 +24,9 @@ pub mod loader;
 pub mod memory;
 pub mod paging;
 pub mod profile;
+mod sample;
+mod stats;
+mod vdso;
 /// `macwl-run` relays the Mac terminal it's started in (see `relay`).
 pub use relay::enable as relay_terminal;
 mod sched;
@@ -56,6 +59,9 @@ const EC_IABT_LOWER: u64 = 0x20;
 const EC_DABT_LOWER: u64 = 0x24;
 const EC_SVC64: u64 = 0x15;
 const EC_HVC64: u64 = 0x16;
+/// A trapped MSR, MRS or system instruction.
+const EC_SYS64: u64 = 0x18;
+const EC_WFX: u64 = 0x01;
 
 /// Give up on a fault the handler claims to have fixed after this many
 /// identical repeats (a runtime bug, but better a SIGSEGV than a hang).
@@ -206,7 +212,8 @@ fn load(machine: &Arc<Machine>, elf: &[u8], argv: &[&[u8]], envp: &[&[u8]], proc
         Some(path) => Some(loader::load_interpreter(&mut space, &read_guest_file(process, path)?)?),
         None => None,
     };
-    let sp = loader::build_stack(&mut space, &image, interp.as_ref(), argv, envp)?;
+    let vdso = vdso::map(&mut space);
+    let sp = loader::build_stack(&mut space, &image, interp.as_ref(), vdso, argv, envp)?;
     // A dynamically linked program starts in its dynamic linker.
     let entry = interp.as_ref().unwrap_or(&image).entry;
     // The strings are one block ending at the top of the stack, argv's then
@@ -355,6 +362,7 @@ impl Host<'_> {
         };
         for task in ended {
             proc.abi.unregister_thread(task.thread.tid);
+            sample::leave(task.thread.tid);
         }
         // Its threads were woken (set_exiting): each in a host call sleeps
         // where that wakeup can't be missed (linux_abi's `block`).
@@ -367,6 +375,7 @@ impl Host<'_> {
         // waiting for one, in shared memory).
         proc.abi.release_robust(tid, &*proc.space());
         proc.abi.unregister_thread(tid);
+        sample::leave(tid);
         self.table.thread_gone(proc.abi.pid, tid);
         self.check_finished(proc);
     }
@@ -381,6 +390,7 @@ impl Host<'_> {
         // Threads that ended without passing `thread_gone` (taken off the
         // run queue as the process ended): their robust futexes now.
         proc.abi.release_all_robust(&*proc.space());
+        proc.abi.release_ipc();
         host::finished(self, &self.table, proc);
     }
 }
@@ -400,7 +410,7 @@ fn strace_args(space: &Space, nr: u64, args: &[u64; 6]) -> String {
     use linux_abi::nr;
     let mut out = args.map(|a| format!("{a:#x}")).join(", ");
     let path = match nr {
-        nr::OPENAT | nr::NEWFSTATAT | nr::FACCESSAT | nr::FACCESSAT2 | nr::READLINKAT | nr::STATX | nr::UNLINKAT | nr::MKDIRAT => args[1],
+        nr::OPENAT | nr::OPENAT2 | nr::EXECVEAT | nr::NEWFSTATAT | nr::FACCESSAT | nr::FACCESSAT2 | nr::READLINKAT | nr::STATX | nr::UNLINKAT | nr::MKDIRAT => args[1],
         nr::EXECVE => args[0],
         _ => return out,
     };
@@ -413,13 +423,53 @@ fn strace_args(space: &Space, nr: u64, args: &[u64; 6]) -> String {
     out
 }
 
+/// For MACWL_SAMPLE's list of blocked calls: the files a `ppoll` waits on
+/// (fd, events, and what the file is).
+fn poll_files(space: &Space, process: &Process, nr: u64, args: &[u64; 6]) -> String {
+    if nr == linux_abi::nr::FUTEX {
+        return format!(" [{}]", process.describe_addr(args[0]));
+    }
+    if nr != linux_abi::nr::PPOLL {
+        return String::new();
+    }
+    let mut out = Vec::new();
+    for i in 0..args[1].min(16) {
+        let mut b = [0u8; 8];
+        if linux_abi::GuestMemory::read(space, args[0] + i * 8, &mut b).is_err() {
+            break;
+        }
+        let (fd, events) = (i32::from_le_bytes(b[..4].try_into().unwrap()), i16::from_le_bytes(b[4..6].try_into().unwrap()));
+        let what = match process.fds.get(fd as u64) {
+            Err(_) => "?".to_string(),
+            Ok(file) => match &file.kind {
+                linux_abi::fs::FileKind::Plain => {
+                    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                    unsafe { libc::fstat(std::os::fd::AsRawFd::as_raw_fd(&file.host), &mut st) };
+                    match st.st_mode & libc::S_IFMT {
+                        libc::S_IFIFO => "pipe".into(),
+                        libc::S_IFSOCK => "socket".into(),
+                        libc::S_IFREG => "file".into(),
+                        libc::S_IFCHR => "device".into(),
+                        _ => "other".into(),
+                    }
+                }
+                other => format!("{other:?}").chars().take(40).collect(),
+            },
+        };
+        out.push(format!("{fd}/{events:#x} {what}"));
+    }
+    format!(" [{}]", out.join(", "))
+}
+
 /// Who made a call, for a line of the system call log: with many processes
-/// in the VM their lines mix, so the time (in ms since the host started),
-/// pid and tid.
+/// in the VM their lines mix, so the time (as the call returns, in µs on the
+/// host's uptime clock: a guest's CLOCK_MONOTONIC, and what the shell's and
+/// compositor's traces say), pid and tid.
 fn who(process: &Process, thread: &Thread) -> String {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let ms = START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1e3;
-    format!("{ms:.1} {}/{} ", process.pid, thread.tid)
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut ts) };
+    let us = ts.tv_sec as f64 * 1e6 + ts.tv_nsec as f64 / 1e3;
+    format!("{us:.1} {}/{} ", process.pid, thread.tid)
 }
 
 fn strace_line(line: std::fmt::Arguments) {
@@ -682,6 +732,9 @@ fn run_task<'scope, 'env>(
             // CPUs set up for it when they next run a task.
             Next::Exec(program) => {
                 stop_other_threads(sh, &proc);
+                // A new program starts with the default memory model.
+                thread.tso = false;
+                process.release_ipc_at_exec();
                 // Its robust futexes are the old program's: Linux lets them
                 // go at `execve`.
                 process.release_robust(thread.tid, &*space);
@@ -800,6 +853,9 @@ fn run_worker<'scope, 'env>(sh: &'scope Host<'env>, scope: &'scope Scope<'scope,
         if strace {
             let a = strace_args(&space, nr, &args);
             strace_line(format_args!("{}{}({a}) = Return({ret}) (worker)", who(process, thread), linux_abi::nr::name(nr)));
+        }
+        if sample::on() {
+            sample::leave(thread.tid);
         }
         proc.cpu.add_sys(thread_cpu_ns().saturating_sub(t0));
         drop(space);
@@ -1022,8 +1078,14 @@ fn run_loop<'scope, 'env>(
 ) -> Result<Next, Error> {
     let process = &proc.abi;
     let mut last_fault = (u64::MAX, 0);
+    // Unknown exits in a row, and where.
+    let mut unknown_exits = (u64::MAX, 0u32);
     // MACWL_FAULTS=1 describes each fault that becomes a signal.
     let faults = std::env::var_os("MACWL_FAULTS").is_some_and(|v| v != "0");
+    // MACWL_UNKNOWN_TRACE=1 describes each unknown exit run again.
+    let unknown_trace = std::env::var_os("MACWL_UNKNOWN_TRACE").is_some_and(|v| v != "0");
+    // MACWL_SAMPLE=1: where each thread is, about once a second.
+    let sampling = sample::on();
     loop {
         // Another thread is ending the process, or exec'ing.
         if process.exiting() {
@@ -1081,13 +1143,23 @@ fn run_loop<'scope, 'env>(
             vcpu.set_reg(reg::CPSR, 0x3c5)?; // EL1h, interrupts masked
             vcpu.set_reg(reg::PC, memory::VECTOR_FLUSH_PATH)?;
         }
+        // The memory model it asked for (TSO for x86 code: linux_abi::mem_model).
+        vcpu.set_tso(linux_abi::mem_model::tso(thread.tso))?;
         // Time in the guest is the process's user time.
         let since = proc.cpu.entering_guest(slot);
+        let ran = stats::on().then(|| {
+            stats::entering(process.pid, thread.tid);
+            std::time::Instant::now()
+        });
         let exit = vcpu.run();
+        if let Some(ran) = ran {
+            stats::guest(process.pid, thread.tid, ran.elapsed());
+            stats::leaving(process.pid, thread.tid);
+        }
         proc.cpu.left_guest(slot, since);
         let exit = exit?;
         match exit.reason {
-            hv::EXIT_REASON_EXCEPTION => {}
+            hv::EXIT_REASON_EXCEPTION => unknown_exits = (u64::MAX, 0),
             // Kicked by a host signal: handled at the top of the loop. (If it
             // caught the vCPU on its way into the vector, the hvc comes first.)
             // Or by the ticker: the task's slice is used, and others wait. It
@@ -1095,6 +1167,9 @@ fn run_loop<'scope, 'env>(
             // on its way to a system call, it carries on (and the ticker
             // kicks again).
             hv::EXIT_REASON_CANCELED => {
+                if sampling && sample::due(slot) {
+                    sample::report(vcpu, process, thread.tid, |pc| describe_pc(space, process, pc));
+                }
                 if sched::take_preempt(slot) && vcpu.reg(reg::CPSR)? & 0xf == 0 {
                     return Ok(Next::Preempted);
                 }
@@ -1102,12 +1177,35 @@ fn run_loop<'scope, 'env>(
             }
             // Nothing arms the timer yet; just resume.
             hv::EXIT_REASON_VTIMER_ACTIVATED => continue,
+            // Hypervisor.framework's unknown exit: seen at ordinary loads
+            // and stores in a freshly mapped library (Firefox's libxul),
+            // just after their page fault was handled, rarely and never
+            // twice in a row; nothing has run, and running the vCPU again
+            // carries on (docs/gpu.md, "Real apps"). Again at one pc too
+            // many times, it's reported as before.
+            hv::EXIT_REASON_UNKNOWN if unknown_exits.1 < MAX_UNKNOWN_EXITS => {
+                let pc = vcpu.reg(reg::PC)?;
+                unknown_exits = (pc, if unknown_exits.0 == pc { unknown_exits.1 + 1 } else { 1 });
+                if unknown_trace {
+                    let (elr, esr, far) = (vcpu.sys_reg(sys_reg::ELR_EL1)?, vcpu.sys_reg(sys_reg::ESR_EL1)?, vcpu.sys_reg(sys_reg::FAR_EL1)?);
+                    eprintln!(
+                        "macwl-run: pid {} tid {}: unknown exit at pc {}, cpsr {:#x}, ELR_EL1 {elr:#x}, ESR_EL1 {esr:#x}, FAR_EL1 {far:#x} (#{}): running it again",
+                        process.pid,
+                        thread.tid,
+                        describe_pc(space, process, pc),
+                        vcpu.reg(reg::CPSR)?,
+                        unknown_exits.1
+                    );
+                }
+                continue;
+            }
             other => {
                 let (pc, cpsr) = (vcpu.reg(reg::PC)?, vcpu.reg(reg::CPSR)?);
                 let (elr, esr) = (vcpu.sys_reg(sys_reg::ELR_EL1)?, vcpu.sys_reg(sys_reg::ESR_EL1)?);
                 return Err(Error::Unexpected(format!(
-                    "reason {other}, syndrome {:#x}, pc {pc:#x}, cpsr {cpsr:#x}, ELR_EL1 {elr:#x}, ESR_EL1 {esr:#x}",
-                    exit.exception.syndrome
+                    "reason {other}, syndrome {:#x}, pc {}, cpsr {cpsr:#x}, ELR_EL1 {elr:#x}, ESR_EL1 {esr:#x}",
+                    exit.exception.syndrome,
+                    describe_pc(space, process, pc)
                 )));
             }
         }
@@ -1154,13 +1252,39 @@ fn run_loop<'scope, 'env>(
             continue;
         }
 
+        // A read of the ID registers: emulated, as Linux does for user
+        // programs (FEX and others ask the CPU what it has).
+        if ec == EC_SYS64
+            && let Some((value, rt)) = id_register_read(vcpu, esr)
+        {
+            if rt != 31 {
+                vcpu.set_reg(reg::X0 + rt, value)?;
+            }
+            let elr = vcpu.sys_reg(sys_reg::ELR_EL1)?;
+            vcpu.set_sys_reg(sys_reg::ELR_EL1, elr + 4)?;
+            continue;
+        }
+
+        // WFI/WFE, should either still trap: a hint, as it is for a Linux
+        // program; on to the next instruction.
+        if ec == EC_WFX {
+            let elr = vcpu.sys_reg(sys_reg::ELR_EL1)?;
+            vcpu.set_sys_reg(sys_reg::ELR_EL1, elr + 4)?;
+            std::hint::spin_loop();
+            continue;
+        }
+
         let far = vcpu.sys_reg(sys_reg::FAR_EL1)?;
         let pc = vcpu.sys_reg(sys_reg::ELR_EL1)?;
         if (ec == EC_DABT_LOWER || ec == EC_IABT_LOWER) && is_translation_or_permission_fault(esr) {
             let access = if ec == EC_IABT_LOWER {
                 Access::Exec
-            } else if esr & (1 << 6) != 0 {
-                Access::Write // WnR
+            } else if esr & (1 << 6) != 0 && esr & (1 << 8) == 0 {
+                // WnR, but not for a cache maintenance instruction (CM),
+                // which says WnR and writes nothing: Linux's
+                // `is_write_abort` too. LLVM's JIT cleans the cache of
+                // code it has made read-execute.
+                Access::Write
             } else {
                 Access::Read
             };
@@ -1217,6 +1341,19 @@ fn system_call<'scope, 'env>(
     let process = &proc.abi;
     let strace = strace_on();
         let may_block = may_block(nr);
+        if may_block && sample::on() {
+            // A futex wait (FUTEX_WAIT, FUTEX_WAIT_BITSET): its word.
+            let word = (nr == linux_abi::nr::FUTEX && matches!(args[1] & 0x7f, 0 | 9)).then(|| (proc.space(), args[0], args[2] as u32));
+            // A read: its file.
+            let file = matches!(nr, linux_abi::nr::READ | linux_abi::nr::READV | linux_abi::nr::RECVFROM | linux_abi::nr::RECVMSG).then(|| process.fds.get(args[0]).ok()).flatten();
+            sample::enter(process.pid, thread.tid, || format!("{}({}){}", linux_abi::nr::name(nr), strace_args(space, nr, &args), poll_files(space, process, nr, &args)), word, file);
+        }
+        // A call that may block is logged as it's made too: one that never
+        // returns would never be seen.
+        if strace && may_block {
+            let a = strace_args(space, nr, &args);
+            strace_line(format_args!("{}{}({a}) ...", who(process, thread), linux_abi::nr::name(nr)));
+        }
         let action = loop {
             // Blocked here, for the scheduler to see, before looking for
             // others waiting: a task queued from now on takes the CPU
@@ -1239,11 +1376,33 @@ fn system_call<'scope, 'env>(
             }
             // A futex wait made again after it parked: the same wait,
             // still queued (made from scratch, it could miss a wake).
+            let started = stats::on().then(std::time::Instant::now);
             let action = match futex.take() {
                 Some(w) => Some(Action::Return(futex_finish_wait(process, thread, space, w).unwrap_or_else(|e| -e))),
                 None => contained(process, nr, || dispatch(process, thread, space, nr, args)),
             };
             sched::set_inline(slot, false);
+            if let Some(started) = started {
+                let ret = match action {
+                    Some(Action::Return(r)) => r,
+                    _ => 0,
+                };
+                stats::call(process.pid, thread.tid, nr, [args[0], args[1]], started.elapsed(), ret == -linux_abi::errno::PARK, ret);
+                if matches!(nr, linux_abi::nr::READ | linux_abi::nr::READV | linux_abi::nr::RECVFROM | linux_abi::nr::RECVMSG) {
+                    if let Ok(f) = process.fds.get(args[0]) {
+                        let what = stats::describe(std::os::fd::AsRawFd::as_raw_fd(&f.host))
+                            .unwrap_or_else(|| f.path.as_deref().map_or("?".into(), |p| String::from_utf8_lossy(p).into_owned()));
+                        stats::read_from(process.pid, thread.tid, what, started.elapsed());
+                    }
+                }
+                if nr == linux_abi::nr::PRCTL {
+                    stats::name_thread(process.pid, thread.tid, thread.comm());
+                }
+                if matches!(nr, linux_abi::nr::WRITE | linux_abi::nr::WRITEV | linux_abi::nr::PWRITE64) && ret > 0 {
+                    let path = process.fds.get(args[0]).ok().and_then(|f| f.path.clone());
+                    stats::wrote(path.as_deref().unwrap_or(b"?"), ret as u64);
+                }
+            }
             // The call met a runtime error (a panic): its process ends,
             // and the host carries on.
             let Some(action) = action else { return Ok(Some(Next::Exit(Exit::Signal(SIGSYS)))) };
@@ -1281,6 +1440,9 @@ fn system_call<'scope, 'env>(
         };
         if nr == linux_abi::nr::WAIT4 {
             profile::mark("wait4 returned");
+        }
+        if may_block && sample::on() {
+            sample::leave(thread.tid);
         }
         if strace {
             let a = strace_args(space, nr, &args);
@@ -1471,6 +1633,18 @@ fn offload<'scope, 'env>(sh: &'scope Host<'env>, scope: &'scope Scope<'scope, 'e
     }
 }
 
+/// How many unknown exits in a row at one pc are run again.
+const MAX_UNKNOWN_EXITS: u32 = 16;
+
+/// A guest pc for a report: the address, the file mapped there and the
+/// offset in it, and the instruction.
+fn describe_pc(space: &Space, process: &Process, pc: u64) -> String {
+    let at = process.mapped_file(pc).map_or(String::new(), |(path, off)| format!(" ({}+{off:#x})", String::from_utf8_lossy(&path)));
+    let mut insn = [0u8; 4];
+    let insn = linux_abi::GuestMemory::read(space, pc, &mut insn).map_or_else(|_| "?".into(), |_| format!("{:#010x}", u32::from_le_bytes(insn)));
+    format!("{pc:#x}{at}, instruction {insn}")
+}
+
 /// Describe a fault on stderr: where (and in which file, at what offset), the
 /// address, and the return addresses up the frame-pointer chain.
 #[allow(clippy::too_many_arguments)]
@@ -1501,6 +1675,53 @@ fn report_fault(vcpu: &Vcpu, space: &Space, process: &Process, thread: &Thread, 
         }
         fp = next;
     }
+}
+
+/// What a user program reading an ID register (an `MRS` of op0 3, op1 0,
+/// CRn 0, trapped: ESR `esr`) gets, and the register it goes in: Linux's
+/// emulation (`HWCAP_CPUID`). The CPU's own values through
+/// Hypervisor.framework, with what the runtime doesn't give guests hidden
+/// (SVE, SME, MTE, pointer authentication, RAS, AMU and the like: their
+/// fields 0, as on a CPU without them); MPIDR_EL1 as Linux shows it, and
+/// the rest of the ID space 0. None for any other trapped instruction.
+fn id_register_read(vcpu: &Vcpu, esr: u64) -> Option<(u64, u32)> {
+    let iss = esr & 0x1ff_ffff;
+    let (op0, op2, op1, crn, rt, crm, read) = ((iss >> 20) & 3, (iss >> 17) & 7, (iss >> 14) & 7, (iss >> 10) & 0xf, ((iss >> 5) & 0x1f) as u32, (iss >> 1) & 0xf, iss & 1 == 1);
+    if !read || op0 != 3 || op1 != 0 || crn != 0 {
+        return None;
+    }
+    // The fields (4 bits each, by their lowest bit) a user may see.
+    let keep = |value: u64, fields: &[u32]| fields.iter().fold(0u64, |acc, &f| acc | (value & (0xf << f)));
+    let hv_reg = (op0 << 14 | op1 << 11 | crn << 7 | crm << 3 | op2) as u16;
+    let cpu = || vcpu.sys_reg(hv_reg).unwrap_or(0);
+    let value = match (crm, op2) {
+        (0, 0) => cpu(),             // MIDR_EL1
+        (0, 5) => 0x8000_0000,       // MPIDR_EL1: Linux's
+        (0, 6) => 0,                 // REVIDR_EL1
+        // ID_AA64PFR0_EL1: EL0, EL1 (AArch64 only), FP, AdvSIMD, CSV2, CSV3, DIT.
+        (4, 0) => keep(cpu(), &[16, 20, 56, 60, 48]) | 0x11,
+        // ID_AA64PFR1_EL1: BT, SSBS (no MTE, no SME).
+        (4, 1) => keep(cpu(), &[0, 4]),
+        // ID_AA64DFR0_EL1: the Armv8 debug architecture, as Linux shows it.
+        (5, 0) => 0x6,
+        // ID_AA64ISAR0_EL1: all its fields are instructions EL0 may use.
+        (6, 0) => cpu(),
+        // ID_AA64ISAR1_EL1, without pointer authentication (APA, API, GPA, GPI).
+        (6, 1) => cpu() & !(0xff << 4 | 0xff << 24),
+        // ID_AA64ISAR2_EL1, without pointer authentication (GPA3, APA3).
+        (6, 2) => cpu() & !(0xff << 8),
+        // ID_AA64MMFR1_EL1: AFP alone, as Linux shows it. FEX takes ISAR2's
+        // RPRES (12-bit reciprocal estimates) to mean it may use FRECPE and
+        // FRSQRTE for x86's RCPPS and RSQRTPS, which have that precision only
+        // with FPCR.AH set, which it sets when AFP is there: without, 8 bits
+        // (Steam Audio's Embree checks its cylinder test at startup, and
+        // failed).
+        (7, 1) => keep(cpu(), &[44]),
+        // ID_AA64MMFR2_EL1: AT (unaligned atomics, LSE2) alone.
+        (7, 2) => keep(cpu(), &[32]),
+        _ => 0,
+    };
+    Some((value, rt))
 }
 
 /// The signal for an exception the guest can't continue past.

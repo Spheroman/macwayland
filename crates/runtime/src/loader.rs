@@ -168,6 +168,7 @@ fn load_at(
                 let page_end = seg_end.checked_next_multiple_of(PAGE_SIZE).ok_or(LoadError::OutOfRange(vaddr))?;
                 space.map_segment(vaddr & !(PAGE_SIZE - 1), page_end, p).map_err(LoadError::OutOfRange)?;
                 space.poke(vaddr, contents()?).map_err(|f| LoadError::OutOfRange(f.addr))?;
+                space.mark_filled(vaddr, vaddr + filesz);
                 // The rest (.bss) is zero: fresh pages are.
                 // The program headers usually sit inside the first segment.
                 if phdr_addr.is_none() && (offset..offset + filesz).contains(&(phoff as u64)) {
@@ -191,11 +192,13 @@ fn load_at(
 ///      ... then the strings and AT_RANDOM's 16 bytes, up to STACK_TOP
 /// ```
 ///
-/// `interp` is the dynamic linker loaded for `image`, if any (AT_BASE).
+/// `interp` is the dynamic linker loaded for `image`, if any (AT_BASE);
+/// `vdso`, where the vDSO is, if there is one (AT_SYSINFO_EHDR).
 pub fn build_stack(
     space: &mut AddressSpace,
     image: &Image,
     interp: Option<&Image>,
+    vdso: Option<u64>,
     argv: &[&[u8]],
     envp: &[&[u8]],
 ) -> Result<u64, LoadError> {
@@ -237,13 +240,16 @@ pub fn build_stack(
         (auxv::EUID, unsafe { libc::geteuid() } as u64),
         (auxv::GID, unsafe { libc::getgid() } as u64),
         (auxv::EGID, unsafe { libc::getegid() } as u64),
-        (auxv::HWCAP, auxv::HWCAP_FP | auxv::HWCAP_ASIMD),
+        (auxv::HWCAP, auxv::HWCAP_FP | auxv::HWCAP_ASIMD | auxv::HWCAP_CPUID),
         (auxv::CLKTCK, 100),
         (auxv::SECURE, 0),
         (auxv::RANDOM, random_ptr),
         (auxv::EXECFN, argv_ptrs.first().copied().unwrap_or(0)),
+        (auxv::SYSINFO_EHDR, vdso.unwrap_or(0)),
         (auxv::NULL, 0),
     ];
+    // Without a vDSO, no AT_SYSINFO_EHDR at all, as Linux leaves it out.
+    let auxv: Vec<_> = auxv.into_iter().filter(|&(k, v)| k != auxv::SYSINFO_EHDR || v != 0).collect();
 
     let mut words = vec![argv.len() as u64];
     words.extend(&argv_ptrs);

@@ -47,27 +47,265 @@ fn host_domain(domain: u64) -> Result<i32, i64> {
     }
 }
 
+/// Linux's default socket buffer size (`net.core.wmem_default`).
+const LINUX_BUFFER: libc::c_int = 212_992;
+
+/// Give a host Unix stream socket Linux's buffers. macOS's are 8 KiB: an X
+/// client sending an image (`PutImage`, a software-rendered Vulkan frame:
+/// 9 MB at 1920x1200) then fills the socket every 8 KiB and waits for the
+/// server to read it, a wake on both sides each time, ~3,900 a frame.
+/// Sockets accepted from a listener take its sizes.
+fn linux_stream_buffers(host: i32) {
+    for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+        unsafe { libc::setsockopt(host, libc::SOL_SOCKET, opt, (&LINUX_BUFFER as *const libc::c_int).cast(), 4) };
+    }
+}
+
 pub(super) fn socket(p: &Process, domain: u64, ty: u64, proto: u64) -> Result<i64, i64> {
     if ty & !(SOCK_TYPE_MASK | SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
         return Err(errno::EINVAL);
     }
+    if domain as u16 == super::netlink::AF_NETLINK {
+        return super::netlink::socket(p, ty & SOCK_TYPE_MASK, proto, ty & SOCK_NONBLOCK != 0, ty & SOCK_CLOEXEC != 0);
+    }
     // SOCK_STREAM, SOCK_DGRAM, SOCK_RAW and SOCK_SEQPACKET match Darwin's.
     let fd = ok(unsafe { libc::socket(host_domain(domain)?, (ty & SOCK_TYPE_MASK) as i32, proto as i32) } as i64)?;
+    made(&[fd as i32], false);
+    if domain as u16 == AF_UNIX && (ty & SOCK_TYPE_MASK) as i32 == libc::SOCK_STREAM {
+        linux_stream_buffers(fd as i32);
+    }
     install(p, unsafe { OwnedFd::from_raw_fd(fd as i32) }, ty)
+}
+
+/// New host sockets (SOCK_SEQPACKET ones or not): what a closed socket
+/// with the same identity left (the kernel reuses them) is forgotten.
+fn made(hosts: &[i32], seqpacket: bool) {
+    let ids: Vec<u64> = hosts.iter().filter_map(|&h| inode(h)).collect();
+    {
+        let mut known = SEQPACKET.lock().unwrap_or_else(|e| e.into_inner());
+        known.retain(|id| !ids.contains(id));
+        if seqpacket {
+            known.extend(&ids);
+        }
+    }
+    let mut c = creds::lock();
+    for &id in &ids {
+        c.forget(id);
+    }
 }
 
 /// SOCK_SEQPACKET (macOS has no Unix seqpacket sockets).
 const SOCK_SEQPACKET: u64 = 5;
 
 /// The SOCK_SEQPACKET sockets this process made (as host datagram sockets),
-/// by inode, so as to say what they are. Passed to another process, they're
+/// by identity (`inode`), so as to say what they are. Passed to another process, they're
 /// datagram sockets there, which is the same but for `SO_TYPE` and the
 /// error a send to a closed peer gives.
 static SEQPACKET: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
 
+/// A host socket's identity (macOS gives sockets no inode).
 fn inode(host: i32) -> Option<u64> {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    (unsafe { libc::fstat(host, &mut st) } == 0).then_some(st.st_ino)
+    crate::fs::socket_ids(host).map(|(so, _)| so)
+}
+
+/// A connected Unix socket's peer's identity.
+fn peer(host: i32) -> Option<u64> {
+    crate::fs::socket_ids(host).map(|(_, peer)| peer).filter(|&p| p != 0)
+}
+
+/// `SO_PASSCRED` and `SCM_CREDENTIALS` for the connected Unix datagram
+/// (and SOCK_SEQPACKET) sockets of a host: who sent each message. The host
+/// can't say (every process of the host is one Mac process), so the sender
+/// queues its credentials for the peer (by the kernel's identity of it) as
+/// it sends, and a receiver that
+/// asked for them (`SO_PASSCRED`) takes them, message by message. Chromium's
+/// zygote learns its children's pids this way: each child pings the browser
+/// over such a pair, and the browser reads the pid from the credentials.
+///
+/// Every send and receive on such a socket (`write` and `read` too) queues
+/// or takes them ([`super::send_as`], [`super::recv_at`]), and a datagram's
+/// send and its receipt each hold the lock across the host call, so the
+/// queue's order is the messages'. A message that came without (sent before
+/// the end asked, or by a host program) would shift the rest: what's left
+/// is dropped once the receiver has taken everything there is.
+mod creds {
+    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        LazyLock, Mutex, MutexGuard,
+    };
+
+    #[derive(Default)]
+    pub(super) struct Creds {
+        /// The ends that asked for credentials.
+        passcred: HashSet<u64>,
+        /// The credentials (pid, uid, gid) of the messages waiting at each
+        /// end that asked, in the order sent; each with its number, and
+        /// whether its message has gone (a stream's send queues first).
+        queued: HashMap<u64, VecDeque<(u64, [i32; 3], bool)>>,
+        next: u64,
+    }
+
+    static CREDS: LazyLock<Mutex<Creds>> = LazyLock::new(Default::default);
+
+    /// Whether any end asked: what sends and receives look at first, before
+    /// they ask the kernel which sockets they're on.
+    static ANY: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn lock() -> MutexGuard<'static, Creds> {
+        CREDS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn in_use() -> bool {
+        ANY.load(Ordering::Relaxed)
+    }
+
+    impl Creds {
+        /// A new socket: what an old one with its identity left goes.
+        pub(super) fn forget(&mut self, end: u64) {
+            self.passcred.remove(&end);
+            self.queued.remove(&end);
+            ANY.store(!self.passcred.is_empty(), Ordering::Relaxed);
+        }
+
+        pub(super) fn set_passcred(&mut self, end: u64, on: bool) {
+            if on {
+                self.passcred.insert(end);
+            } else {
+                self.passcred.remove(&end);
+                self.queued.remove(&end);
+            }
+            ANY.store(!self.passcred.is_empty(), Ordering::Relaxed);
+        }
+
+        pub(super) fn passcred(&self, end: u64) -> bool {
+            self.passcred.contains(&end)
+        }
+
+        /// Queue the credentials of a message about to be sent to `peer`,
+        /// if it wants them: the number to take them back by.
+        pub(super) fn sending(&mut self, peer: u64, cred: [i32; 3]) -> Option<(u64, u64)> {
+            if !self.passcred.contains(&peer) {
+                return None;
+            }
+            self.next += 1;
+            let n = self.next;
+            let q = self.queued.entry(peer).or_default();
+            // A bound: a receiver that never reads them.
+            if q.len() >= 4096 {
+                q.pop_front();
+            }
+            q.push_back((n, cred, false));
+            Some((peer, n))
+        }
+
+        /// The send happened.
+        pub(super) fn sent(&mut self, (peer, n): (u64, u64)) {
+            if let Some(e) = self.queued.get_mut(&peer).and_then(|q| q.iter_mut().find(|e| e.0 == n)) {
+                e.2 = true;
+            }
+        }
+
+        /// The send didn't happen.
+        pub(super) fn unsend(&mut self, (peer, n): (u64, u64)) {
+            if let Some(q) = self.queued.get_mut(&peer) {
+                q.retain(|&(m, ..)| m != n);
+            }
+        }
+
+        /// The credentials of the next message at `end`, taken (or, for a
+        /// peek, left). `drained`: nothing is left to receive there, so
+        /// nothing should be queued either, but for sends still under way.
+        pub(super) fn received(&mut self, end: u64, peek: bool, drained: bool) -> Option<[i32; 3]> {
+            let q = self.queued.get_mut(&end)?;
+            if peek {
+                return q.front().map(|&(_, c, _)| c);
+            }
+            let cred = q.pop_front().map(|(_, c, _)| c);
+            if drained {
+                q.retain(|&(.., sent)| !sent);
+            }
+            cred
+        }
+    }
+}
+
+/// The identity of socket `host`'s end if it asked for its messages'
+/// credentials (`SO_PASSCRED`).
+pub(super) fn passcred_end(host: i32) -> Option<u64> {
+    if !creds::in_use() {
+        return None;
+    }
+    inode(host).filter(|&end| creds::lock().passcred(end))
+}
+
+/// Send on `host` as [`send_waiting`] does, with the sender's credentials
+/// queued for the peer if it asked for them. A datagram socket's queue
+/// stays locked across each attempt, so racing senders queue theirs in the
+/// order their messages go; such a send doesn't wait (a full peer is
+/// ENOBUFS, waited out unlocked). A stream's send may wait, and its bytes
+/// run together anyway: it queues first, and what it queued isn't dropped
+/// with a drained receiver's leftovers until the send is done.
+pub(super) fn send_as(p: &Process, host: i32, dontwait: bool, mut send: impl FnMut() -> isize) -> Result<i64, i64> {
+    let to = if creds::in_use() { peer(host) } else { None };
+    let Some(to) = to.filter(|&to| creds::lock().passcred(to)) else {
+        return send_waiting(host, dontwait, send);
+    };
+    let cred = own_creds(p);
+    if host_unix_dgram(host) {
+        return send_waiting_with(host, dontwait, || {
+            let mut c = creds::lock();
+            let queued = c.sending(to, cred);
+            let n = ok(send() as i64);
+            if let Some(q) = queued {
+                if n.is_ok() { c.sent(q) } else { c.unsend(q) }
+            }
+            n
+        });
+    }
+    let queued = creds::lock().sending(to, cred);
+    let n = send_waiting(host, dontwait, send);
+    if let Some(q) = queued {
+        let mut c = creds::lock();
+        if n.is_ok() { c.sent(q) } else { c.unsend(q) }
+    }
+    n
+}
+
+/// Receive at `end` (socket `host`, which asked for credentials, see
+/// [`passcred_end`]) with `recv`, given flags to add: the count, and the
+/// credentials of the message (None: not known). The message and its
+/// credentials are taken under the queue's lock, so the attempt doesn't
+/// wait (MSG_DONTWAIT); if another reader got there first, `blocking` waits
+/// with `wait` and tries again.
+pub(super) fn recv_at(end: u64, host: i32, peek: bool, blocking: bool, mut wait: impl FnMut() -> Result<(), i64>, mut recv: impl FnMut(i32) -> isize) -> Result<(i64, Option<[i32; 3]>), i64> {
+    loop {
+        let mut c = creds::lock();
+        match ok(recv(libc::MSG_DONTWAIT) as i64) {
+            Err(errno::EAGAIN) if blocking => {
+                drop(c);
+                wait()?;
+            }
+            Err(e) => return Err(e),
+            Ok(n) => {
+                let mut pf = libc::pollfd { fd: host, events: libc::POLLIN, revents: 0 };
+                let drained = !peek && unsafe { libc::poll(&mut pf, 1, 0) } == 0;
+                return Ok((n, c.received(end, peek, drained)));
+            }
+        }
+    }
+}
+
+/// Whether a call on `host` (with `flags`) should wait: no MSG_DONTWAIT
+/// and the file not nonblocking.
+fn blocking(host: i32, flags: u64) -> bool {
+    flags & MSG_DONTWAIT == 0 && unsafe { libc::fcntl(host, libc::F_GETFL) } & libc::O_NONBLOCK == 0
+}
+
+/// The credentials a message from `p` carries.
+fn own_creds(p: &Process) -> [i32; 3] {
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    [p.pid as i32, uid as i32, gid as i32]
 }
 
 /// Whether guest fd `fd` is a Unix datagram socket on the host (as
@@ -90,7 +328,8 @@ fn host_unix_dgram(host: i32) -> bool {
 
 /// Whether guest fd `fd` is a SOCK_SEQPACKET socket this process made.
 pub(super) fn is_seqpacket(p: &Process, fd: u64) -> bool {
-    let Some(ino) = p.fds.host(fd).ok().and_then(inode) else { return false };
+    let Ok(host) = p.fds.host(fd) else { return false };
+    let Some(ino) = inode(host).filter(|_| host_unix_dgram(host)) else { return false };
     SEQPACKET.lock().unwrap_or_else(|e| e.into_inner()).contains(&ino)
 }
 
@@ -99,9 +338,14 @@ pub(super) fn is_seqpacket(p: &Process, fd: u64) -> bool {
 /// seqpacket blocks until there's room: so wait, a little at a time (its
 /// POLLOUT says nothing of the peer's queue), or EAGAIN if it mustn't.
 pub(super) fn send_waiting(host: i32, dontwait: bool, mut send: impl FnMut() -> isize) -> Result<i64, i64> {
+    send_waiting_with(host, dontwait, || ok(send() as i64))
+}
+
+/// [`send_waiting`], for a `send` that says its own errno.
+fn send_waiting_with(host: i32, dontwait: bool, mut send: impl FnMut() -> Result<i64, i64>) -> Result<i64, i64> {
     let mut pause = std::time::Duration::from_micros(50);
     loop {
-        match ok(send() as i64) {
+        match send() {
             Err(errno::ENOBUFS) if host_unix_dgram(host) => {
                 let nonblocking = unsafe { libc::fcntl(host, libc::F_GETFL) } & libc::O_NONBLOCK != 0;
                 if dontwait || nonblocking {
@@ -127,9 +371,13 @@ pub(super) fn socketpair<M: GuestMemory + ?Sized>(p: &Process, mem: &M, domain: 
     let host_ty = if seqpacket { libc::SOCK_DGRAM } else { (ty & SOCK_TYPE_MASK) as i32 };
     let mut host = [0; 2];
     ok(unsafe { libc::socketpair(libc::AF_UNIX, host_ty, proto as i32, host.as_mut_ptr()) } as i64)?;
+    made(&host, seqpacket);
+    if host_ty == libc::SOCK_STREAM {
+        for h in host {
+            linux_stream_buffers(h);
+        }
+    }
     if seqpacket {
-        let mut known = SEQPACKET.lock().unwrap_or_else(|e| e.into_inner());
-        known.extend(host.iter().filter_map(|&h| inode(h)));
         // Linux's default buffers. macOS's (2 KiB) also cap a datagram's
         // size, and Firefox's fork server sends far bigger messages.
         for h in host {
@@ -165,6 +413,63 @@ fn unhex(s: &[u8]) -> Option<Vec<u8>> {
         .collect()
 }
 
+/// Where short aliases for long socket directories live (see
+/// [`short_socket_path`]).
+fn alias_base() -> Vec<u8> {
+    format!("/tmp/macwl-{}/s", unsafe { libc::getuid() }).into_bytes()
+}
+
+/// A Unix socket path too long for Darwin's `sun_path` (104 bytes, NUL
+/// included, where Linux's holds 108, and a guest path can grow on its
+/// way to the host's) as one through a short alias of its directory: a
+/// symlink `/tmp/macwl-UID/s/HASH` to the directory, which `bind` and
+/// `connect` follow. (Darwin has no public `bindat`/`connectat`.)
+fn short_socket_path(path: &[u8]) -> Result<Vec<u8>, i64> {
+    use std::os::unix::{ffi::OsStrExt, fs::DirBuilderExt};
+    let slash = path.iter().rposition(|&b| b == b'/').ok_or(errno::ENAMETOOLONG)?;
+    let (dir, name) = (if slash == 0 { &b"/"[..] } else { &path[..slash] }, &path[slash + 1..]);
+    // FNV-1a of the directory: a name for its alias.
+    let hash = dir.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    let base = alias_base();
+    let base_path = std::path::Path::new(std::ffi::OsStr::from_bytes(&base));
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(base_path).map_err(|e| errno::from_io(&e))?;
+    // Ours alone: not another user's, nor a symlink planted in /tmp.
+    let meta = std::fs::symlink_metadata(base_path).map_err(|e| errno::from_io(&e))?;
+    if !meta.is_dir() || std::os::unix::fs::MetadataExt::uid(&meta) != unsafe { libc::getuid() } {
+        return Err(errno::ENAMETOOLONG);
+    }
+    let alias = base_path.join(format!("{hash:016x}"));
+    let target = std::path::Path::new(std::ffi::OsStr::from_bytes(dir));
+    if std::fs::read_link(&alias).ok().as_deref() != Some(target) {
+        let _ = std::fs::remove_file(&alias);
+        match std::os::unix::fs::symlink(target, &alias) {
+            Ok(()) => {}
+            // Made meanwhile by another thread or host: fine if it's right.
+            Err(_) if std::fs::read_link(&alias).ok().as_deref() == Some(target) => {}
+            Err(e) => return Err(errno::from_io(&e)),
+        }
+    }
+    let short = [alias.as_os_str().as_bytes(), b"/", name].concat();
+    if short.len() >= 104 {
+        return Err(errno::ENAMETOOLONG);
+    }
+    Ok(short)
+}
+
+/// A host socket path through an alias of [`short_socket_path`]'s as the
+/// path it stands for.
+fn unalias_socket_path(path: &[u8]) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    let base = alias_base();
+    let Some(rest) = path.strip_prefix(base.as_slice()).and_then(|r| r.strip_prefix(b"/")) else { return path.to_vec() };
+    let Some(slash) = rest.iter().position(|&b| b == b'/') else { return path.to_vec() };
+    let alias = [&base[..], b"/", &rest[..slash]].concat();
+    match std::fs::read_link(std::ffi::OsStr::from_bytes(&alias)) {
+        Ok(dir) => [dir.as_os_str().as_bytes(), &rest[slash..]].concat(),
+        Err(_) => path.to_vec(),
+    }
+}
+
 /// A guest `sockaddr` as a host one. Unix paths go through the guest
 /// filesystem; abstract names (leading NUL, Linux-only) become files in the
 /// runtime's private directory.
@@ -188,13 +493,11 @@ fn addr_to_host<M: GuestMemory + ?Sized>(p: &Process, mem: &M, addr: u64, len: u
                 // bind creates the last component, connect follows it.
                 match p.fs.resolve(&p.fds, crate::abi::at::FDCWD as u64, &path[..end], true)?.target {
                     Target::Host(h) => h.into_bytes(),
-                    Target::Proc(_) | Target::Shm(_) => return Err(errno::ECONNREFUSED),
+                    Target::Proc(_) | Target::Shm(_) | Target::Dev(_) => return Err(errno::ECONNREFUSED),
                 }
             };
             // Darwin's sun_path holds 104 bytes, NUL included.
-            if host_path.len() >= 104 {
-                return Err(errno::ENAMETOOLONG);
-            }
+            let host_path = if host_path.len() >= 104 { short_socket_path(&host_path)? } else { host_path };
             let mut out = vec![0u8, libc::AF_UNIX as u8];
             out.extend_from_slice(&host_path);
             out.push(0);
@@ -229,7 +532,7 @@ fn addr_to_guest(p: &Process, host: &[u8]) -> Vec<u8> {
                     return out;
                 }
             }
-            out.extend(p.fs.guest_path_of_host(path));
+            out.extend(p.fs.guest_path_of_host(&unalias_socket_path(path)));
             out.push(0);
             out
         }
@@ -252,8 +555,31 @@ fn put_addr<M: GuestMemory + ?Sized>(mem: &M, addr: u64, len_ptr: u64, bytes: &[
 }
 
 pub(super) fn bind<M: GuestMemory + ?Sized>(p: &Process, mem: &M, fd: u64, addr: u64, len: u64) -> Result<i64, i64> {
+    if super::netlink::is_netlink(p, fd) {
+        let mut a = vec![0u8; len.min(SOCKADDR_MAX as u64) as usize];
+        mem.read(addr, &mut a)?;
+        return super::netlink::bind(p, fd, &a);
+    }
     let host = addr_to_host(p, mem, addr, len)?;
-    ok(unsafe { libc::bind(p.fds.host(fd)?, host.as_ptr().cast(), host.len() as u32) } as i64)?;
+    let sock = p.fds.host(fd)?;
+    // An abstract name is a file standing in for it, which stays when its
+    // socket goes, where Linux frees the name with the socket (X servers
+    // bind theirs again at every start). So whoever has the name holds a
+    // lock on a file beside it while its socket is open (and while its
+    // process lives): a name whose lock is free is free.
+    let lock = if is_abstract(p, &host) { Some(abstract_lock(&host)?) } else { None };
+    let mut bound = unsafe { libc::bind(sock, host.as_ptr().cast(), host.len() as u32) };
+    if bound < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EADDRINUSE) && lock.is_some() {
+        let path: Vec<u8> = host[2..].iter().copied().take_while(|&b| b != 0).collect();
+        if let Ok(path) = std::ffi::CString::new(path) {
+            unsafe { libc::unlink(path.as_ptr()) };
+        }
+        bound = unsafe { libc::bind(sock, host.as_ptr().cast(), host.len() as u32) };
+    }
+    ok(bound as i64)?;
+    if let Some(lock) = lock {
+        p.fds.get(fd)?.on_close(Box::new(move || drop(lock)));
+    }
     // A Unix socket's file gets the process's umask, as on Linux (the
     // host's own may not be the process's).
     if host.len() > 2 && host[1] as i32 == libc::AF_UNIX {
@@ -267,12 +593,37 @@ pub(super) fn bind<M: GuestMemory + ?Sized>(p: &Process, mem: &M, fd: u64, addr:
     Ok(0)
 }
 
+/// Whether host address `host` stands in for an abstract name.
+fn is_abstract(p: &Process, host: &[u8]) -> bool {
+    let Ok(dir) = p.fs.private_dir("abstract") else { return false };
+    host.len() > 2 && host[1] as i32 == libc::AF_UNIX && host[2..].starts_with(dir.as_os_str().as_encoded_bytes())
+}
+
+/// The lock on abstract name `host` (its host address), taken: EADDRINUSE
+/// if a socket that's still open has it.
+fn abstract_lock(host: &[u8]) -> Result<OwnedFd, i64> {
+    let path: Vec<u8> = host[2..].iter().copied().take_while(|&b| b != 0).chain(*b".lock").collect();
+    let path = std::ffi::CString::new(path).map_err(|_| errno::EINVAL)?;
+    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC, 0o600) };
+    if fd < 0 {
+        return Err(errno::from_io(&std::io::Error::last_os_error()));
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    if unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(errno::EADDRINUSE);
+    }
+    Ok(fd)
+}
+
 /// `connect`. A connection that takes time (TCP) isn't waited for in the
 /// host's `connect`: the socket connects nonblocking, and the call waits for
 /// it to become writable as any wait does (`block`: where no wake is missed,
 /// or parked), then reads how it went. Made again after a parked wait, it
 /// carries on with the connection under way.
 pub(super) fn connect<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, fd: u64, addr: u64, len: u64) -> Result<i64, i64> {
+    if super::netlink::is_netlink(p, fd) {
+        return Ok(0); // the kernel is the only peer
+    }
     let target = addr_to_host(p, mem, addr, len)?;
     let file = p.fds.get(fd)?;
     let host = p.fds.host(fd)?;
@@ -325,6 +676,7 @@ pub(super) fn accept4<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M,
     let mut len = buf.len() as u32;
     block::ready(p, t, &p.fds.get(fd)?, libc::POLLIN)?;
     let host = ok(unsafe { libc::accept(p.fds.host(fd)?, buf.as_mut_ptr().cast(), &mut len) } as i64)? as i32;
+    made(&[host], false);
     let n = install(p, unsafe { OwnedFd::from_raw_fd(host) }, flags)?;
     let guest = addr_to_guest(p, &buf[..len as usize]);
     if let Err(e) = put_addr(mem, addr, len_ptr, &guest) {
@@ -335,6 +687,10 @@ pub(super) fn accept4<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M,
 }
 
 pub(super) fn getname<M: GuestMemory + ?Sized>(p: &Process, mem: &M, fd: u64, addr: u64, len_ptr: u64, peer: bool) -> Result<i64, i64> {
+    if super::netlink::is_netlink(p, fd) {
+        put_addr(mem, addr, len_ptr, &super::netlink::name(p, fd, peer)?)?;
+        return Ok(0);
+    }
     let mut buf = [0u8; SOCKADDR_MAX];
     let mut len = buf.len() as u32;
     let host = p.fds.host(fd)?;
@@ -382,27 +738,39 @@ fn msg_flags_to_guest(flags: i32) -> i32 {
 pub(super) fn sendto<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, fd: u64, buf: u64, len: u64, flags: u64, addr: u64, addrlen: u64) -> Result<i64, i64> {
     let mut data = vec![0u8; len.min(MAX_IO) as usize];
     mem.read(buf, &mut data)?;
+    if super::netlink::is_netlink(p, fd) {
+        return super::netlink::send(p, fd, &data);
+    }
     let host_addr = if addr != 0 { Some(addr_to_host(p, mem, addr, addrlen)?) } else { None };
     let (ap, al) = host_addr.as_ref().map_or((std::ptr::null(), 0), |a| (a.as_ptr(), a.len() as u32));
     let host = p.fds.host(fd)?;
     if flags & MSG_DONTWAIT == 0 {
         block::ready(p, t, &p.fds.get(fd)?, libc::POLLOUT)?;
     }
-    send_waiting(host, flags & MSG_DONTWAIT != 0, || unsafe { libc::sendto(host, data.as_ptr().cast(), data.len(), msg_flags_to_host(flags), ap.cast(), al) })
+    send_as(p, host, flags & MSG_DONTWAIT != 0, || unsafe { libc::sendto(host, data.as_ptr().cast(), data.len(), msg_flags_to_host(flags), ap.cast(), al) })
 }
 
 pub(super) fn recvfrom<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, fd: u64, buf: u64, len: u64, flags: u64, addr: u64, len_ptr: u64) -> Result<i64, i64> {
     let mut data = vec![0u8; len.min(MAX_IO) as usize];
     let mut abuf = [0u8; SOCKADDR_MAX];
     let mut alen = abuf.len() as u32;
+    let file = p.fds.get(fd)?;
     if flags & MSG_DONTWAIT == 0 {
-        block::ready(p, t, &p.fds.get(fd)?, libc::POLLIN)?;
+        block::ready(p, t, &file, libc::POLLIN)?;
     }
-    let n = ok(unsafe {
-        libc::recvfrom(p.fds.host(fd)?, data.as_mut_ptr().cast(), data.len(), msg_flags_to_host(flags), abuf.as_mut_ptr().cast(), &mut alen)
-    } as i64)?;
+    let host = p.fds.host(fd)?;
+    let mut recv = |extra: i32| {
+        alen = abuf.len() as u32;
+        unsafe { libc::recvfrom(host, data.as_mut_ptr().cast(), data.len(), msg_flags_to_host(flags) | extra, abuf.as_mut_ptr().cast(), &mut alen) }
+    };
+    // A message's credentials go with it, wanted or not.
+    let n = match passcred_end(host) {
+        Some(end) => recv_at(end, host, flags & MSG_PEEK != 0, blocking(host, flags), || block::ready(p, t, &file, libc::POLLIN), &mut recv)?.0,
+        None => ok(recv(0) as i64)?,
+    };
     mem.write(buf, &data[..n as usize])?;
-    put_addr(mem, addr, len_ptr, &addr_to_guest(p, &abuf[..alen as usize]))?;
+    let from = if super::netlink::is_netlink(p, fd) { super::netlink::kernel_addr() } else { addr_to_guest(p, &abuf[..alen as usize]) };
+    put_addr(mem, addr, len_ptr, &from)?;
     Ok(n)
 }
 
@@ -416,27 +784,124 @@ fn received_dir_path(p: &Process, host: i32) -> Option<Vec<u8>> {
 }
 
 /// Parse Linux control messages; only SCM_RIGHTS is supported. Returns the
-/// host fds to pass.
-fn guest_rights(p: &Process, control: &[u8]) -> Result<Vec<i32>, i64> {
-    let mut fds = Vec::new();
+/// host fds to pass, and what must stay open until they're sent (the
+/// markers of render nodes).
+fn guest_rights(p: &Process, control: &[u8]) -> Result<Rights, i64> {
+    let mut r = Rights::default();
     let mut off = 0;
     while off + CMSG_HDR as usize <= control.len() {
         let len = u64::from_le_bytes(control[off..off + 8].try_into().unwrap()) as usize;
         let level = i32::from_le_bytes(control[off + 8..off + 12].try_into().unwrap());
         let kind = i32::from_le_bytes(control[off + 12..off + 16].try_into().unwrap());
-        if len < CMSG_HDR as usize || off + len > control.len() {
+        // Past the end (not `off + len`, which a huge length wraps).
+        if len < CMSG_HDR as usize || len > control.len() - off {
             return Err(errno::EINVAL);
+        }
+        // Credentials sent explicitly: the receiver gets the sender's
+        // anyway (see `creds`), which are all Linux lets an unprivileged
+        // sender claim.
+        if (level, kind) == (SOL_SOCKET, SCM_CREDENTIALS) {
+            off += len.next_multiple_of(8);
+            continue;
         }
         if (level, kind) != (SOL_SOCKET, SCM_RIGHTS) {
             p.unimplemented(format!("control message level {level} type {kind}"));
             return Err(errno::EINVAL);
         }
         for fd in control[off + CMSG_HDR as usize..off + len].chunks_exact(4) {
-            fds.push(p.fds.host(i32::from_le_bytes(fd.try_into().unwrap()) as u64)?);
+            let fd = i32::from_le_bytes(fd.try_into().unwrap()) as u64;
+            if let crate::fs::FileKind::Drm(node) = &p.fds.get(fd)?.kind {
+                let marker = render_nodes::marker(node)?;
+                r.fds.push(marker.as_raw_fd());
+                r.markers.push(marker);
+                r.nodes.push(node.clone());
+                continue;
+            }
+            r.fds.push(p.fds.host(fd)?);
         }
         off += len.next_multiple_of(8);
     }
-    Ok(fds)
+    Ok(r)
+}
+
+/// What a message's SCM_RIGHTS pass.
+#[derive(Default)]
+struct Rights {
+    /// The host fds.
+    fds: Vec<i32>,
+    /// Open until sent: render nodes' markers.
+    markers: Vec<OwnedFd>,
+    /// Kept until received: the render nodes (an fd in flight keeps its
+    /// file open, though the sender closes it at once, as Xwayland does).
+    nodes: Vec<std::sync::Arc<crate::drm::node::Node>>,
+}
+
+/// Render nodes passed over sockets: DRI3's `DRI3Open`, for one, which
+/// Xwayland answers with a render node it opens for the client (Mesa's GLX
+/// on DRI3, Zink's without kopper, asks for one). A render node's host fd is
+/// only a stand-in (`/dev/null`, `drm::render_entry`) and its state is the
+/// guest entry's kind, which a host fd can't carry: the receiver got
+/// `/dev/null` (libdrm's `drmGetDevice2` then failed on it: "MESA-LOADER:
+/// failed to retrieve device information"). So each goes as a marker, a
+/// socket with [`MARK_LOWAT`] (an option Linux programs can't set) known by
+/// its identity, and comes back as the same node: the same open file, as on
+/// Linux. A marker this host didn't make (sent by another host's process)
+/// is a render node opened afresh.
+mod render_nodes {
+    use std::{
+        collections::HashMap,
+        os::fd::{AsRawFd, FromRawFd, OwnedFd},
+        sync::{Arc, Mutex, Weak},
+    };
+
+    use crate::{drm::node::Node, errno};
+
+    /// `SO_SNDLOWAT` of a marker (receipts have 1847).
+    const MARK_LOWAT: i32 = 1848;
+
+    /// The nodes sent, by their markers' identities.
+    static SENT: Mutex<Option<HashMap<u64, Weak<Node>>>> = Mutex::new(None);
+
+    /// A marker to send for `node`.
+    pub(super) fn marker(node: &Arc<Node>) -> Result<OwnedFd, i64> {
+        let mut pair = [0; 2];
+        if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, pair.as_mut_ptr()) } != 0 {
+            return Err(crate::syscall::last_errno());
+        }
+        let (mark, other) = unsafe { (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1])) };
+        unsafe { libc::fcntl(mark.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        // Before its peer goes: a socket without one takes no options.
+        let lowat = MARK_LOWAT;
+        if unsafe { libc::setsockopt(mark.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDLOWAT, (&lowat as *const i32).cast(), 4) } != 0 {
+            return Err(crate::syscall::last_errno());
+        }
+        drop(other);
+        let id = super::inode(mark.as_raw_fd()).ok_or(errno::ENOMEM)?;
+        let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
+        let sent = sent.get_or_insert_with(HashMap::new);
+        // Nodes no one has open any more are done with.
+        sent.retain(|_, n| n.strong_count() > 0);
+        sent.insert(id, Arc::downgrade(node));
+        Ok(mark)
+    }
+
+    /// The node `fd` (just received) stands for, if it's a marker; a peek
+    /// leaves it to be received again.
+    pub(super) fn received(fd: i32, peek: bool) -> Option<Arc<Node>> {
+        let mut v: libc::c_int = 0;
+        let mut len = 4 as libc::socklen_t;
+        if unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDLOWAT, (&mut v as *mut i32).cast(), &mut len) } != 0 || v != MARK_LOWAT {
+            return None;
+        }
+        let id = super::inode(fd);
+        let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
+        let node = id.and_then(|id| {
+            let sent = sent.as_mut()?;
+            if peek { sent.get(&id).cloned() } else { sent.remove(&id) }
+        });
+        // Unknown: a render node opened afresh.
+        Some(node.and_then(|n| n.upgrade()).unwrap_or_default())
+    }
 }
 
 /// Sockets in flight, kept reachable until they arrive.
@@ -470,6 +935,7 @@ mod in_flight {
     struct Held {
         _watch: OwnedFd,
         _sockets: Vec<OwnedFd>,
+        _nodes: Vec<std::sync::Arc<crate::drm::node::Node>>,
     }
 
     fn is_socket(fd: i32) -> bool {
@@ -490,6 +956,9 @@ mod in_flight {
         pub(super) sent: OwnedFd,
         watch: OwnedFd,
         sockets: Vec<OwnedFd>,
+        /// Render nodes sent (as markers, which are sockets: a message
+        /// with one always has a receipt).
+        pub(super) nodes: Vec<std::sync::Arc<crate::drm::node::Node>>,
     }
 
     impl Receipt {
@@ -515,7 +984,7 @@ mod in_flight {
             }
             let lowat = RECEIPT_LOWAT;
             unsafe { libc::setsockopt(sent.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDLOWAT, (&lowat as *const i32).cast(), 4) };
-            Some(Receipt { sent, watch, sockets })
+            Some(Receipt { sent, watch, sockets, nodes: Vec::new() })
         }
 
         /// The message went: hold its sockets until the receipt closes.
@@ -524,7 +993,7 @@ mod in_flight {
             let watch = self.watch.as_raw_fd();
             HELD.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(
                 watch,
-                Held { _watch: self.watch, _sockets: self.sockets },
+                Held { _watch: self.watch, _sockets: self.sockets, _nodes: self.nodes },
             );
             let ev = libc::kevent { ident: watch as usize, filter: libc::EVFILT_READ, flags: libc::EV_ADD | libc::EV_ONESHOT, fflags: 0, data: 0, udata: std::ptr::null_mut() };
             if unsafe { libc::kevent(kq, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) } != 0 {
@@ -563,8 +1032,11 @@ mod in_flight {
 pub(super) fn sendmsg<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, fd: u64, msg: u64, flags: u64) -> Result<i64, i64> {
     let m: MsgHdr = mem.read_pod(msg)?;
     let data = gather(mem, &iovecs(mem, m.iov, m.iovlen)?)?;
+    if super::netlink::is_netlink(p, fd) {
+        return super::netlink::send(p, fd, &data);
+    }
     let name = if m.name != 0 && m.namelen > 0 { Some(addr_to_host(p, mem, m.name, m.namelen as u64)?) } else { None };
-    let fds = if m.control != 0 && m.controllen > 0 {
+    let rights = if m.control != 0 && m.controllen > 0 {
         if m.controllen > CONTROL_MAX {
             return Err(errno::ENOBUFS);
         }
@@ -572,9 +1044,13 @@ pub(super) fn sendmsg<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M,
         mem.read(m.control, &mut control)?;
         guest_rights(p, &control)?
     } else {
-        Vec::new()
+        Rights::default()
     };
-    let receipt = in_flight::Receipt::new(&fds);
+    let Rights { fds, markers: _markers, nodes } = rights;
+    let mut receipt = in_flight::Receipt::new(&fds);
+    if let Some(r) = &mut receipt {
+        r.nodes = nodes;
+    }
     let fds = match &receipt {
         Some(r) => fds.into_iter().chain([r.sent.as_raw_fd()]).collect(),
         None => fds,
@@ -606,7 +1082,7 @@ pub(super) fn sendmsg<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M,
     if flags & MSG_DONTWAIT == 0 {
         block::ready(p, t, &p.fds.get(fd)?, libc::POLLOUT)?;
     }
-    let n = send_waiting(host, flags & MSG_DONTWAIT != 0, || unsafe { libc::sendmsg(host, &hdr, msg_flags_to_host(flags)) })?;
+    let n = send_as(p, host, flags & MSG_DONTWAIT != 0, || unsafe { libc::sendmsg(host, &hdr, msg_flags_to_host(flags)) })?;
     if let Some(r) = receipt {
         r.sent();
     }
@@ -673,10 +1149,24 @@ pub(super) fn recvmsg<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M,
     }
     hdr.msg_control = control.as_mut_ptr().cast();
     hdr.msg_controllen = host_space;
+    let file = p.fds.get(fd)?;
     if flags & MSG_DONTWAIT == 0 {
-        block::ready(p, t, &p.fds.get(fd)?, libc::POLLIN)?;
+        block::ready(p, t, &file, libc::POLLIN)?;
     }
-    let n = ok(unsafe { libc::recvmsg(p.fds.host(fd)?, &mut hdr, msg_flags_to_host(flags)) } as i64)?;
+    let host = p.fds.host(fd)?;
+    let mut recv = |extra: i32| {
+        hdr.msg_namelen = if m.name != 0 { name.len() as u32 } else { 0 };
+        hdr.msg_controllen = host_space;
+        unsafe { libc::recvmsg(host, &mut hdr, msg_flags_to_host(flags) | extra) }
+    };
+    // Who sent it, if the socket asked (a peek leaves it for the next).
+    let (n, cred) = match passcred_end(host) {
+        Some(end) => {
+            let (n, cred) = recv_at(end, host, flags & MSG_PEEK != 0, blocking(host, flags), || block::ready(p, t, &file, libc::POLLIN), &mut recv)?;
+            (n, Some(cred))
+        }
+        None => (ok(recv(0) as i64)?, None),
+    };
 
     // Received fds become guest fds, as many as fit.
     let mut received = Vec::new();
@@ -697,6 +1187,12 @@ pub(super) fn recvmsg<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M,
                         truncated = true; // dropping `host` closes it
                         continue;
                     }
+                    // A render node's marker: the node.
+                    if let Some(node) = render_nodes::received(host.as_raw_fd(), flags & MSG_PEEK != 0) {
+                        let entry = crate::drm::render_entry(node, b"/dev/dri/renderD128".to_vec())?.cloexec(flags & MSG_CMSG_CLOEXEC != 0);
+                        received.push(p.fds.insert(entry) as i32);
+                        continue;
+                    }
                     let mut entry = FdEntry::new(host).cloexec(flags & MSG_CMSG_CLOEXEC != 0);
                     // A directory needs its path to be a dirfd or the target
                     // of fchdir: wineserver opens directories for its
@@ -710,22 +1206,39 @@ pub(super) fn recvmsg<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M,
             c = unsafe { libc::CMSG_NXTHDR(&hdr, c) };
         }
     }
-    let mut controllen = 0;
+    let mut out = Vec::new();
     if !received.is_empty() {
         let len = CMSG_HDR + received.len() as u64 * 4;
-        let mut out = Vec::with_capacity(len.next_multiple_of(8) as usize);
         out.extend(len.to_le_bytes());
         out.extend(SOL_SOCKET.to_le_bytes());
         out.extend(SCM_RIGHTS.to_le_bytes());
         out.extend(received.iter().flat_map(|f| f.to_le_bytes()));
-        out.resize((len.next_multiple_of(8)).min(guest_cap) as usize, 0);
-        mem.write(m.control, &out)?;
-        controllen = out.len() as u64;
+        out.resize(len.next_multiple_of(8) as usize, 0);
     }
+    // SCM_CREDENTIALS: the sender's, or (one not known: sent by another
+    // host's process, or before the socket asked) the nobody Linux gives.
+    if let Some(cred) = cred {
+        let [pid, uid, gid] = cred.unwrap_or([0, 65534, 65534]);
+        let len = CMSG_HDR + 12;
+        if out.len() as u64 + len.next_multiple_of(8) <= guest_cap {
+            out.extend(len.to_le_bytes());
+            out.extend(SOL_SOCKET.to_le_bytes());
+            out.extend(SCM_CREDENTIALS.to_le_bytes());
+            out.extend([pid, uid, gid].iter().flat_map(|v| v.to_le_bytes()));
+            out.resize(out.len().next_multiple_of(8), 0);
+        } else {
+            truncated = true;
+        }
+    }
+    out.truncate(guest_cap as usize);
+    if !out.is_empty() {
+        mem.write(m.control, &out)?;
+    }
+    let controllen = out.len() as u64;
 
     scatter(mem, &iov, &data[..n as usize])?;
     if m.name != 0 {
-        let guest = addr_to_guest(p, &name[..hdr.msg_namelen as usize]);
+        let guest = if super::netlink::is_netlink(p, fd) { super::netlink::kernel_addr() } else { addr_to_guest(p, &name[..hdr.msg_namelen as usize]) };
         let cap = m.namelen as usize;
         mem.write(m.name, &guest[..guest.len().min(cap)])?;
         m.namelen = guest.len() as u32;
@@ -759,8 +1272,16 @@ fn host_option(level: u64, name: u64) -> Option<(i32, i32)> {
 
 pub(super) fn setsockopt<M: GuestMemory + ?Sized>(p: &Process, mem: &M, fd: u64, level: u64, name: u64, val: u64, len: u64) -> Result<i64, i64> {
     let host = p.fds.host(fd)?;
+    // Netlink's own options (groups to join, strict checking, extended
+    // acks): taken, and nothing changes.
+    if level == super::netlink::SOL_NETLINK && super::netlink::is_netlink(p, fd) {
+        return Ok(0);
+    }
     if (level as i32, name) == (SOL_SOCKET, SO_PASSCRED) {
-        // Only affects receiving SCM_CREDENTIALS, which we never deliver.
+        let on: i32 = mem.read_pod(val)?;
+        if let Some(end) = inode(host) {
+            creds::lock().set_passcred(end, on != 0);
+        }
         return Ok(0);
     }
     // ICMP errors on an error queue (MSG_ERRQUEUE), which Darwin hasn't:
@@ -795,7 +1316,7 @@ pub(super) fn getsockopt<M: GuestMemory + ?Sized>(p: &Process, mem: &M, fd: u64,
             let cred = Ucred { pid, uid, gid };
             unsafe { crate::abi::as_bytes(&cred) }.to_vec()
         }
-        (SOL_SOCKET, SO_PASSCRED) => 0i32.to_le_bytes().to_vec(),
+        (SOL_SOCKET, SO_PASSCRED) => (inode(host).is_some_and(|end| creds::lock().passcred(end)) as i32).to_le_bytes().to_vec(),
         _ if matches!((level, name), (IPPROTO_IP, IP_RECVERR) | (IPPROTO_IPV6, IPV6_RECVERR)) => 0i32.to_le_bytes().to_vec(),
         _ => {
             let Some((hl, hn)) = host_option(level, name) else {
@@ -821,4 +1342,34 @@ pub(super) fn getsockopt<M: GuestMemory + ?Sized>(p: &Process, mem: &M, fd: u64,
     mem.write(val, &value[..n])?;
     mem.write(len_ptr, &(n as u32).to_le_bytes())?;
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::creds;
+
+    /// A receiver that has taken all there is drops the credentials left
+    /// over, but not those of a stream's send still under way (queued, its
+    /// bytes not yet sent), which are its next message's.
+    #[test]
+    fn a_drain_keeps_sends_under_way() {
+        // Not a socket's identity (those are kernel addresses).
+        let end = u64::MAX - 0x5a;
+        let mut c = creds::lock();
+        c.set_passcred(end, true);
+        let first = c.sending(end, [1, 0, 0]).unwrap();
+        c.sent(first);
+        let under_way = c.sending(end, [2, 0, 0]).unwrap();
+        assert_eq!(c.received(end, false, true), Some([1, 0, 0]));
+        c.sent(under_way);
+        assert_eq!(c.received(end, false, true), Some([2, 0, 0]));
+        // Two sent, one taken with nothing left: the other was for nothing.
+        for n in [3, 4] {
+            let q = c.sending(end, [n, 0, 0]).unwrap();
+            c.sent(q);
+        }
+        assert_eq!(c.received(end, false, true), Some([3, 0, 0]));
+        assert_eq!(c.received(end, false, true), None);
+        c.set_passcred(end, false);
+    }
 }

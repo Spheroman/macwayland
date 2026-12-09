@@ -21,7 +21,7 @@ use crate::{
     hostinfo,
     memory::GuestMemory,
     shm,
-    syscall::{last_errno, ProcStatus, Process},
+    syscall::{last_errno, ns, ProcStatus, Process},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +42,8 @@ enum Of {
     TaskDir,
     Exe,
     Cwd,
+    /// Its root directory: always `/` as it sees it.
+    Root,
     Fd(u64),
     Maps,
     Stat,
@@ -52,6 +54,11 @@ enum Of {
     Comm,
     Mounts,
     MountInfo,
+    /// `ns/`, and a link in it.
+    NsDir,
+    Ns(ns::Kind),
+    /// `uid_map` and the others [`ns`] answers for.
+    NsFile(ns::PidFile),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,10 +71,16 @@ enum Generated {
     Version,
     Stat,
     PidMax,
+    /// `/proc/net/tcp` (false) and `tcp6` (true).
+    NetTcp(bool),
+    /// Other `/proc/net` tables: their header only.
+    NetEmpty(&'static str),
+    /// `/proc/sys` files of user namespaces.
+    Sys(ns::SysFile),
 }
 
 /// The files of a process's directory (and of a thread's, under `task/`).
-const PID_FILES: [(&[u8], Of); 11] = [
+const PID_FILES: [(&[u8], Of); 12] = [
     (b"stat", Of::Stat),
     (b"status", Of::Status),
     (b"statm", Of::Statm),
@@ -77,6 +90,7 @@ const PID_FILES: [(&[u8], Of); 11] = [
     (b"maps", Of::Maps),
     (b"exe", Of::Exe),
     (b"cwd", Of::Cwd),
+    (b"root", Of::Root),
     (b"mounts", Of::Mounts),
     (b"mountinfo", Of::MountInfo),
 ];
@@ -172,9 +186,34 @@ fn parse(p: &Process, mem: &dyn GuestMemory, rest: &[u8]) -> Result<Node, i64> {
     {
         return Ok(Node::Info(info));
     }
+    // The network tables (`/proc/net`, which is `/proc/self/net`): lsof
+    // reads them to tell which process has a TCP connection, and Steam's
+    // client asks lsof who connected to it.
+    let net = match parts.as_slice() {
+        [b"net", rest @ ..] => Some(rest),
+        [b"self" | b"thread-self", b"net", rest @ ..] => Some(rest),
+        _ => None,
+    };
+    if let Some(&[name]) = net {
+        return match name {
+            b"tcp" => Ok(Node::Info(Generated::NetTcp(false))),
+            b"tcp6" => Ok(Node::Info(Generated::NetTcp(true))),
+            b"udp" | b"udplite" => Ok(Node::Info(Generated::NetEmpty(UDP_HEADER))),
+            b"udp6" | b"udplite6" => Ok(Node::Info(Generated::NetEmpty(UDP6_HEADER))),
+            b"raw" => Ok(Node::Info(Generated::NetEmpty(UDP_HEADER))),
+            b"raw6" => Ok(Node::Info(Generated::NetEmpty(UDP6_HEADER))),
+            b"unix" => Ok(Node::Info(Generated::NetEmpty("Num       RefCount Protocol Flags    Type St Inode Path\n"))),
+            _ => Err(errno::ENOENT),
+        };
+    }
     // How wide a pid gets (`top` sizes its column by it).
     if parts == [b"sys" as &[u8], b"kernel", b"pid_max"] {
         return Ok(Node::Info(Generated::PidMax));
+    }
+    if let [b"sys", sys @ ..] = parts.as_slice()
+        && let Some(file) = ns::sys_file(sys)
+    {
+        return Ok(Node::Info(Generated::Sys(file)));
     }
     let (pid, mut tid) = match who {
         b"self" => (p.pid, None),
@@ -212,7 +251,14 @@ fn parse(p: &Process, mem: &dyn GuestMemory, rest: &[u8]) -> Result<Node, i64> {
                 .ok_or(errno::ENOENT)?;
             Of::Fd(n)
         }
-        [name] => PID_FILES.iter().find(|(n, _)| n == name).map(|&(_, of)| of).ok_or(errno::ENOENT)?,
+        [b"ns"] => Of::NsDir,
+        [b"ns", name] => Of::Ns(ns::Kind::named(name).ok_or(errno::ENOENT)?),
+        [name] => PID_FILES
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|&(_, of)| of)
+            .or_else(|| ns::PID_FILES.iter().find(|(n, _)| n == name).map(|&(_, f)| Of::NsFile(f)))
+            .ok_or(errno::ENOENT)?,
         _ => return Err(errno::ENOENT),
     };
     // A zombie has its table entry and nothing else.
@@ -233,7 +279,7 @@ fn fd_link(p: &Process, fd: u64) -> Result<Vec<u8>, i64> {
         return Err(last_errno());
     }
     Ok(match st.st_mode & libc::S_IFMT {
-        libc::S_IFSOCK => format!("socket:[{}]", st.st_ino).into_bytes(),
+        libc::S_IFSOCK => format!("socket:[{}]", crate::fs::socket_inode(entry.host.as_raw_fd()).unwrap_or(st.st_ino)).into_bytes(),
         libc::S_IFIFO => format!("pipe:[{}]", st.st_ino).into_bytes(),
         // A file opened by the host (stdin from /dev/null, a terminal): the
         // path macOS knows it by.
@@ -252,7 +298,7 @@ fn fd_link(p: &Process, fd: u64) -> Result<Vec<u8>, i64> {
 fn host_of(p: &Process, guest: &[u8]) -> Result<std::ffi::CString, i64> {
     match p.fs.resolve(&p.fds, crate::abi::at::FDCWD as u64, guest, true)?.target {
         Target::Host(h) => Ok(h),
-        Target::Proc(_) | Target::Shm(_) => Err(errno::ELOOP),
+        Target::Proc(_) | Target::Shm(_) | Target::Dev(_) => Err(errno::ELOOP),
     }
 }
 
@@ -266,6 +312,10 @@ pub(crate) fn readlink(p: &Process, mem: &dyn GuestMemory, rest: &[u8]) -> Resul
     match parse(p, mem, rest)? {
         Node::Pid { pid, what: Of::Exe, .. } => with(p, mem, pid, |q, _| q.exe()).or_else(|_| remote(p, pid).map(|r| r.exe))?.pipe_nonempty(),
         Node::Pid { pid, what: Of::Cwd, .. } => with(p, mem, pid, |q, _| q.fs.cwd()).or_else(|_| remote(p, pid).map(|r| r.cwd)),
+        Node::Pid { what: Of::Root, .. } => Ok(b"/".to_vec()),
+        // Another host's process: as the reader's own (a session's
+        // processes are in one set of namespaces, as a rule).
+        Node::Pid { pid, what: Of::Ns(kind), .. } => Ok(with(p, mem, pid, |q, _| ns::ns_link(q, kind)).unwrap_or_else(|_| ns::ns_link(p, kind))),
         Node::Pid { pid, what: Of::Fd(n), .. } => match with(p, mem, pid, |q, _| fd_link(q, n)) {
             Ok(link) => link,
             Err(_) => remote_fd(p, pid, n),
@@ -301,7 +351,7 @@ pub(crate) fn stat(p: &Process, mem: &dyn GuestMemory, rest: &[u8], follow: bool
     if !follow {
         let parts: Vec<&[u8]> = rest.split(|&b| b == b'/').filter(|c| !c.is_empty()).collect();
         let link = matches!(parts.as_slice(), [b"self"] | [b"thread-self"])
-            || matches!(parse(p, mem, rest)?, Node::Pid { what: Of::Exe | Of::Cwd | Of::Fd(_), .. });
+            || matches!(parse(p, mem, rest)?, Node::Pid { what: Of::Exe | Of::Cwd | Of::Root | Of::Fd(_) | Of::Ns(_), .. });
         if link {
             st.st_mode = libc::S_IFLNK | 0o777;
             st.st_nlink = 1;
@@ -320,8 +370,19 @@ pub(crate) fn stat(p: &Process, mem: &dyn GuestMemory, rest: &[u8], follow: bool
             dir(&mut st);
             return Ok(st);
         }
-        Node::Pid { pid, what: Of::Dir | Of::FdDir | Of::TaskDir, .. } => {
+        Node::Pid { pid, what: Of::Ns(kind), .. } => return Ok(with(p, mem, pid, |q, _| ns::ns_stat(q, kind)).unwrap_or_else(|_| ns::ns_stat(p, kind))),
+        Node::Pid { pid, tid, what: what @ (Of::Dir | Of::FdDir | Of::TaskDir | Of::NsDir) } => {
             dir(&mut st);
+            // A task directory links to each thread's: 2 + threads, which is
+            // how Chromium tells it's single-threaded (3) before it forks a
+            // zygote's child.
+            if matches!(what, Of::TaskDir) && tid.is_none() {
+                let mut tids = with(p, mem, pid, |q, _| q.thread_ids()).or_else(|_| remote(p, pid).map(|r| r.tids)).unwrap_or_default();
+                if !tids.contains(&pid) {
+                    tids.push(pid);
+                }
+                st.st_nlink = 2 + tids.len() as libc::nlink_t;
+            }
             // A process's directory is its user's, and dated from its start
             // (what `ps` shows as the user, and some tools as the start).
             st.st_uid = unsafe { libc::getuid() };
@@ -335,7 +396,7 @@ pub(crate) fn stat(p: &Process, mem: &dyn GuestMemory, rest: &[u8], follow: bool
         }
         // Like Linux's, these are empty to stat: their size is known only
         // once read.
-        Node::Info(_) | Node::Pid { .. } if !matches!(node, Node::Pid { what: Of::Exe | Of::Cwd | Of::Fd(_), .. }) => {
+        Node::Info(_) | Node::Pid { .. } if !matches!(node, Node::Pid { what: Of::Exe | Of::Cwd | Of::Root | Of::Fd(_), .. }) => {
             st.st_mode = libc::S_IFREG | 0o444;
             st.st_nlink = 1;
             st.st_uid = unsafe { libc::getuid() };
@@ -344,11 +405,12 @@ pub(crate) fn stat(p: &Process, mem: &dyn GuestMemory, rest: &[u8], follow: bool
         }
         // Another host's process's: its paths, as this process sees them
         // (hosts of a session share the filesystem's view).
-        Node::Pid { pid, what: what @ (Of::Exe | Of::Cwd | Of::Fd(_)), .. } if with(p, mem, pid, |_, _| ()).is_err() => {
+        Node::Pid { pid, what: what @ (Of::Exe | Of::Cwd | Of::Root | Of::Fd(_)), .. } if with(p, mem, pid, |_, _| ()).is_err() => {
             let r = remote(p, pid)?;
             let path = match what {
                 Of::Exe => r.exe,
                 Of::Cwd => r.cwd,
+                Of::Root => b"/".to_vec(),
                 Of::Fd(n) => r.fds.into_iter().find(|&(m, _)| m == n).map(|(_, l)| l).filter(|l| l.starts_with(b"/")).ok_or(errno::ENOENT)?,
                 _ => unreachable!(),
             };
@@ -356,7 +418,16 @@ pub(crate) fn stat(p: &Process, mem: &dyn GuestMemory, rest: &[u8], follow: bool
         }
         Node::Pid { pid, what: Of::Exe, .. } => with(p, mem, pid, |q, _| -> Result<i32, i64> { Ok(unsafe { libc::stat(host_of(q, &q.exe())?.as_ptr(), &mut st) }) })??,
         Node::Pid { pid, what: Of::Cwd, .. } => with(p, mem, pid, |q, _| -> Result<i32, i64> { Ok(unsafe { libc::stat(host_of(q, &q.fs.cwd())?.as_ptr(), &mut st) }) })??,
-        Node::Pid { pid, what: Of::Fd(n), .. } => with(p, mem, pid, |q, _| -> Result<i32, i64> { Ok(unsafe { libc::fstat(q.fds.get(n)?.host.as_raw_fd(), &mut st) }) })??,
+        Node::Pid { what: Of::Root, .. } => unsafe { libc::stat(host_of(p, b"/")?.as_ptr(), &mut st) },
+        Node::Pid { pid, what: Of::Fd(n), .. } => with(p, mem, pid, |q, _| -> Result<i32, i64> {
+            let host = q.fds.get(n)?.host.as_raw_fd();
+            let r = unsafe { libc::fstat(host, &mut st) };
+            // A socket's inode, as its link and /proc/net name it.
+            if r == 0 && st.st_mode & libc::S_IFMT == libc::S_IFSOCK {
+                st.st_ino = crate::fs::socket_inode(host).unwrap_or(st.st_ino);
+            }
+            Ok(r)
+        })??,
         _ => unreachable!(),
     };
     if r < 0 { Err(last_errno()) } else { Ok(st) }
@@ -392,6 +463,11 @@ pub(crate) fn open(p: &Process, mem: &dyn GuestMemory, rest: &[u8]) -> Result<Fd
             names.extend(pids.into_iter().map(|pid| (pid.to_string().into_bytes(), libc::DT_DIR)));
             return dir(listing(names));
         }
+        Node::Info(Generated::Sys(f)) => {
+            let mut entry = file(ns::sys_contents(p, f))?;
+            entry.read_only = !ns::sys_writable(f);
+            return Ok(entry);
+        }
         Node::Info(info) => {
             let contents = match info {
                 Generated::CpuInfo => hostinfo::cpuinfo(),
@@ -402,6 +478,9 @@ pub(crate) fn open(p: &Process, mem: &dyn GuestMemory, rest: &[u8]) -> Result<Fd
                 Generated::Version => hostinfo::proc_version(),
                 Generated::Stat => system_stat(p),
                 Generated::PidMax => "4194304\n".into(),
+                Generated::NetTcp(v6) => net_tcp(p, mem, v6),
+                Generated::NetEmpty(header) => header.into(),
+                Generated::Sys(_) => unreachable!(),
             };
             return file(contents.into_bytes());
         }
@@ -411,7 +490,9 @@ pub(crate) fn open(p: &Process, mem: &dyn GuestMemory, rest: &[u8]) -> Result<Fd
     match what {
         Of::Dir => {
             let mut names: Vec<(Vec<u8>, u8)> = PID_FILES.iter().map(|(n, _)| (n.to_vec(), if matches!(*n, b"exe" | b"cwd") { libc::DT_LNK } else { libc::DT_REG })).collect();
+            names.extend(ns::PID_FILES.iter().map(|(n, _)| (n.to_vec(), libc::DT_REG)));
             names.push((b"fd".to_vec(), libc::DT_DIR));
+            names.push((b"ns".to_vec(), libc::DT_DIR));
             if tid.is_none() {
                 names.push((b"task".to_vec(), libc::DT_DIR));
             }
@@ -431,6 +512,7 @@ pub(crate) fn open(p: &Process, mem: &dyn GuestMemory, rest: &[u8]) -> Result<Fd
         }
         Of::Exe => with(p, mem, pid, |q, _| open_host(q, &q.exe())).or_else(|_| remote(p, pid).map(|r| open_host(p, &r.exe)))?,
         Of::Cwd => with(p, mem, pid, |q, _| open_host(q, &q.fs.cwd())).or_else(|_| remote(p, pid).map(|r| open_host(p, &r.cwd)))?,
+        Of::Root => with(p, mem, pid, |q, _| open_host(q, b"/")).unwrap_or_else(|_| open_host(p, b"/")),
         // Linux reopens the file; sharing the open file is close enough.
         Of::Fd(n) => with(p, mem, pid, |q, _| -> Result<FdEntry, i64> {
             let entry = q.fds.get(n)?;
@@ -439,6 +521,18 @@ pub(crate) fn open(p: &Process, mem: &dyn GuestMemory, rest: &[u8]) -> Result<Fd
         })
         // Another host's: its file reopened by path, if it has one.
         .or_else(|_| remote_fd(p, pid, n).map(|link| if link.starts_with(b"/") { open_host(p, &link) } else { Err(errno::ENXIO) }))?,
+        Of::NsDir => dir(listing(ns::Kind::names().map(|n| (n.to_vec(), libc::DT_LNK)))),
+        // A namespace, opened: a file standing in for it (`setns` says
+        // EINVAL to it).
+        Of::Ns(_) => file(Vec::new()),
+        // Writable (see `ns::proc_write`), so named by the pid.
+        Of::NsFile(f) => {
+            let contents = with(p, mem, pid, |q, _| ns::pid_file(p, q, f)).unwrap_or_else(|_| ns::pid_file(p, p, f));
+            let name = ns::PID_FILES.iter().find(|&&(_, g)| g == f).map_or(&b""[..], |(n, _)| n);
+            let mut entry = generated(&contents)?.path([format!("/proc/{pid}/").as_bytes(), name].concat());
+            entry.read_only = false;
+            Ok(entry)
+        }
         Of::Maps => file(with(p, mem, pid, |q, m| maps(q, m)).or_else(|_| remote(p, pid).map(|r| r.maps))?),
         Of::Mounts => file(with(p, mem, pid, |q, _| mounts(q, false).into_bytes()).or_else(|_| remote(p, pid).map(|r| r.mounts))?),
         Of::MountInfo => file(with(p, mem, pid, |q, _| mounts(q, true).into_bytes()).or_else(|_| remote(p, pid).map(|r| r.mountinfo))?),
@@ -568,18 +662,19 @@ fn pid_status(p: &Process, mem: &dyn GuestMemory, pid: i64, tid: i64, s: &ProcSt
         b'Z' => "Z (zombie)",
         _ => "S (sleeping)",
     };
-    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    // Ids as the reader's user namespace sees them, and capabilities.
+    let ([ru, eu, su, fu], [rg, eg, sg, fg], [ci, cp, ce, cb, ca]) = with(p, mem, pid, |q, _| ns::status_of(p, Some(q))).unwrap_or_else(|_| ns::status_of(p, None));
     let (vsize, rss, umask, fds) = with(p, mem, pid, |q, m| (vsize(m), m.resident_pages(), q.umask(), q.fds.numbers().len())).unwrap_or((0, s.rss_pages, 0, 0));
     let (blocked, ignored, caught) = with(p, mem, pid, |q, _| q.signal_masks()).unwrap_or_default();
     let kb = |b: u64| b / 1024;
     format!(
         "Name:\t{comm}\nUmask:\t{umask:04o}\nState:\t{state}\nTgid:\t{pid}\nNgid:\t0\nPid:\t{tid}\nPPid:\t{}\nTracerPid:\t0\n\
-         Uid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{gid}\t{gid}\t{gid}\t{gid}\nFDSize:\t{}\nGroups:\t\nNStgid:\t{pid}\nNSpid:\t{tid}\n\
+         Uid:\t{ru}\t{eu}\t{su}\t{fu}\nGid:\t{rg}\t{eg}\t{sg}\t{fg}\nFDSize:\t{}\nGroups:\t\nNStgid:\t{pid}\nNSpid:\t{tid}\n\
          NSpgid:\t{}\nNSsid:\t{}\nVmPeak:\t{:>8} kB\nVmSize:\t{:>8} kB\nVmLck:\t       0 kB\nVmPin:\t       0 kB\nVmHWM:\t{:>8} kB\n\
          VmRSS:\t{:>8} kB\nRssAnon:\t{:>8} kB\nRssFile:\t       0 kB\nRssShmem:\t       0 kB\nThreads:\t{}\nSigQ:\t0/0\n\
          SigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\nSigBlk:\t{blocked:016x}\nSigIgn:\t{ignored:016x}\nSigCgt:\t{caught:016x}\n\
-         CapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t000001ffffffffff\n\
-         CapAmb:\t0000000000000000\nNoNewPrivs:\t0\nSeccomp:\t0\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
+         CapInh:\t{ci:016x}\nCapPrm:\t{cp:016x}\nCapEff:\t{ce:016x}\nCapBnd:\t{cb:016x}\n\
+         CapAmb:\t{ca:016x}\nNoNewPrivs:\t0\nSeccomp:\t0\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
         s.ppid,
         fds.next_power_of_two().max(64),
         s.pgid,
@@ -595,6 +690,97 @@ fn pid_status(p: &Process, mem: &dyn GuestMemory, pid: i64, tid: i64, s: &ProcSt
 
 /// `/proc/stat`: the Mac's CPUs' time (the host's: a session's processes
 /// share its CPUs), boot time, and the processes the kernel has.
+const TCP_HEADER: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+const TCP6_HEADER: &str = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+const UDP_HEADER: &str = "   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n";
+const UDP6_HEADER: &str = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n";
+
+/// `/proc/net/tcp` or `tcp6`: the TCP sockets of this kernel's processes
+/// (the host's; each by the inode its `/proc/<pid>/fd` link names), in
+/// Linux's format: addresses as the raw network-order words printed as
+/// numbers, ports in hex, the state (01 established, 0A listening, 07
+/// closed).
+fn net_tcp(p: &Process, mem: &dyn GuestMemory, v6: bool) -> String {
+    let mut seen = std::collections::BTreeMap::new();
+    for pid in p.kernel.pids(p) {
+        let _ = with(p, mem, pid, |q, _| {
+            for n in q.fds.numbers() {
+                let Ok(file) = q.fds.get(n) else { continue };
+                if let Some(entry) = tcp_entry(file.host.as_raw_fd(), v6) {
+                    seen.entry(entry.0).or_insert(entry);
+                }
+            }
+        });
+    }
+    let mut out = String::from(if v6 { TCP6_HEADER } else { TCP_HEADER });
+    let uid = unsafe { libc::geteuid() };
+    for (i, (inode, local, remote, state)) in seen.into_values().enumerate() {
+        out.push_str(&format!("{i:4}: {local} {remote} {state:02X} 00000000:00000000 00:00000000 00000000 {uid:5}        0 {inode} 1 0000000000000000 20 4 30 10 -1\n"));
+    }
+    out
+}
+
+/// A TCP socket's line: (inode, local, remote, state), if host fd `fd` is
+/// one of the family asked for.
+fn tcp_entry(fd: i32, v6: bool) -> Option<(u64, String, String, u8)> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 || st.st_mode & libc::S_IFMT != libc::S_IFSOCK {
+        return None;
+    }
+    let mut ty = 0i32;
+    let mut len = 4u32;
+    if unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_TYPE, (&mut ty as *mut i32).cast(), &mut len) } != 0 || ty != libc::SOCK_STREAM {
+        return None;
+    }
+    let name = |peer: bool| -> Option<libc::sockaddr_storage> {
+        let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut len = size_of::<libc::sockaddr_storage>() as u32;
+        let r = unsafe { if peer { libc::getpeername(fd, (&mut ss as *mut libc::sockaddr_storage).cast(), &mut len) } else { libc::getsockname(fd, (&mut ss as *mut libc::sockaddr_storage).cast(), &mut len) } };
+        (r == 0).then_some(ss)
+    };
+    let local = name(false)?;
+    let family = if v6 { libc::AF_INET6 } else { libc::AF_INET };
+    if local.ss_family as i32 != family {
+        return None;
+    }
+    let format = |ss: Option<libc::sockaddr_storage>| -> String {
+        match (ss, v6) {
+            (Some(ss), false) => {
+                let a: libc::sockaddr_in = unsafe { std::mem::transmute_copy(&ss) };
+                format!("{:08X}:{:04X}", a.sin_addr.s_addr, u16::from_be(a.sin_port))
+            }
+            (Some(ss), true) => {
+                let a: libc::sockaddr_in6 = unsafe { std::mem::transmute_copy(&ss) };
+                let words: String = a.sin6_addr.s6_addr.chunks(4).map(|w| format!("{:08X}", u32::from_ne_bytes([w[0], w[1], w[2], w[3]]))).collect();
+                format!("{words}:{:04X}", u16::from_be(a.sin6_port))
+            }
+            (None, false) => "00000000:0000".into(),
+            (None, true) => format!("{}:0000", "0".repeat(32)),
+        }
+    };
+    // macOS's TCP state (`struct tcp_connection_info`'s first byte), as
+    // Linux numbers them.
+    const TCP_CONNECTION_INFO: i32 = 0x106;
+    let mut info = [0u8; 256];
+    let mut len = info.len() as u32;
+    let darwin = if unsafe { libc::getsockopt(fd, libc::IPPROTO_TCP, TCP_CONNECTION_INFO, info.as_mut_ptr().cast(), &mut len) } == 0 { info[0] } else { 0 };
+    let state = match darwin {
+        1 => 0x0A,  // LISTEN
+        2 => 0x02,  // SYN_SENT
+        3 => 0x03,  // SYN_RECV
+        4 => 0x01,  // ESTABLISHED
+        5 => 0x08,  // CLOSE_WAIT
+        6 => 0x04,  // FIN_WAIT1
+        7 => 0x0B,  // CLOSING
+        8 => 0x09,  // LAST_ACK
+        9 => 0x05,  // FIN_WAIT2
+        10 => 0x06, // TIME_WAIT
+        _ => 0x07,  // CLOSE
+    };
+    let remote = name(true);
+    Some((crate::fs::socket_inode(fd).unwrap_or(st.st_ino), format(Some(local)), format(remote), state))
+}
+
 fn system_stat(p: &Process) -> String {
     let cpus = hostinfo::cpu_ticks();
     let total = cpus.iter().fold([0u64; 4], |a, c| [a[0] + c[0], a[1] + c[1], a[2] + c[2], a[3] + c[3]]);
@@ -619,28 +805,42 @@ fn system_stat(p: &Process) -> String {
 pub(crate) fn generated(contents: &[u8]) -> Result<FdEntry, i64> {
     let fd = shm::create()?;
     shm::ShmFile::of(fd.as_raw_fd()).ok_or(errno::EIO)?.write_at(0, contents)?;
-    Ok(FdEntry::new(fd))
+    Ok(FdEntry::new(fd).read_only())
 }
 
 /// One line of a mount table.
 struct Mount {
+    id: u64,
+    parent: u64,
+    /// The path in its file system it shows.
+    root: Vec<u8>,
     guest: Vec<u8>,
     source: String,
     fstype: String,
     /// Linux mount options: `ro`/`rw` and the like.
     options: String,
-    dev: libc::dev_t,
+    dev: (u32, u32),
 }
 
-/// Linux's names for a host mount's flags.
-fn options(flags: u32) -> String {
-    let mut out = vec![if flags & libc::MNT_RDONLY as u32 != 0 { "ro" } else { "rw" }];
-    for (flag, name) in [(libc::MNT_NOSUID, "nosuid"), (libc::MNT_NODEV, "nodev"), (libc::MNT_NOEXEC, "noexec"), (libc::MNT_NOATIME, "noatime")] {
-        if flags & flag as u32 != 0 {
+/// Linux's names for a mount's flags (`MS_*`).
+fn options(flags: u64) -> String {
+    use crate::mount::ms;
+    let mut out = vec![if flags & ms::RDONLY != 0 { "ro" } else { "rw" }];
+    for (flag, name) in [(ms::NOSUID, "nosuid"), (ms::NODEV, "nodev"), (ms::NOEXEC, "noexec"), (ms::NOATIME, "noatime"), (ms::NODIRATIME, "nodiratime"), (ms::RELATIME, "relatime")] {
+        if flags & flag != 0 {
             out.push(name);
         }
     }
     out.join(",")
+}
+
+/// A host mount's flags as Linux's.
+fn host_flags(flags: u32) -> u64 {
+    use crate::mount::ms;
+    [(libc::MNT_RDONLY, ms::RDONLY), (libc::MNT_NOSUID, ms::NOSUID), (libc::MNT_NODEV, ms::NODEV), (libc::MNT_NOEXEC, ms::NOEXEC), (libc::MNT_NOATIME, ms::NOATIME)]
+        .into_iter()
+        .filter(|&(mac, _)| flags & mac as u32 != 0)
+        .fold(0, |out, (_, linux)| out | linux)
 }
 
 fn c_field(chars: &[libc::c_char]) -> String {
@@ -648,25 +848,24 @@ fn c_field(chars: &[libc::c_char]) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-fn mount_of(guest: Vec<u8>, fs: &libc::statfs, host_mountpoint: &CStr) -> Mount {
+/// A host path's device, as Linux's major and minor (Darwin's dev_t:
+/// 8-bit major, 24-bit minor).
+fn dev_of(host: &CStr) -> (u32, u32) {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    unsafe { libc::stat(host_mountpoint.as_ptr(), &mut st) };
-    Mount {
-        guest,
-        source: c_field(&fs.f_mntfromname),
-        fstype: c_field(&fs.f_fstypename),
-        options: options(fs.f_flags),
-        dev: st.st_dev,
-    }
+    unsafe { libc::stat(host.as_ptr(), &mut st) };
+    ((st.st_dev as u32 >> 24) & 0xff, st.st_dev as u32 & 0xff_ffff)
 }
 
-/// What's mounted where, as the guest sees it: with the Mac's `/` as root,
-/// the Mac's own mounts, less those macOS keeps out of sight (`nobrowse`:
-/// its system volumes, `/nix`, `/dev`); with a separate root, the root and each bind, as
-/// the host file systems they're on.
+/// What's mounted where, as the guest sees it: with the Mac's `/` as root
+/// (and nothing mounted), the Mac's own mounts, less those macOS keeps out
+/// of sight (`nobrowse`: its system volumes, `/nix`, `/dev`), and `/proc`;
+/// otherwise the process's mount table, a host directory's mount as the host
+/// file system it's on, and the mounts whose mount points are outside its
+/// root left out.
 fn mount_table(p: &Process) -> Vec<Mount> {
     let mut out = Vec::new();
-    if p.fs.is_host_root() {
+    let t = p.fs.mounts();
+    if t.host_root() {
         let mut list: *mut libc::statfs = std::ptr::null_mut();
         let n = unsafe { libc::getmntinfo(&mut list, libc::MNT_NOWAIT) };
         for fs in (0..n.max(0) as usize).map(|i| unsafe { &*list.add(i) }) {
@@ -674,18 +873,35 @@ fn mount_table(p: &Process) -> Vec<Mount> {
                 continue;
             }
             let on = unsafe { CStr::from_ptr(fs.f_mntonname.as_ptr()) };
-            out.push(mount_of(on.to_bytes().to_vec(), fs, on));
+            let id = 20 + out.len() as u64;
+            let parent = if out.is_empty() { 1 } else { 20 };
+            let (source, fstype, options) = (c_field(&fs.f_mntfromname), c_field(&fs.f_fstypename), options(host_flags(fs.f_flags)));
+            out.push(Mount { id, parent, root: b"/".to_vec(), guest: on.to_bytes().to_vec(), source, fstype, options, dev: dev_of(on) });
         }
-    } else {
-        for (guest, host) in p.fs.mounts() {
-            let Ok(host) = std::ffi::CString::new(host) else { continue };
+        let id = 20 + out.len() as u64;
+        out.push(Mount { id, parent: 20, root: b"/".to_vec(), guest: b"/proc".to_vec(), source: "proc".into(), fstype: "proc".into(), options: "rw,nosuid,nodev,noexec".into(), dev: (0, 0) });
+        return out;
+    }
+    for m in &t.mounts {
+        let Some(guest) = t.guest(&m.point) else { continue };
+        let mut flags = m.flags;
+        let (mut source, mut fstype) = (String::from_utf8_lossy(&m.device).into_owned(), String::from_utf8_lossy(&m.fstype).into_owned());
+        let mut dev = (0, m.id as u32);
+        if let crate::mount::Source::Host(h) = &m.source
+            && let Ok(host) = std::ffi::CString::new(h.clone())
+        {
             let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
-            if unsafe { libc::statfs(host.as_ptr(), &mut fs) } == 0 {
-                out.push(mount_of(guest, &fs, &host));
+            if unsafe { libc::statfs(host.as_ptr(), &mut fs) } != 0 {
+                continue;
+            }
+            if fstype.is_empty() {
+                (source, fstype) = (c_field(&fs.f_mntfromname), c_field(&fs.f_fstypename));
+                dev = dev_of(&host);
+                flags |= host_flags(fs.f_flags);
             }
         }
+        out.push(Mount { id: m.id, parent: if m.parent == 0 { 1 } else { m.parent }, root: m.root.clone(), guest, source, fstype, options: options(flags), dev });
     }
-    out.push(Mount { guest: b"/proc".to_vec(), source: "proc".into(), fstype: "proc".into(), options: "rw,nosuid,nodev,noexec".into(), dev: 0 });
     out
 }
 
@@ -704,13 +920,12 @@ fn escape(field: &[u8]) -> String {
 /// `/proc/mounts` (`info`: false) or `/proc/self/mountinfo` (true).
 pub(crate) fn mounts(p: &Process, info: bool) -> String {
     let mut out = String::new();
-    for (i, m) in mount_table(p).iter().enumerate() {
+    for m in mount_table(p) {
         let opts = &m.options;
         let (mnt, src) = (escape(&m.guest), escape(m.source.as_bytes()));
         if info {
-            let (id, parent) = (20 + i, if i == 0 { 1 } else { 20 });
-            let (major, minor) = ((m.dev as u32 >> 24) & 0xff, m.dev as u32 & 0xff_ffff);
-            out.push_str(&format!("{id} {parent} {major}:{minor} / {mnt} {opts} - {} {src} {opts}\n", m.fstype));
+            let (major, minor) = m.dev;
+            out.push_str(&format!("{} {} {major}:{minor} {} {mnt} {opts} - {} {src} {opts}\n", m.id, m.parent, escape(&m.root), m.fstype));
         } else {
             out.push_str(&format!("{src} {mnt} {} {opts} 0 0\n", m.fstype));
         }

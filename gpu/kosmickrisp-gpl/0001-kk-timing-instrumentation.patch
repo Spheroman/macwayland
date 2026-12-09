@@ -1,0 +1,135 @@
+From ac1743058b8eb878baa9bdb931487afd195fdb44 Mon Sep 17 00:00:00 2001
+From: Jack Wen <noreply@example.invalid>
+Date: Sat, 28 Nov 2026 23:45:55 -0800
+Subject: [PATCH 1/8] kk: timing instrumentation (KK_TIMING=1, KK_NONCE=)
+
+---
+ src/kosmickrisp/vulkan/kk_shader.c | 54 ++++++++++++++++++++++++++++++
+ 1 file changed, 54 insertions(+)
+
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index f097bec..861b6e8 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -32,6 +32,21 @@
+ #include "vk_nir_convert_ycbcr.h"
+ #include "vk_pipeline.h"
+ 
++#include "util/os_time.h"
++#include "util/u_atomic.h"
++
++/* Temporary instrumentation (KK_TIMING=1, KK_NONCE=N): not for upstream. */
++static thread_local int64_t kk_t_vslib, kk_t_fslib, kk_t_pso;
++static thread_local const char *kk_vs_name, *kk_fs_name;
++static bool
++kk_timing(void)
++{
++   static int on = -1;
++   if (on < 0)
++      on = getenv("KK_TIMING") != NULL;
++   return on;
++}
++
+ static const nir_shader_compiler_options *
+ kk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
+                    UNUSED const struct vk_pipeline_robustness_state *rs)
+@@ -1090,6 +1105,13 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
+    }
+ 
+    data->code = nir_to_msl(nir, &translate_options);
++   if (getenv("KK_NONCE")) {
++      static unsigned counter;
++      char *c = ralloc_asprintf(NULL, "// nonce %s %u\n%s", getenv("KK_NONCE"),
++                                p_atomic_inc_return(&counter), data->code);
++      ralloc_free(data->code);
++      data->code = c;
++   }
+    const char *entrypoint_name = nir_shader_get_entrypoint(nir)->function->name;
+ 
+    /* We need to steal so it doesn't get destroyed with the nir. Needs to happen
+@@ -1097,6 +1119,22 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
+     */
+    ralloc_steal(NULL, (void *)entrypoint_name);
+    data->entrypoint_name = (char *)entrypoint_name;
++   if (getenv("KK_NONCE_AIR")) {
++      /* A new entry point name: new AIR, so Metal's backend cache misses */
++      /* Same source, same name: a shader shared between pipelines stays
++       * shared */
++      uint64_t h = 0xcbf29ce484222325ull;
++      for (const char *p = data->code; *p; p++)
++         h = (h ^ (uint8_t)*p) * 0x100000001b3ull;
++      char *name = ralloc_asprintf(NULL, "%s_n%s_%llx", entrypoint_name,
++                                   getenv("KK_NONCE_AIR"),
++                                   (unsigned long long)h);
++      char *c = ralloc_asprintf(NULL, "#define %s %s\n%s", entrypoint_name,
++                                name, data->code);
++      ralloc_free(data->code);
++      data->code = c;
++      data->entrypoint_name = name;
++   }
+ 
+    if (KK_DEBUG(MSL))
+       mesa_logi("%s\n", data->code);
+@@ -1657,9 +1695,12 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
+    }
+ 
+    const struct msl_compile_data *vs_data = &vs->msl_data[vs_stage];
++   int64_t t0 = os_time_get_nano();
+    mtl_library *vertex_library = mtl_new_library(
+       device->mtl_compiler_handle, vs_data->code, pdev->info.msl_version,
+       MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++   kk_t_vslib = os_time_get_nano() - t0;
++   kk_vs_name = vs_data->entrypoint_name;
+    if (vertex_library == NULL)
+       return VK_ERROR_INVALID_SHADER_NV;
+ 
+@@ -1668,9 +1709,12 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
+                                           vs_data->entrypoint_name);
+ 
+    const struct msl_compile_data *fs_data = &vs->msl_data[MESA_SHADER_FRAGMENT];
++   t0 = os_time_get_nano();
+    mtl_library *fragment_library = mtl_new_library(
+       device->mtl_compiler_handle, fs_data->code, pdev->info.msl_version,
+       MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++   kk_t_fslib = os_time_get_nano() - t0;
++   kk_fs_name = fs_data->entrypoint_name;
+    if (fragment_library == NULL) {
+       result = VK_ERROR_INVALID_SHADER_NV;
+       goto destroy_vertex;
+@@ -1715,8 +1759,10 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
+          pipeline_descriptor, vs->info.vs.sample_count);
+    }
+ 
++   t0 = os_time_get_nano();
+    pipe->gfx.render =
+       mtl_new_render_pipeline(device->mtl_compiler_handle, pipeline_descriptor);
++   kk_t_pso = os_time_get_nano() - t0;
+    if (pipe->gfx.render == NULL)
+       result = VK_ERROR_INVALID_SHADER_NV;
+ 
+@@ -1915,6 +1961,8 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+    VkResult result = VK_SUCCESS;
+    struct kk_device *dev = container_of(device, struct kk_device, vk);
+    struct kk_physical_device *pdev = kk_device_physical(dev);
++   int64_t t_start = os_time_get_nano();
++   kk_t_vslib = kk_t_fslib = kk_t_pso = 0;
+ 
+    enum kk_feature_key features = kk_make_feature_key(enabled_features, pdev);
+ 
+@@ -2085,7 +2133,13 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+                                      local_size_threads, &s->pipeline.cs);
+    } else {
+       gather_graphics_pipeline_create_info(state, shaders, total_shaders);
++      int64_t t_nir = os_time_get_nano() - t_start;
+       result = kk_compile_graphics_pipeline(dev, shaders[0]);
++      if (kk_timing())
++         fprintf(stderr, "kk-time stages %u nir %.2f vslib %.2f fslib %.2f pso %.2f total %.2f ms vs %s fs %s\n",
++                 total_shaders, t_nir / 1e6, kk_t_vslib / 1e6, kk_t_fslib / 1e6,
++                 kk_t_pso / 1e6, (os_time_get_nano() - t_start) / 1e6,
++                 kk_vs_name, kk_fs_name);
+ 
+       /* The VS holding the pipeline holds the passthrough GS's too */
+       if (xfb) {
+-- 
+2.55.0
+

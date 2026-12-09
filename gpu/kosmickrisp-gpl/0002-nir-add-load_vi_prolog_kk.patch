@@ -1,0 +1,48 @@
+From d76ba459e3d36aa09b157b4aa59b22d276ca3261 Mon Sep 17 00:00:00 2001
+From: Nilton Perim Neto <niltonperimneto@gmail.com>
+Date: Fri, 20 Nov 2026 02:12:39 -0300
+Subject: [PATCH 2/8] nir: add load_vi_prolog_kk
+
+Vertex attribute value returned by a vertex input prolog function that
+KosmicKrisp provides once the vertex input layout is known. BASE is the
+attribute slot.
+
+Signed-off-by: Nilton Perim Neto <niltonperimneto@gmail.com>
+Generated-by: LLM
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/compiler/nir/nir_divergence_analysis.c | 1 +
+ src/compiler/nir/nir_intrinsics.py         | 5 +++++
+ 2 files changed, 6 insertions(+)
+
+diff --git a/src/compiler/nir/nir_divergence_analysis.c b/src/compiler/nir/nir_divergence_analysis.c
+index 95219d9..901351f 100644
+--- a/src/compiler/nir/nir_divergence_analysis.c
++++ b/src/compiler/nir/nir_divergence_analysis.c
+@@ -878,6 +878,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
+    case nir_intrinsic_load_urb_lsc_intel:
+    case nir_intrinsic_load_buffer_ptr_kk:
+    case nir_intrinsic_load_per_draw_ptr_kk:
++   case nir_intrinsic_load_vi_prolog_kk:
+    case nir_intrinsic_load_texture_handle_kk:
+    case nir_intrinsic_load_depth_texture_kk:
+    case nir_intrinsic_load_sampler_handle_kk:
+diff --git a/src/compiler/nir/nir_intrinsics.py b/src/compiler/nir/nir_intrinsics.py
+index 94b98cb..22b5cd8 100644
+--- a/src/compiler/nir/nir_intrinsics.py
++++ b/src/compiler/nir/nir_intrinsics.py
+@@ -3342,6 +3342,11 @@ intrinsic("is_null_descriptor", src_comp=[-1], dest_comp=1, flags=[CAN_ELIMINATE
+ load("buffer_ptr_kk", [], [BINDING], [CAN_ELIMINATE, CAN_REORDER])
+ # Represents a pointer to the start of the per-draw data buffer
+ load("per_draw_ptr_kk", [], [], [CAN_ELIMINATE, CAN_REORDER])
++# Vertex attribute fetched by a vertex input prolog linked at pipeline creation.
++# BASE is the attribute slot, DEST_TYPE the base type the shader reads.
++# src[] = { root table address, vertex ID, instance ID, base instance }.
++intrinsic("load_vi_prolog_kk", [1, 1, 1, 1], 4, [BASE, DEST_TYPE],
++          flags=[CAN_ELIMINATE, CAN_REORDER], bit_sizes=[32])
+ # Opaque texture<T> handle, with DEST_TYPE representing T
+ load("texture_handle_kk", [1], [DEST_TYPE, IMAGE_DIM, IMAGE_ARRAY, ACCESS, FLAGS], [CAN_ELIMINATE])
+ # Same as above but for depth<T> textures, T is always float
+-- 
+2.55.0
+

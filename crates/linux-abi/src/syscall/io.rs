@@ -27,7 +27,7 @@ fn read_host(p: &Process, t: &Thread, fd: u64, data: &mut [u8], off: Option<u64>
         FileKind::TimerFd(timer) => return kfd::timerfd_read(p, t, &entry, timer, data),
         FileKind::Inotify(_) => return super::inotify_read(p, t, &entry, data),
         FileKind::SignalFd(signalfd) => return super::signalfd_read(p, t, &entry, signalfd, data),
-        FileKind::Epoll(_) | FileKind::PidFd(_) => return Err(errno::EINVAL),
+        FileKind::Epoll(_) | FileKind::PidFd(_) | FileKind::Drm(_) | FileKind::Sync(_) => return Err(errno::EINVAL),
         FileKind::Plain => {}
     }
     let host = entry.host.as_raw_fd();
@@ -51,6 +51,17 @@ fn read_host(p: &Process, t: &Thread, fd: u64, data: &mut [u8], off: Option<u64>
         }
     }
     let ptr = data.as_mut_ptr().cast();
+    // A socket that asked for its messages' credentials: a read takes one
+    // with each message, as recvmsg does. (Not a regular file: asking
+    // costs a host call.)
+    if off.is_none()
+        && entry.can_block()
+        && let Some(end) = super::net::passcred_end(host)
+    {
+        let (len, blocking) = (data.len(), unsafe { libc::fcntl(host, libc::F_GETFL) } & libc::O_NONBLOCK == 0);
+        let wait = || super::block::ready(p, t, &entry, libc::POLLIN);
+        return super::net::recv_at(end, host, false, blocking, wait, |extra| unsafe { libc::recv(host, ptr, len, extra) }).map(|(n, _)| n);
+    }
     ok(match off {
         Some(off) => unsafe { libc::pread(host, ptr, data.len(), off as i64) },
         None => unsafe { libc::read(host, ptr, data.len()) },
@@ -62,8 +73,12 @@ fn write_host(p: &Process, t: &Thread, fd: u64, data: &[u8], off: Option<u64>) -
     let entry = p.fds.get(fd)?;
     match &entry.kind {
         FileKind::EventFd(state) => return kfd::eventfd_write(&entry, state, data),
-        FileKind::TimerFd(_) | FileKind::Epoll(_) | FileKind::Inotify(_) | FileKind::SignalFd(_) | FileKind::PidFd(_) => return Err(errno::EINVAL),
+        FileKind::TimerFd(_) | FileKind::Epoll(_) | FileKind::Inotify(_) | FileKind::SignalFd(_) | FileKind::PidFd(_) | FileKind::Drm(_) | FileKind::Sync(_) => return Err(errno::EINVAL),
         FileKind::Plain => {}
+    }
+    // uid_map and the other /proc files a write changes something by.
+    if let Some(r) = super::ns::proc_write(p, &entry, data, off) {
+        return r;
     }
     let host = entry.host.as_raw_fd();
     if let Some(f) = ShmFile::of(host) {
@@ -98,22 +113,93 @@ fn write_host(p: &Process, t: &Thread, fd: u64, data: &[u8], off: Option<u64>) -
     let ptr = data.as_ptr().cast();
     match off {
         Some(off) => ok(unsafe { libc::pwrite(host, ptr, data.len(), off as i64) } as i64),
-        // A seqpacket socket's sends wait for room, as on Linux.
-        None => super::net::send_waiting(host, false, || unsafe { libc::write(host, ptr, data.len()) }),
+        // A seqpacket socket's sends wait for room, as on Linux; one whose
+        // peer asked for credentials gets them with each.
+        None if entry.can_block() => super::net::send_as(p, host, false, || unsafe { libc::write(host, ptr, data.len()) }),
+        None => ok(unsafe { libc::write(host, ptr, data.len()) } as i64),
     }
 }
 
-pub(super) fn read<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, fd: u64, buf: u64, len: u64) -> Result<i64, i64> {
+/// Linux's MAX_RW_COUNT: the most one read or write moves.
+const MAX_RW: u64 = 0x7fff_f000;
+
+/// Whether a read or write of `fd` longer than [`MAX_IO`] is made whole, a
+/// piece at a time: a regular file's or a shared memory file's, which Linux
+/// never cuts short but at the end of the file. Wine reads each section of
+/// a DLL that isn't page-aligned in the file with one pread, and doesn't
+/// look at the count (a Unity game's 27 MB .text came back 16 MB and
+/// zeros). Pipes, sockets and devices may come back short, as on Linux.
+fn whole(p: &Process, fd: u64) -> bool {
+    let Ok(entry) = p.fds.get(fd) else { return false };
+    if !matches!(entry.kind, FileKind::Plain) {
+        return false;
+    }
+    let host = entry.host.as_raw_fd();
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    ShmFile::of(host).is_some() || unsafe { libc::fstat(host, &mut st) == 0 && st.st_mode & libc::S_IFMT == libc::S_IFREG }
+}
+
+/// `read`, or `pread` at `off`: into guest memory at `buf`, through a host
+/// buffer of at most [`MAX_IO`] (filled again for a file read [`whole`]).
+/// A fault or error after some was read ends it with what was.
+fn read_into<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, fd: u64, buf: u64, len: u64, off: Option<u64>) -> Result<i64, i64> {
+    let len = len.min(MAX_RW);
+    let pieces = len > MAX_IO && whole(p, fd);
     let mut data = vec![0u8; len.min(MAX_IO) as usize];
-    let n = read_host(p, t, fd, &mut data, None)?;
-    mem.write(buf, &data[..n as usize])?;
-    Ok(n)
+    let mut done = 0;
+    loop {
+        let want = (len - done).min(MAX_IO) as usize;
+        let n = match read_host(p, t, fd, &mut data[..want], off.map(|o| o + done)) {
+            Ok(n) => n as u64,
+            Err(e) if done == 0 => return Err(e),
+            Err(_) => break,
+        };
+        match mem.write(buf.wrapping_add(done), &data[..n as usize]) {
+            Ok(()) => {}
+            Err(f) if done == 0 => return Err(f.into()),
+            Err(_) => break,
+        }
+        done += n;
+        if !pieces || n < want as u64 || done == len {
+            break;
+        }
+    }
+    Ok(done as i64)
+}
+
+/// `write`, or `pwrite` at `off`: from guest memory at `buf`, as
+/// [`read_into`] reads.
+fn write_from<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, fd: u64, buf: u64, len: u64, off: Option<u64>) -> Result<i64, i64> {
+    let len = len.min(MAX_RW);
+    let pieces = len > MAX_IO && whole(p, fd);
+    let mut data = vec![0u8; len.min(MAX_IO) as usize];
+    let mut done = 0;
+    loop {
+        let want = (len - done).min(MAX_IO) as usize;
+        match mem.read(buf.wrapping_add(done), &mut data[..want]) {
+            Ok(()) => {}
+            Err(f) if done == 0 => return Err(f.into()),
+            Err(_) => break,
+        }
+        let n = match write_host(p, t, fd, &data[..want], off.map(|o| o + done)) {
+            Ok(n) => n as u64,
+            Err(e) if done == 0 => return Err(e),
+            Err(_) => break,
+        };
+        done += n;
+        if !pieces || n < want as u64 || done == len {
+            break;
+        }
+    }
+    Ok(done as i64)
+}
+
+pub(super) fn read<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, fd: u64, buf: u64, len: u64) -> Result<i64, i64> {
+    read_into(p, t, mem, fd, buf, len, None)
 }
 
 pub(super) fn write<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, fd: u64, buf: u64, len: u64) -> Result<i64, i64> {
-    let mut data = vec![0u8; len.min(MAX_IO) as usize];
-    mem.read(buf, &mut data)?;
-    write_host(p, t, fd, &data, None)
+    write_from(p, t, mem, fd, buf, len, None)
 }
 
 pub(super) fn readv<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, fd: u64, iov: u64, count: u64) -> Result<i64, i64> {
@@ -135,19 +221,14 @@ pub(super) fn pread<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, f
     if (off as i64) < 0 {
         return Err(errno::EINVAL);
     }
-    let mut data = vec![0u8; len.min(MAX_IO) as usize];
-    let n = read_host(p, t, fd, &mut data, Some(off))?;
-    mem.write(buf, &data[..n as usize])?;
-    Ok(n)
+    read_into(p, t, mem, fd, buf, len, Some(off))
 }
 
 pub(super) fn pwrite<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, fd: u64, buf: u64, len: u64, off: u64) -> Result<i64, i64> {
     if (off as i64) < 0 {
         return Err(errno::EINVAL);
     }
-    let mut data = vec![0u8; len.min(MAX_IO) as usize];
-    mem.read(buf, &mut data)?;
-    write_host(p, t, fd, &data, Some(off))
+    write_from(p, t, mem, fd, buf, len, Some(off))
 }
 
 pub(super) fn lseek(p: &Process, fd: u64, off: i64, whence: u64) -> Result<i64, i64> {
@@ -237,8 +318,14 @@ pub(super) fn fcntl<M: GuestMemory + ?Sized>(p: &Process, mem: &M, fd: u64, cmd:
         fcntl::GETFD => Ok(if p.fds.cloexec(fd)? { fcntl::FD_CLOEXEC as i64 } else { 0 }),
         fcntl::SETFD => p.fds.set_cloexec(fd, arg & fcntl::FD_CLOEXEC != 0).map(|()| 0),
         fcntl::GETFL => {
-            let fl = ok(unsafe { libc::fcntl(p.fds.host(fd)?, libc::F_GETFL) } as i64)?;
-            Ok(abi::open_flags_from_darwin(fl as i32) as i64)
+            let file = p.fds.get(fd)?;
+            let mut fl = ok(unsafe { libc::fcntl(file.host.as_raw_fd(), libc::F_GETFL) } as i64)? as i32;
+            // As the guest opened it (Chromium checks a /proc file it was
+            // given is read-only).
+            if file.read_only {
+                fl &= !libc::O_ACCMODE;
+            }
+            Ok(abi::open_flags_from_darwin(fl) as i64)
         }
         fcntl::SETFL => {
             let host = p.fds.host(fd)?;
@@ -250,7 +337,13 @@ pub(super) fn fcntl<M: GuestMemory + ?Sized>(p: &Process, mem: &M, fd: u64, cmd:
             if arg & o::NONBLOCK != 0 {
                 new |= libc::O_NONBLOCK;
             }
-            ok(unsafe { libc::fcntl(host, libc::F_SETFL, new) } as i64).map(|_| 0)
+            // A kqueue (what an inotify, eventfd, timerfd, signalfd or epoll
+            // fd is here) takes the flags, then says ENOTTY for the FIONBIO
+            // ioctl it makes after (glib aborts on its inotify fd's).
+            match ok(unsafe { libc::fcntl(host, libc::F_SETFL, new) } as i64) {
+                Err(e) if e == errno::ENOTTY && unsafe { libc::fcntl(host, libc::F_GETFL) } & (libc::O_APPEND | libc::O_NONBLOCK) == new & (libc::O_APPEND | libc::O_NONBLOCK) => Ok(0),
+                r => r.map(|_| 0),
+            }
         }
         // memfd seals, kept with the object (see crate::shm).
         fcntl::ADD_SEALS | fcntl::GET_SEALS => {
@@ -316,12 +409,34 @@ pub(super) fn set_nonblocking(host: i32, on: bool) -> Result<(), i64> {
 pub(super) fn ioctl<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, fd: u64, req: u64, arg: u64) -> Result<i64, i64> {
     let file = p.fds.get(fd)?;
     let host = file.host.as_raw_fd();
+    // The GPU's: its render node, sync files, and blobs' dma-buf ioctls.
+    if let FileKind::Drm(node) = &file.kind {
+        return crate::drm::node::ioctl(node, p, t, &crate::memory::ByRef(mem), req, arg);
+    }
+    match (req >> 8) & 0xff {
+        0x3e /* '>' */ => {
+            if let Some(crate::drm::sync::Token::SyncFile(fence)) = crate::drm::sync::token_of_fd(p, fd) {
+                return crate::drm::node::sync_file_ioctl(p, &crate::memory::ByRef(mem), &fence, req, arg);
+            }
+        }
+        0x62 /* 'b' */ => {
+            if let Some(r) = crate::drm::node::dma_buf_ioctl(p, t, host, &crate::memory::ByRef(mem), req, arg) {
+                return r;
+            }
+        }
+        _ => {}
+    }
     // Changing a terminal from the background: SIGTTOU, as Linux checks
     // (`tcsetpgrp` checks for itself).
     if matches!(req, tty::TCSETS | tty::TCSETSW | tty::TCSETSF | tty::TCSETS2 | tty::TCSETSW2 | tty::TCSETSF2 | tty::TCSBRK | tty::TCXONC | tty::TCFLSH)
         && file.tty().is_some()
     {
         p.kernel.tty_access(p, t, &file, TtyOp::Change)?;
+    }
+    // A network interface's index, name, flags, MTU, hardware or IPv4
+    // address (SIOCGIF*, on any socket): the host's.
+    if let Some(r) = super::netlink::interface_ioctl(mem, req, arg) {
+        return r;
     }
     match req {
         ioctl::TIOCGWINSZ => {
@@ -571,6 +686,21 @@ fn host_poll_events(host: i32, events: i16) -> i16 {
     }
 }
 
+/// What Linux reports for a guest's `events` from what the host's poll
+/// said: POLLRDHUP with a hang-up when asked for, POLLIN only when asked
+/// for (it may have been added to see the hang-up), POLLRDNORM likewise.
+fn poll_revents(events: i16, host: i16) -> i16 {
+    let mut r = host;
+    if host & libc::POLLHUP != 0 {
+        // Darwin says POLLPRI of a socket whose peer closed; Linux doesn't.
+        r &= !libc::POLLPRI;
+        if events & POLLRDHUP != 0 {
+            r |= POLLRDHUP;
+        }
+    }
+    r & !((libc::POLLIN | libc::POLLRDNORM) & !events)
+}
+
 /// When a `ppoll` or `pselect6` with this timeout (a guest `timespec`, 0
 /// for none) gives up.
 fn poll_deadline<M: GuestMemory + ?Sized>(mem: &M, timeout: u64) -> Result<Option<std::time::Instant>, i64> {
@@ -607,6 +737,10 @@ pub(super) fn ppoll<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &
                 })
             };
             let events = if pf.events & libc::POLLPRI != 0 && fd >= 0 { host_poll_events(fd, pf.events) } else { pf.events };
+            // Linux reports a hang-up whatever was asked; Darwin only to a
+            // read: POLLRDHUP alone (FEXServer's wait for its watch pipe
+            // to close) is asked as a read, the read masked out after.
+            let events = if events & POLLRDHUP != 0 { events | libc::POLLIN } else { events };
             libc::pollfd { fd, events: events & !POLLRDHUP, revents: 0 }
         })
         .collect();
@@ -614,14 +748,31 @@ pub(super) fn ppoll<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &
     if sigmask != 0 {
         super::signal::wait_with_mask(t, mem.read_pod::<u64>(sigmask)?);
     }
-    let mut n = super::block::poll(p, t, &mut host, deadline)?.unwrap_or(0);
-    for (i, pf) in polls.iter_mut().enumerate() {
-        pf.revents = if invalid[i] {
-            n += 1;
-            libc::POLLNVAL
-        } else {
-            host[i].revents
-        };
+    // Timed out or not, the count is what the revents below say (none,
+    // at the timeout).
+    let mut pause = std::time::Duration::from_micros(50);
+    loop {
+        let waited = super::block::poll(p, t, &mut host, deadline)?;
+        for (i, pf) in polls.iter_mut().enumerate() {
+            pf.revents = if invalid[i] { libc::POLLNVAL } else { poll_revents(pf.events, host[i].revents) };
+        }
+        if waited.is_err() || polls.iter().any(|pf| pf.revents != 0) {
+            break;
+        }
+        // Woken by bytes to read where only a hang-up was asked for (the
+        // read added above): not ready, and Linux sleeps on. Darwin can't
+        // wait for the hang-up alone, so look again in a little while.
+        let left = deadline.map(|d| d.saturating_duration_since(std::time::Instant::now()));
+        if left.is_some_and(|l| l.is_zero()) {
+            break;
+        }
+        std::thread::sleep(left.map_or(pause, |l| l.min(pause)));
+        pause = (pause * 2).min(std::time::Duration::from_millis(5));
+        host.iter_mut().for_each(|h| h.revents = 0);
+    }
+    let mut n = 0;
+    for (i, pf) in polls.iter().enumerate() {
+        n += (pf.revents != 0) as i64;
         mem.write_pod(fds + i as u64 * 8, pf)?;
     }
     Ok(n)

@@ -50,6 +50,9 @@ pub struct Fork {
     /// The signal the parent gets when the child ends (`flags & CSIGNAL`,
     /// SIGCHLD as a rule; 0 for none).
     pub exit_signal: u64,
+    /// The CLONE_NEW* flags: the child enters new namespaces of these kinds
+    /// ([`Process::enter_namespaces`]).
+    pub namespaces: u64,
 }
 
 /// A thread the core should start, from `clone` with CLONE_THREAD. It
@@ -123,11 +126,15 @@ impl Process {
         *p.rlimits.get_mut().unwrap() = *self.rlimits.lock().unwrap_or_else(|e| e.into_inner());
         p.dumpable.store(self.dumpable.load(Ordering::Relaxed), Ordering::Relaxed);
         p.no_new_privs.store(self.no_new_privs.load(Ordering::Relaxed), Ordering::Relaxed);
+        p.personality.store(self.personality.load(Ordering::Relaxed), Ordering::Relaxed);
         p.umask.store(self.umask(), Ordering::Relaxed);
         *p.arg_area.get_mut().unwrap() = self.arg_area();
         let mut child = Thread::main(&p);
         child.signals = thread_signals;
         child.comm = t.comm.clone();
+        child.tso = t.tso;
+        p.sysv_shm = self.sysv_shm.fork(pid);
+        p.creds = self.creds.fork();
         (p, child)
     }
 
@@ -171,7 +178,8 @@ impl Process {
             e.u64(*n as u64).i64(if let crate::fs::FileKind::PidFd(pid) = f.kind { pid } else { 0 });
         }
         // The kqueue-backed fds it inherits, by their state.
-        let made: Vec<_> = self.fds.inherited_files().into_iter().filter(|(_, f)| !matches!(f.kind, crate::fs::FileKind::Plain | crate::fs::FileKind::PidFd(_))).collect();
+        // (A render node's GPU context is this host's: it doesn't move.)
+        let made: Vec<_> = self.fds.inherited_files().into_iter().filter(|(_, f)| !matches!(f.kind, crate::fs::FileKind::Plain | crate::fs::FileKind::PidFd(_) | crate::fs::FileKind::Drm(_) | crate::fs::FileKind::Sync(_))).collect();
         e.u64(made.len() as u64);
         for (n, f) in &made {
             e.u64(*n as u64);
@@ -200,7 +208,7 @@ impl Process {
                     }
                 }
                 crate::fs::FileKind::SignalFd(signalfd) => drop(e.u64(5).u64(signalfd.mask())),
-                crate::fs::FileKind::Plain | crate::fs::FileKind::PidFd(_) => unreachable!(),
+                crate::fs::FileKind::Plain | crate::fs::FileKind::PidFd(_) | crate::fs::FileKind::Drm(_) | crate::fs::FileKind::Sync(_) => unreachable!(),
             }
             e.bool(nonblock);
         }
@@ -212,6 +220,9 @@ impl Process {
                 e.u64(i.signo).i64(i.code as i64).i64(i.pid as i64).u64(i.uid as u64).i64(i.status as i64).u64(i.addr);
             }
         }
+        // Its ids, capabilities and namespaces, as before the exec (the
+        // new host makes of them what an exec does).
+        self.creds.encode(e);
         fds
     }
 
@@ -262,7 +273,7 @@ impl Process {
             let made = match d.u64()? {
                 1 => {
                     let watched = (0..d.count(24)?)
-                        .map(|_| Ok((d.i64()? as i32, crate::fs::Interest { events: d.u64()? as u32, data: d.u64()? })))
+                        .map(|_| Ok((d.i64()? as i32, crate::fs::Interest { events: d.u64()? as u32, data: d.u64()?, file: 0 })))
                         .collect::<Result<Vec<_>, Truncated>>()?;
                     d.bool()?;
                     epolls.push((n, watched));
@@ -318,6 +329,8 @@ impl Process {
                 pending.push((to_thread, info));
             }
         }
+        p.creds = super::ns::Creds::decode(d)?;
+        p.creds.exec();
         Ok((p, t, exe, argv, envp, pending))
     }
 
@@ -331,6 +344,7 @@ impl Process {
         t.comm.clear();
         t.clear_child_tid = 0;
         self.set_exe(exe);
+        self.creds.exec();
     }
 }
 
@@ -368,10 +382,7 @@ pub(super) fn clone(p: &Process, flags: u64, stack: u64, ptid: u64, tls: u64, ct
             child_cleartid: (flags & CLONE_CHILD_CLEARTID != 0 && ctid != 0).then_some(ctid),
         }));
     }
-    if flags & CLONE_NEW_ANY != 0 {
-        p.unimplemented(format!("namespaces (clone flags {flags:#x})"));
-        return Err(errno::EPERM);
-    }
+    let namespaces = if flags & super::ns::CLONE_NAMESPACES != 0 { super::ns::check_clone(p, flags)? } else { 0 };
     if flags & CLONE_PIDFD != 0 {
         p.unimplemented("pidfds".into());
         return Err(errno::EINVAL);
@@ -397,6 +408,7 @@ pub(super) fn clone(p: &Process, flags: u64, stack: u64, ptid: u64, tls: u64, ct
         parent_tid: (flags & CLONE_PARENT_SETTID != 0 && ptid != 0).then_some(ptid),
         child_tid: (flags & CLONE_CHILD_SETTID != 0 && ctid != 0).then_some(ctid),
         exit_signal: flags & 0xff,
+        namespaces,
     }))
 }
 
@@ -449,7 +461,37 @@ fn read_args<M: GuestMemory + ?Sized>(mem: &M, mut addr: u64, total: &mut usize)
 }
 
 pub(super) fn execve<M: GuestMemory + ?Sized>(p: &Process, mem: &M, path: u64, argv: u64, envp: u64) -> Result<Action, i64> {
+    exec_path(p, mem, path_arg(mem, path)?, argv, envp)
+}
+
+/// `execveat(dirfd, path, argv, envp, flags)`: `path` from `dirfd`, or
+/// with AT_EMPTY_PATH and an empty path, the file `dirfd` is open on (FEX
+/// starts the programs its programs exec so).
+pub(super) fn execveat<M: GuestMemory + ?Sized>(p: &Process, mem: &M, dirfd: u64, path: u64, argv: u64, envp: u64, flags: u64) -> Result<Action, i64> {
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+    if flags & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 {
+        return Err(errno::EINVAL);
+    }
     let path = path_arg(mem, path)?;
+    let dir = || -> Result<Vec<u8>, i64> { p.fds.get(dirfd)?.path.clone().ok_or(errno::ENOENT) };
+    let full = if path.is_empty() {
+        if flags & AT_EMPTY_PATH == 0 {
+            return Err(errno::ENOENT);
+        }
+        dir()?
+    } else if path.starts_with(b"/") || dirfd as i32 as i64 == crate::abi::at::FDCWD {
+        path
+    } else {
+        let mut d = dir()?;
+        d.push(b'/');
+        d.extend_from_slice(&path);
+        d
+    };
+    exec_path(p, mem, full, argv, envp)
+}
+
+fn exec_path<M: GuestMemory + ?Sized>(p: &Process, mem: &M, path: Vec<u8>, argv: u64, envp: u64) -> Result<Action, i64> {
     let mut total = 0;
     let argv = read_args(mem, argv, &mut total)?;
     let envp = read_args(mem, envp, &mut total)?;
