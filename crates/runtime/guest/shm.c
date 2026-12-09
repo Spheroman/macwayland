@@ -3,11 +3,14 @@
 // host's data, writes the second page (the test checks the file), and checks
 // shared anonymous memory. `shm eof` touches a mapped page wholly past the end
 // of the file, which must fault (SIGBUS on Linux). A shared, read-only
-// mapping of a file opened read-only (fontconfig's caches) works too.
+// mapping of a file opened read-only (fontconfig's caches) works too, and of
+// a /dev/shm object opened again read-only while it's mapped writable (how
+// Chromium hands its children shared memory).
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #define CHECK(cond) do { if (!(cond)) { printf("FAIL line %d: %s\n", __LINE__, #cond); return 1; } } while (0)
 
@@ -48,6 +51,20 @@ int main(int argc, char **argv) {
     char *r = mmap(NULL, 8192, PROT_READ, MAP_SHARED, ro, 0);
     CHECK(r != MAP_FAILED);
     CHECK(r[0] == 'h' && r[4096] == 'g');
+
+    const char *name = "/dev/shm/.macwl-test-shm-ro";
+    int rw = open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+    int rofd = open(name, O_RDONLY);
+    CHECK(rw >= 0 && rofd >= 0);
+    CHECK(unlink(name) == 0);
+    CHECK(ftruncate(rw, 64 << 10) == 0);
+    char *w = mmap(NULL, 64 << 10, PROT_READ | PROT_WRITE, MAP_SHARED, rw, 0);
+    CHECK(w != MAP_FAILED);
+    strcpy(w, "seen");
+    char *s = mmap(NULL, 64 << 10, PROT_READ, MAP_SHARED, rofd, 0);
+    CHECK(s != MAP_FAILED);
+    CHECK(strcmp(s, "seen") == 0);
+    CHECK(mmap(NULL, 64 << 10, PROT_READ | PROT_WRITE, MAP_SHARED, rofd, 0) == MAP_FAILED);
 
     unsigned char *a = mmap(NULL, 3 << 20, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     CHECK(a != MAP_FAILED);

@@ -12,6 +12,8 @@ use crate::{
     nr,
 };
 
+mod mounts;
+
 const BASE: u64 = 0x10000;
 const FDCWD: u64 = at::FDCWD as u64;
 const O_RDONLY: u64 = 0;
@@ -98,7 +100,7 @@ impl T {
             Action::Return(v) => v,
             Action::Exit(c) | Action::ExitThread(c) => panic!("exited with {c}"),
             Action::SigReturn => panic!("rt_sigreturn wants the core"),
-            a @ (Action::Fork(_) | Action::Exec(_) | Action::ExecHost(_) | Action::Spawn(_)) => panic!("{} wants the core: {a:?}", nr::name(nr)),
+            a @ (Action::Fork(_) | Action::Exec(_) | Action::MacStandIn(_) | Action::Spawn(_)) => panic!("{} wants the core: {a:?}", nr::name(nr)),
         }
     }
 
@@ -526,6 +528,97 @@ fn many_messages_and_dns_options() {
     assert_eq!(t.ok(nr::SETSOCKOPT, &[udp, 0 /* IPPROTO_IP */, 11 /* IP_RECVERR */, on, 4]), 0);
 }
 
+/// SO_PASSCRED: a message comes with its sender's credentials
+/// (SCM_CREDENTIALS), as Chromium's zygote needs to learn its children's
+/// pids; without it, none.
+#[test]
+fn passcred_gives_the_senders_pid() {
+    const SOCK_SEQPACKET: u64 = 5;
+    let mut t = T::new();
+    let sv = t.buf(8);
+    t.ok(nr::SOCKETPAIR, &[AF_UNIX, SOCK_SEQPACKET, 0, sv]);
+    let (a, b) = (t.u32_at(sv) as u64, t.u32_at(sv + 4) as u64);
+    let on = t.put(&1i32.to_le_bytes());
+    t.ok(nr::SETSOCKOPT, &[b, 1 /* SOL_SOCKET */, 16 /* SO_PASSCRED */, on, 4]);
+    let (val, len) = (t.buf(4), t.put(&4u32.to_le_bytes()));
+    t.ok(nr::GETSOCKOPT, &[b, 1, 16, val, len]);
+    assert_eq!(t.u32_at(val), 1);
+    let data = t.put(b"ping");
+    let msg = msghdr(&mut t, data, 4, 0, 0);
+    assert_eq!(t.ok(nr::SENDMSG, &[a, msg, 0]), 4);
+    let rdata = t.buf(16);
+    let rcontrol = t.buf(64);
+    let rmsg = msghdr(&mut t, rdata, 16, rcontrol, 64);
+    assert_eq!(t.ok(nr::RECVMSG, &[b, rmsg, 0]), 4);
+    let hdr: abi::net::MsgHdr = t.m.read_pod(rmsg).unwrap();
+    assert_eq!(hdr.controllen, 32);
+    assert_eq!(u64_at(&t, rcontrol), 28, "cmsg_len");
+    assert_eq!((t.u32_at(rcontrol + 8), t.u32_at(rcontrol + 12)), (1, 2), "SOL_SOCKET, SCM_CREDENTIALS");
+    assert_eq!(t.u32_at(rcontrol + 16) as i64, t.p.pid);
+    assert_eq!(t.u32_at(rcontrol + 20), unsafe { libc::geteuid() });
+    // The other way, nobody asked: no control data.
+    let rmsg = msghdr(&mut t, rdata, 16, rcontrol, 64);
+    t.write_str(b, "pong");
+    assert_eq!(t.ok(nr::RECVMSG, &[a, rmsg, 0]), 4);
+    let hdr: abi::net::MsgHdr = t.m.read_pod(rmsg).unwrap();
+    assert_eq!(hdr.controllen, 0);
+}
+
+/// A control message whose length runs past the buffer (one near 2^64
+/// wraps an `off + len` check) is EINVAL, as on Linux, whatever its type.
+#[test]
+fn control_message_lengths_past_the_end() {
+    let mut t = T::new();
+    let sv = t.buf(8);
+    t.ok(nr::SOCKETPAIR, &[AF_UNIX, SOCK_STREAM, 0, sv]);
+    let a = t.u32_at(sv) as u64;
+    let data = t.put(b"x");
+    // After a first message (credentials, 32 bytes with padding), a second
+    // header in the last 16 bytes, whose length wraps back into the buffer.
+    for (len, kind) in [(0u64.wrapping_sub(16), 2 /* SCM_CREDENTIALS */), (0u64.wrapping_sub(16), 1 /* SCM_RIGHTS */), (u64::MAX, 2), (17, 2), (17, 1)] {
+        let mut c = [28u64.to_le_bytes(), [1, 0, 0, 0, 2, 0, 0, 0]].concat();
+        c.resize(32, 0);
+        c.extend([len.to_le_bytes(), [1, 0, 0, 0, kind, 0, 0, 0]].concat());
+        let control = t.put(&c);
+        let msg = msghdr(&mut t, data, 1, control, 48);
+        assert_eq!(t.call(nr::SENDMSG, &[a, msg, 0]), -errno::EINVAL, "cmsg_len {len:#x}, type {kind}");
+    }
+}
+
+/// Credentials go with each message however it's sent or received (write
+/// and read too), so they stay in step: a message sent around the queue
+/// (by a host program, here) comes with nobody's.
+#[test]
+fn passcred_with_reads_and_writes() {
+    const SOCK_DGRAM: u64 = 2;
+    let mut t = T::new();
+    let sv = t.buf(8);
+    t.ok(nr::SOCKETPAIR, &[AF_UNIX, SOCK_DGRAM, 0, sv]);
+    let (a, b) = (t.u32_at(sv) as u64, t.u32_at(sv + 4) as u64);
+    let on = t.put(&1i32.to_le_bytes());
+    t.ok(nr::SETSOCKOPT, &[b, 1 /* SOL_SOCKET */, 16 /* SO_PASSCRED */, on, 4]);
+    let (rdata, rcontrol) = (t.buf(16), t.buf(64));
+    let recv_uid = |t: &mut T, flags: u64| {
+        let rmsg = msghdr(t, rdata, 16, rcontrol, 64);
+        t.ok(nr::RECVMSG, &[b, rmsg, flags]);
+        let hdr: abi::net::MsgHdr = t.m.read_pod(rmsg).unwrap();
+        assert_eq!(hdr.controllen, 32);
+        t.u32_at(rcontrol + 20)
+    };
+    let me = unsafe { libc::geteuid() };
+    // Sent with write: the sender's.
+    t.write_str(a, "one");
+    assert_eq!(recv_uid(&mut t, 0x2 /* MSG_PEEK */), me, "a peek sees them too");
+    assert_eq!(recv_uid(&mut t, 0), me);
+    // Taken with read: theirs go with it, and the next message's are its
+    // own.
+    t.write_str(a, "two");
+    assert_eq!(t.read_n(b, 16), b"two");
+    let host = t.p.fds.host(a).unwrap();
+    assert_eq!(unsafe { libc::send(host, b"three".as_ptr().cast(), 5, 0) }, 5);
+    assert_eq!(recv_uid(&mut t, 0), 65534, "nobody's");
+}
+
 #[test]
 fn seqpacket_pairs() {
     const SOCK_SEQPACKET: u64 = 5;
@@ -644,10 +737,19 @@ fn abstract_sockets() {
     t.ok(nr::GETSOCKNAME, &[srv, name, name_len]);
     assert_eq!(t.u32_at(name_len) as u64, len, "no trailing NUL for abstract names");
     assert_eq!(t.get(name, len as usize), t.get(addr, len as usize));
+    // While it listens the name is taken; once it's closed (its file
+    // stays behind) another socket can have it, as on Linux.
+    let again = t.ok(nr::SOCKET, &[AF_UNIX, SOCK_STREAM, 0]);
+    assert_eq!(t.call(nr::BIND, &[again, addr, len]), -errno::EADDRINUSE);
+    t.ok(nr::CLOSE, &[cli]);
+    t.ok(nr::CLOSE, &[srv]);
+    t.ok(nr::BIND, &[again, addr, len]);
+    t.ok(nr::LISTEN, &[again, 1]);
     // Clean up the host file standing in for the abstract name.
     let dir = t.p.fs.private_dir("abstract").unwrap();
     let hex: String = unique.as_bytes()[1..].iter().map(|b| format!("{b:02x}")).collect();
-    std::fs::remove_file(dir.join(hex)).unwrap();
+    std::fs::remove_file(dir.join(&hex)).unwrap();
+    std::fs::remove_file(dir.join(hex + ".lock")).unwrap();
 }
 
 /// The Wayland path end to end, minus the protocol: a host "compositor"
@@ -892,6 +994,112 @@ fn futex_waits_and_wakes_across_threads() {
     });
 }
 
+/// PI locks (LOCK_PI handing over at UNLOCK_PI, TRYLOCK_PI, EDEADLK,
+/// EPERM), a robust futex whose owner thread ends with a waiter on it,
+/// WAKE_OP's arithmetic, and futex_waitv woken by its second futex.
+#[test]
+fn pi_robust_wake_op_and_waitv() {
+    use std::time::Duration;
+    let p = Process::new("/");
+    let mem = SyncMem(std::sync::Mutex::new(vec![0; 4096]));
+    let call = |t: &mut Thread, nr: u64, a: &[u64]| -> i64 {
+        let mut args = [0; 6];
+        args[..a.len()].copy_from_slice(a);
+        match dispatch(&p, t, &mem, nr, args) {
+            Action::Return(v) => v,
+            other => panic!("{other:?}"),
+        }
+    };
+    let u32_at = |a: u64| {
+        let mut b = [0; 4];
+        mem.read(a, &mut b).unwrap();
+        u32::from_le_bytes(b)
+    };
+    const WAITERS: u32 = 0x8000_0000;
+    const OWNER_DIED: u32 = 0x4000_0000;
+    const LOCK_PI: u64 = 6;
+    const UNLOCK_PI: u64 = 7;
+    const TRYLOCK_PI: u64 = 8;
+    let word = BASE;
+    let mut a = Thread::main(&p).spawn(2);
+    assert_eq!(call(&mut a, nr::FUTEX, &[word, LOCK_PI, 0, 0]), 0, "free: taken");
+    assert_eq!(u32_at(word), 2);
+    assert_eq!(call(&mut a, nr::FUTEX, &[word, LOCK_PI, 0, 0]), -errno::EDEADLK);
+    std::thread::scope(|s| {
+        let b = s.spawn(|| {
+            let mut b = Thread::main(&p).spawn(3);
+            assert_eq!(call(&mut b, nr::FUTEX, &[word, TRYLOCK_PI, 0, 0]), -errno::EAGAIN);
+            assert_eq!(call(&mut b, nr::FUTEX, &[word, UNLOCK_PI, 0, 0]), -errno::EPERM, "not its own");
+            call(&mut b, nr::FUTEX, &[word, LOCK_PI, 0, 0])
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(u32_at(word), 2 | WAITERS, "a waiter marked");
+        assert_eq!(call(&mut a, nr::FUTEX, &[word, UNLOCK_PI, 0, 0]), 0);
+        assert_eq!(b.join().unwrap(), 0);
+        assert_eq!(u32_at(word), 3 | WAITERS, "handed to the waiter");
+    });
+    let mut b = Thread::main(&p).spawn(3);
+    assert_eq!(call(&mut b, nr::FUTEX, &[word, UNLOCK_PI, 0, 0]), 0);
+    assert_eq!(u32_at(word), 0, "no one waits");
+
+    // A robust list: its head at H, one entry at E, the futex word 16 past
+    // each entry. Thread 4 holds it; a waiter waits; 4 ends.
+    let (h, e) = (BASE + 64, BASE + 128);
+    let robust = e + 16;
+    mem.write(h, &[e.to_le_bytes(), 16u64.to_le_bytes(), 0u64.to_le_bytes()].concat()).unwrap();
+    mem.write(e, &h.to_le_bytes()).unwrap();
+    mem.write(robust, &(4 | WAITERS).to_le_bytes()).unwrap();
+    let mut owner = Thread::main(&p).spawn(4);
+    assert_eq!(call(&mut owner, nr::SET_ROBUST_LIST, &[h, 23]), -errno::EINVAL);
+    assert_eq!(call(&mut owner, nr::SET_ROBUST_LIST, &[h, 24]), 0);
+    let got = BASE + 256;
+    assert_eq!(call(&mut owner, nr::GET_ROBUST_LIST, &[0, got, got + 8]), 0);
+    assert_eq!(u32_at(got) as u64, h);
+    std::thread::scope(|s| {
+        let waiter = s.spawn(|| {
+            let mut w = Thread::main(&p).spawn(5);
+            call(&mut w, nr::FUTEX, &[robust, 0, (4 | WAITERS) as u64, 0])
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        p.release_robust(4, &mem);
+        assert_eq!(waiter.join().unwrap(), 0, "woken by the owner's end");
+    });
+    assert_eq!(u32_at(robust), WAITERS | OWNER_DIED);
+
+    // WAKE_OP: word2 += 5, then (old 0 == 0) a wake on both; no one waits.
+    let word2 = BASE + 512;
+    let op = (1u64 << 28) | (5 << 12); // FUTEX_OP_ADD 5, FUTEX_OP_CMP_EQ 0
+    assert_eq!(call(&mut a, nr::FUTEX, &[word, 5, 1, 1, word2, op]), 0);
+    assert_eq!(u32_at(word2), 5);
+    let shift = (8u64 << 28) | (2 << 28) | (4 << 12); // OR (1 << 4)
+    assert_eq!(call(&mut a, nr::FUTEX, &[word, 5, 1, 1, word2, shift]), 0);
+    assert_eq!(u32_at(word2), 5 | 16);
+
+    // futex_waitv on three words, woken by the second.
+    let v = BASE + 1024;
+    let words = [BASE + 2048, BASE + 2052, BASE + 2056];
+    let mut entries = Vec::new();
+    for w in words {
+        entries.extend([0u64.to_le_bytes(), w.to_le_bytes(), (2u64 | 128).to_le_bytes()].concat());
+    }
+    mem.write(v, &entries).unwrap();
+    assert_eq!(call(&mut a, nr::FUTEX_WAITV, &[v, 0, 0, 0, 0]), -errno::EINVAL, "none");
+    mem.write(words[2], &1u32.to_le_bytes()).unwrap();
+    assert_eq!(call(&mut a, nr::FUTEX_WAITV, &[v, 3, 0, 0, 0]), -errno::EAGAIN, "one differs");
+    mem.write(words[2], &0u32.to_le_bytes()).unwrap();
+    std::thread::scope(|s| {
+        let waiter = s.spawn(|| {
+            let mut w = Thread::main(&p).spawn(6);
+            call(&mut w, nr::FUTEX_WAITV, &[v, 3, 0, 0, 0])
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(call(&mut a, nr::FUTEX_WAKE, &[words[1], u32::MAX as u64, 1, 2 | 128]), 1, "futex2 wake");
+        assert_eq!(waiter.join().unwrap(), 1, "the second woke it");
+    });
+    // Its other entries left their queues.
+    assert_eq!(call(&mut a, nr::FUTEX, &[words[0], 129, 1]), 0);
+}
+
 #[test]
 fn epoll_on_pipes() {
     let mut t = T::new();
@@ -933,11 +1141,114 @@ fn epoll_on_pipes() {
     assert_eq!(wait(&mut t), 1);
     assert_eq!(t.u32_at(out) & HUP, HUP);
 
+    // Edge-triggered, data arriving between an ADD and a MOD (Xwayland
+    // does both for each new client): the MOD looks again, and the wait
+    // reports it, as on Linux.
+    const ET: u32 = 1 << 31;
+    t.ok(nr::EPOLL_CTL, &[ep, 2, r, 0]);
+    t.ok(nr::CLOSE, &[r]);
+    t.ok(nr::PIPE2, &[fds, 0]);
+    let (r, w) = (t.u32_at(fds) as u64, t.u32_at(fds + 4) as u64);
+    let e = ev(&mut t, IN | ET, 9);
+    t.ok(nr::EPOLL_CTL, &[ep, 1, r, e]);
+    t.write_str(w, "y");
+    t.ok(nr::EPOLL_CTL, &[ep, 3, r, e]);
+    assert_eq!(wait(&mut t), 1, "ready at the MOD");
+    assert_eq!((t.u32_at(out), u64_at(&t, out + 8)), (IN, 9));
+    assert_eq!(wait(&mut t), 0, "edge-triggered: once");
+
+    // Closing a file takes it out of the set: a new file with its number
+    // can be added (Steam's client closes sockets without a DEL and
+    // reuses the numbers).
+    t.ok(nr::CLOSE, &[r]);
+    t.ok(nr::CLOSE, &[w]);
+    t.ok(nr::PIPE2, &[fds, 0]);
+    let (r2, w2) = (t.u32_at(fds) as u64, t.u32_at(fds + 4) as u64);
+    assert_eq!(r2, r, "the number again");
+    let e = ev(&mut t, IN, 11);
+    t.ok(nr::EPOLL_CTL, &[ep, 1, r2, e]);
+    assert_eq!(wait(&mut t), 0);
+    t.write_str(w2, "z");
+    assert_eq!(wait(&mut t), 1);
+    assert_eq!(u64_at(&t, out + 8), 11);
+
     // Regular files can't be watched (they're always ready), as on Linux.
     std::fs::write(t.root().join("f"), b"").unwrap();
     let f = t.open("/f", O_RDONLY);
     let e = ev(&mut t, IN, 0);
     assert_eq!(t.call(nr::EPOLL_CTL, &[ep, 1, f, e]), -errno::EPERM);
+}
+
+/// A watched fd closed while its file stays open (a dup): Linux reports
+/// the file still, under the data it was added with.
+#[test]
+fn epoll_reports_a_closed_fds_file_while_open() {
+    const IN: u32 = 0x1;
+    let mut t = T::new();
+    let ep = t.ok(nr::EPOLL_CREATE1, &[0]);
+    let fds = t.buf(8);
+    t.ok(nr::PIPE2, &[fds, 0]);
+    let (r, w) = (t.u32_at(fds) as u64, t.u32_at(fds + 4) as u64);
+    let r2 = t.ok(nr::DUP, &[r]);
+    let e = t.put(&[&IN.to_le_bytes()[..], &[0; 4], &77u64.to_le_bytes()].concat());
+    t.ok(nr::EPOLL_CTL, &[ep, 1, r, e]);
+    t.ok(nr::CLOSE, &[r]);
+    let out = t.buf(16 * 4);
+    assert_eq!(t.ok(nr::EPOLL_PWAIT, &[ep, out, 4, 0, 0]), 0);
+    t.write_str(w, "x");
+    assert_eq!(t.ok(nr::EPOLL_PWAIT, &[ep, out, 4, 0, 0]), 1);
+    assert_eq!((t.u32_at(out), u64_at(&t, out + 8)), (IN, 77));
+    assert_eq!(t.read_n(r2, 4), b"x");
+    assert_eq!(t.ok(nr::EPOLL_PWAIT, &[ep, out, 4, 0, 0]), 0);
+}
+
+/// Waiting for a hang-up alone (EPOLLRDHUP, POLLRDHUP) on a socket with
+/// bytes to read: not ready until the timeout (not at once, with nothing),
+/// then the hang-up when it comes.
+#[test]
+fn rdhup_alone_waits_for_the_hang_up() {
+    use std::time::{Duration, Instant};
+    const RDHUP: u32 = 0x2000;
+    const HUP: u32 = 0x10;
+    let mut t = T::new();
+    let sv = t.buf(8);
+    t.ok(nr::SOCKETPAIR, &[AF_UNIX, SOCK_STREAM, 0, sv]);
+    let (a, b) = (t.u32_at(sv) as u64, t.u32_at(sv + 4) as u64);
+    t.write_str(b, "unread");
+
+    let ep = t.ok(nr::EPOLL_CREATE1, &[0]);
+    let e = t.put(&[&RDHUP.to_le_bytes()[..], &[0; 4], &5u64.to_le_bytes()].concat());
+    t.ok(nr::EPOLL_CTL, &[ep, 1, a, e]);
+    let out = t.buf(16 * 4);
+    let start = Instant::now();
+    assert_eq!(t.ok(nr::EPOLL_PWAIT, &[ep, out, 4, 30, 0]), 0);
+    assert!(start.elapsed() >= Duration::from_millis(30), "returned after {:?}", start.elapsed());
+
+    let pfd = t.put(&[&(a as i32).to_le_bytes()[..], &(RDHUP as i16).to_le_bytes(), &0i16.to_le_bytes()].concat());
+    let ts = t.put(&[0i64.to_le_bytes(), 30_000_000i64.to_le_bytes()].concat());
+    let start = Instant::now();
+    assert_eq!(t.ok(nr::PPOLL, &[pfd, 1, ts, 0, 8]), 0);
+    assert!(start.elapsed() >= Duration::from_millis(30), "returned after {:?}", start.elapsed());
+
+    t.ok(nr::CLOSE, &[b]);
+    assert_eq!(t.ok(nr::EPOLL_PWAIT, &[ep, out, 4, 1000, 0]), 1);
+    assert_eq!((t.u32_at(out), u64_at(&t, out + 8)), (RDHUP | HUP, 5));
+    assert_eq!(t.ok(nr::PPOLL, &[pfd, 1, ts, 0, 8]), 1);
+    assert_eq!(t.get(pfd + 6, 2), ((RDHUP | HUP) as i16).to_le_bytes());
+}
+
+/// POLLRDNORM asked without POLLIN is reported (a read of normal data).
+#[test]
+fn ppoll_rdnorm_alone() {
+    let mut t = T::new();
+    let fds = t.buf(8);
+    t.ok(nr::PIPE2, &[fds, 0]);
+    let (r, w) = (t.u32_at(fds) as u64, t.u32_at(fds + 4) as u64);
+    t.write_str(w, "x");
+    let pfd = t.put(&[&(r as i32).to_le_bytes()[..], &libc::POLLRDNORM.to_le_bytes(), &0i16.to_le_bytes()].concat());
+    let zero = t.put(&[0; 16]);
+    assert_eq!(t.ok(nr::PPOLL, &[pfd, 1, zero, 0, 8]), 1);
+    assert_eq!(t.get(pfd + 6, 2), libc::POLLRDNORM.to_le_bytes());
 }
 
 #[test]
@@ -946,7 +1257,11 @@ fn eventfd_and_timerfd() {
     let mut t = T::new();
     const NONBLOCK: u64 = 0o4000;
     // eventfd: writes add up; a read takes the total.
-    let efd = t.ok(nr::EVENTFD2, &[0, NONBLOCK]);
+    let efd = t.ok(nr::EVENTFD2, &[0, 0]);
+    // Made nonblocking after (glib does it so to its inotify fd, also a
+    // kqueue here).
+    t.ok(nr::FCNTL, &[efd, 4 /* F_SETFL */, NONBLOCK]);
+    assert_eq!(t.ok(nr::FCNTL, &[efd, 3 /* F_GETFL */]) as u64 & NONBLOCK, NONBLOCK);
     let b = t.buf(8);
     assert_eq!(t.call(nr::READ, &[efd, b, 8]), -errno::EAGAIN);
     for v in [2u64, 3] {
@@ -961,6 +1276,22 @@ fn eventfd_and_timerfd() {
     assert_eq!(t.ok(nr::READ, &[efd, b, 8]), 8);
     assert_eq!(u64_at(&t, b), 5);
     assert_eq!(t.ok(nr::EPOLL_PWAIT, &[ep, out, 2, 0, 0]), 0, "drained");
+
+    // Edge-triggered, as mio's waker uses it: every write is an event,
+    // though nothing reads the count (Linux wakes waiters at each write).
+    let efd2 = t.ok(nr::EVENTFD2, &[0, NONBLOCK]);
+    let ev = t.put(&[&(1u32 | 1 << 31).to_le_bytes()[..], &[0; 4], &43u64.to_le_bytes()].concat());
+    t.ok(nr::EPOLL_CTL, &[ep, 1, efd2, ev]);
+    let one = t.put(&1u64.to_le_bytes());
+    for round in 0..3 {
+        assert_eq!(t.ok(nr::WRITE, &[efd2, one, 8]), 8);
+        assert_eq!(t.ok(nr::EPOLL_PWAIT, &[ep, out, 2, 0, 0]), 1, "write {round}: an event");
+        assert_eq!(u64_at(&t, out + 8), 43);
+        assert_eq!(t.ok(nr::EPOLL_PWAIT, &[ep, out, 2, 0, 0]), 0, "write {round}: only one");
+    }
+    assert_eq!(t.ok(nr::READ, &[efd2, b, 8]), 8);
+    assert_eq!(u64_at(&t, b), 3);
+    t.ok(nr::EPOLL_CTL, &[ep, 2, efd2, 0]);
 
     // timerfd: a 30 ms one-shot, then a 10 ms interval.
     let tfd = t.ok(nr::TIMERFD_CREATE, &[1 /* MONOTONIC */, 0]);
@@ -1062,6 +1393,12 @@ fn statx_and_statfs() {
     let proc_self = t.s("/proc/self");
     t.ok(nr::STATFS, &[proc_self, fs]);
     assert_eq!(u64_at(&t, fs), 0x9fa0, "procfs");
+    // A task directory has a link per thread (2 + threads): Chromium
+    // checks for 3 before a zygote forks.
+    let task = t.s("/proc/self/task/");
+    let st = t.buf(128);
+    t.ok(nr::NEWFSTATAT, &[FDCWD, task, st, 0]);
+    assert_eq!(t.u32_at(st + 20), 3, "one thread");
 }
 
 #[test]
@@ -1096,6 +1433,34 @@ fn identity_and_prctl() {
     assert_eq!(t.call(nr::PRCTL, &[0x5356_4d41, 0, 0]), -errno::EINVAL, "PR_SET_VMA: unsupported, quietly");
 }
 
+/// Asahi Linux's memory model prctl (crate::mem_model): EINVAL before the
+/// core finds TSO, then per thread, inherited by a new thread; MACWL_TSO=0
+/// (no TSO) is tested through the runtime (`tso_memory_model`).
+#[test]
+fn memory_model_prctl() {
+    const GET: u64 = 0x6d4d_444c;
+    const SET: u64 = 0x4d4d_444c;
+    let mut t = T::new();
+    if !crate::mem_model::probed() {
+        assert_eq!(t.call(nr::PRCTL, &[SET, 1, 0, 0, 0]), -errno::EINVAL, "no TSO yet");
+        crate::mem_model::set_supported(true);
+    }
+    if !crate::mem_model::available() || crate::mem_model::always() {
+        return; // MACWL_TSO set in the environment
+    }
+    assert_eq!(t.call(nr::PRCTL, &[GET, 0, 0, 0, 0]), 0);
+    assert_eq!(t.call(nr::PRCTL, &[SET, 1, 0, 0, 0]), 0);
+    assert!(t.th.tso);
+    assert_eq!(t.call(nr::PRCTL, &[GET, 0, 0, 0, 0]), 1);
+    assert!(t.th.spawn(99).tso, "a new thread inherits it");
+    assert_eq!(t.call(nr::PRCTL, &[SET, 2, 0, 0, 0]), -errno::EINVAL, "no such model");
+    assert_eq!(t.call(nr::PRCTL, &[SET, 1, 1, 0, 0]), -errno::EINVAL, "arguments past the model must be 0");
+    assert_eq!(t.call(nr::PRCTL, &[GET, 1, 0, 0, 0]), -errno::EINVAL);
+    assert_eq!(t.call(nr::PRCTL, &[SET, 0, 0, 0, 0]), 0);
+    assert!(!t.th.tso);
+    assert_eq!(t.call(nr::PRCTL, &[GET, 0, 0, 0, 0]), 0);
+}
+
 #[test]
 fn sendfile_copies_and_advances() {
     let mut t = T::new();
@@ -1111,6 +1476,113 @@ fn sendfile_copies_and_advances() {
     assert_eq!(u64_at(&t, off), 10);
     assert_eq!(t.ok(nr::LSEEK, &[src, 0, 1]), 4);
     assert_eq!(std::fs::read(t.root().join("dst")).unwrap(), b"01236789");
+}
+
+#[test]
+fn copy_file_range_copies_and_clones() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    const O_WRONLY: u64 = 1;
+    const O_TRUNC: u64 = 0o1000;
+    const O_APPEND: u64 = 0o2000;
+    let mut t = T::new();
+    let data: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    std::fs::write(t.root().join("src"), &data).unwrap();
+    std::fs::set_permissions(t.root().join("src"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    let src = t.open("/src", O_RDONLY);
+
+    // A whole file into a new one (Proton's copies): a clone, put in the
+    // destination's place, its fd and position following.
+    let dst = t.open("/dst", O_WRONLY | O_CREAT | O_TRUNC);
+    let before = std::fs::metadata(t.root().join("dst")).unwrap();
+    assert_eq!(t.ok(nr::COPY_FILE_RANGE, &[src, 0, dst, 0, data.len() as u64, 0]), data.len() as u64);
+    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[src, 0, dst, 0, 1 << 20, 0]), 0, "at the source's end");
+    assert_eq!(t.ok(nr::LSEEK, &[src, 0, 1]), data.len() as u64);
+    assert_eq!(t.ok(nr::LSEEK, &[dst, 0, 1]), data.len() as u64);
+    let after = std::fs::metadata(t.root().join("dst")).unwrap();
+    assert_ne!(after.ino(), before.ino(), "cloned");
+    assert_eq!(after.mode() & 0o7777, before.mode() & 0o7777, "the destination's mode, not the source's");
+    t.write_str(dst, "tail");
+    let mut want = data.clone();
+    want.extend(b"tail");
+    assert_eq!(std::fs::read(t.root().join("dst")).unwrap(), want);
+    assert_eq!(std::fs::read(t.root().join("src")).unwrap(), data, "the source untouched");
+    let left: Vec<_> = std::fs::read_dir(t.root()).unwrap().map(|e| e.unwrap().file_name()).filter(|n| n.to_string_lossy().starts_with(".macwl")).collect();
+    assert!(left.is_empty(), "{left:?}");
+
+    // Explicit offsets: they advance; the file positions don't move.
+    let part = t.open("/part", O_RDWR | O_CREAT);
+    let (oi, oo) = (t.put(&1000i64.to_le_bytes()), t.put(&5i64.to_le_bytes()));
+    assert_eq!(t.ok(nr::COPY_FILE_RANGE, &[src, oi, part, oo, 100, 0]), 100);
+    assert_eq!((u64_at(&t, oi), u64_at(&t, oo)), (1100, 105));
+    assert_eq!(t.ok(nr::LSEEK, &[part, 0, 1]), 0);
+    let got = std::fs::read(t.root().join("part")).unwrap();
+    assert_eq!((&got[..5], &got[5..]), (&[0u8; 5][..], &data[1000..1100]));
+    // Short at the source's end, from the file position.
+    t.ok(nr::LSEEK, &[src, data.len() as u64 - 10, 0]);
+    assert_eq!(t.ok(nr::COPY_FILE_RANGE, &[src, 0, part, oo, 1000, 0]), 10);
+    assert_eq!(t.ok(nr::LSEEK, &[src, 0, 1]), data.len() as u64);
+
+    // A shared open file is copied into, not swapped: the other fd would
+    // keep the empty file.
+    let shared = t.open("/shared", O_RDWR | O_CREAT);
+    let other = t.ok(nr::DUP, &[shared]);
+    let ino = std::fs::metadata(t.root().join("shared")).unwrap().ino();
+    let at0 = t.put(&0i64.to_le_bytes());
+    assert_eq!(t.ok(nr::COPY_FILE_RANGE, &[src, at0, shared, 0, data.len() as u64, 0]), data.len() as u64);
+    assert_eq!(std::fs::metadata(t.root().join("shared")).unwrap().ino(), ino);
+    assert_eq!(t.ok(nr::LSEEK, &[other, 0, 1]), data.len() as u64);
+    assert_eq!(std::fs::read(t.root().join("shared")).unwrap(), data);
+
+    // A clone at a given offset leaves the fd's position where it was.
+    let at = t.open("/at", O_RDWR | O_CREAT | O_TRUNC);
+    t.ok(nr::LSEEK, &[at, 7, 0]);
+    let ino = std::fs::metadata(t.root().join("at")).unwrap().ino();
+    let (oi, oo) = (t.put(&0i64.to_le_bytes()), t.put(&0i64.to_le_bytes()));
+    assert_eq!(t.ok(nr::COPY_FILE_RANGE, &[src, oi, at, oo, data.len() as u64, 0]), data.len() as u64);
+    assert_ne!(std::fs::metadata(t.root().join("at")).unwrap().ino(), ino, "cloned");
+    assert_eq!(u64_at(&t, oo), data.len() as u64);
+    assert_eq!(t.ok(nr::LSEEK, &[at, 0, 1]), 7);
+
+    // A locked file is copied into: the lock stays on it.
+    let locked = t.open("/locked", O_RDWR | O_CREAT);
+    let (ex, nb) = (2, 4);
+    t.ok(nr::FLOCK, &[locked, ex]);
+    let ino = std::fs::metadata(t.root().join("locked")).unwrap().ino();
+    let at0 = t.put(&0i64.to_le_bytes());
+    assert_eq!(t.ok(nr::COPY_FILE_RANGE, &[src, at0, locked, 0, data.len() as u64, 0]), data.len() as u64);
+    assert_eq!(std::fs::metadata(t.root().join("locked")).unwrap().ino(), ino);
+    assert_eq!(std::fs::read(t.root().join("locked")).unwrap(), data);
+    let again = t.open("/locked", O_RDWR);
+    assert_eq!(t.call(nr::FLOCK, &[again, ex | nb]), -errno::EAGAIN, "still locked");
+
+    // Linux's refusals.
+    let z = t.put(&0i64.to_le_bytes());
+    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[src, z, part, 0, 10, 1]), -errno::EINVAL, "flags");
+    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[src, z, part, z, 0, 1 << 32]), 0, "flags: an unsigned int");
+    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[99, 0, part, 0, 10, 0]), -errno::EBADF);
+    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[part, z, src, 0, 10, 0]), -errno::EBADF, "into a read-only fd");
+    let wo = t.open("/wo", O_WRONLY | O_CREAT);
+    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[wo, z, part, 0, 10, 0]), -errno::EBADF, "from a write-only fd");
+    let app = t.open("/app", O_WRONLY | O_CREAT | O_APPEND);
+    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[src, z, app, 0, 10, 0]), -errno::EBADF, "into an O_APPEND fd");
+    let dir = t.open("/", O_RDONLY | O_DIRECTORY);
+    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[dir, 0, part, 0, 10, 0]), -errno::EISDIR);
+    let pipe = t.buf(8);
+    t.ok(nr::PIPE2, &[pipe, 0]);
+    let wr = t.u32_at(pipe + 4) as u64;
+    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[src, z, wr, 0, 10, 0]), -errno::EINVAL, "into a pipe");
+    let neg = t.put(&(-1i64).to_le_bytes());
+    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[src, neg, part, 0, 10, 0]), -errno::EINVAL);
+    let (o1, o2) = (t.put(&0i64.to_le_bytes()), t.put(&50i64.to_le_bytes()));
+    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[part, o1, part, o2, 100, 0]), -errno::EINVAL, "overlapping, in one file");
+    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[src, z, part, neg, u64::MAX, 0]), -errno::EINVAL);
+    let ten = t.put(&10i64.to_le_bytes());
+    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[src, ten, part, z, u64::MAX, 0]), -errno::EOVERFLOW, "an end past 2^64");
+    let name = t.s("m");
+    let memfd = t.ok(nr::MEMFD_CREATE, &[name, 0]);
+    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[src, z, memfd, 0, 10, 0]), -errno::EXDEV, "memory files: another filesystem");
+    let past = t.put(&(data.len() as i64 + 5).to_le_bytes());
+    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[src, past, part, 0, 10, 0]), 0, "past the end");
 }
 
 #[test]
@@ -1274,24 +1746,19 @@ fn signal_numbers_translate() {
 }
 
 #[test]
-fn fork_state_round_trips() {
-    use crate::wire::{Decoder, Encoder};
-    use std::os::fd::{FromRawFd, OwnedFd};
+fn a_fork_child_inherits_its_parents_state() {
     let mut t = T::new();
     let fd = t.open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     t.p.set_exe(b"/bin/prog".to_vec());
     let ign = t.put(&[1u64.to_le_bytes(), [0; 8], [0; 8], [0; 8]].concat());
     t.ok(nr::RT_SIGACTION, &[13, ign, 0, 8]);
-    let mut e = Encoder::default();
-    let host: Vec<OwnedFd> = t.p.encode_for_fork(&t.th, &mut e).into_iter().map(|h| unsafe { OwnedFd::from_raw_fd(libc::dup(h)) }).collect();
-    let (ctl, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
-    let (q, mut qt) = Process::decode_forked(&mut Decoder(&e.0), host, ctl.into()).unwrap();
+    let (q, mut qt) = t.p.fork_in_host(&t.th, t.p.pid + 1);
     assert_eq!(q.exe(), t.p.exe());
     assert_eq!(q.fs.root(), t.p.fs.root());
     assert!(q.fds.cloexec(fd).unwrap());
     assert_eq!(q.fds.get(fd).unwrap().path, t.p.fds.get(fd).unwrap().path);
     // SIGPIPE stays ignored; exec drops close-on-exec fds and keeps SIG_IGN.
-    q.exec_done(&mut qt, b"/bin/other".to_vec());
+    q.exec_done(&mut qt, b"/bin/other".to_vec(), b"other");
     assert!(q.fds.get(fd).is_err());
     let old = t.buf(32);
     let mut a = [0; 6];
@@ -1324,6 +1791,81 @@ fn bench_stat_path() {
     let native = start.elapsed() / N;
     let depth = path.matches('/').count();
     println!("stat of a {depth}-component path: native {native:?}, dispatcher {guest:?}");
+}
+
+/// /proc/net/tcp lists the TCP sockets with the inodes their fd links name
+/// (lsof matches the two; Steam's client asks lsof who connected to it).
+#[test]
+fn proc_net_tcp_lists_sockets() {
+    let mut t = T::new();
+    let srv = t.ok(nr::SOCKET, &[2 /* AF_INET */, SOCK_STREAM, 0]);
+    // 127.0.0.1, any port.
+    let addr = t.put(&[2, 0, 0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+    t.ok(nr::BIND, &[srv, addr, 16]);
+    t.ok(nr::LISTEN, &[srv, 4]);
+    let (name, len) = (t.buf(16), t.put(&16u32.to_le_bytes()));
+    t.ok(nr::GETSOCKNAME, &[srv, name, len]);
+    let port = u16::from_be_bytes([t.get(name + 2, 1)[0], t.get(name + 3, 1)[0]]);
+    let cli = t.ok(nr::SOCKET, &[2, SOCK_STREAM, 0]);
+    t.ok(nr::CONNECT, &[cli, name, 16]);
+    let fd = t.open("/proc/net/tcp", O_RDONLY);
+    let table = String::from_utf8(t.read_n(fd, 1 << 16)).unwrap();
+    let inode = |t: &mut T, fd: u64| String::from_utf8(t.readlink(&format!("/proc/self/fd/{fd}"))).unwrap().trim_start_matches("socket:[").trim_end_matches(']').to_string();
+    let srv_ino = inode(&mut t, srv);
+    let cli_ino = inode(&mut t, cli);
+    let line = |ino: &str| table.lines().find(|l| l.split_whitespace().nth(9) == Some(ino)).unwrap_or_else(|| panic!("no {ino} in {table}")).to_string();
+    let listening = line(&srv_ino);
+    let local = format!("0100007F:{port:04X}");
+    assert_eq!(listening.split_whitespace().nth(1), Some(local.as_str()));
+    assert_eq!(listening.split_whitespace().nth(3), Some("0A"));
+    let connected = line(&cli_ino);
+    assert_eq!(connected.split_whitespace().nth(2), Some(local.as_str()), "its peer: {table}");
+    assert_eq!(connected.split_whitespace().nth(3), Some("01"));
+}
+
+/// openat2 with RESOLVE_IN_ROOT: absolute paths, absolute symlinks and
+/// `..` stay inside the directory (FEX opens what's in its x86 root so);
+/// RESOLVE_BENEATH refuses leaving it, RESOLVE_NO_SYMLINKS symlinks.
+#[test]
+fn openat2_resolves_in_root() {
+    let mut t = T::new();
+    let root = t.root().to_path_buf();
+    std::fs::create_dir_all(root.join("x/lib")).unwrap();
+    std::fs::write(root.join("x/lib/libc.so.6"), b"x86").unwrap();
+    std::fs::write(root.join("lib-outside"), b"outside").unwrap();
+    std::os::unix::fs::symlink("/lib/libc.so.6", root.join("x/libc-link")).unwrap();
+    let dir = t.open("/x", O_RDONLY | 0o200000 /* O_DIRECTORY */);
+    let how = |t: &mut T, resolve: u64| t.put(&[&0u64.to_le_bytes()[..], &0u64.to_le_bytes(), &resolve.to_le_bytes()].concat());
+    const IN_ROOT: u64 = 0x10;
+    const BENEATH: u64 = 0x08;
+    const NO_SYMLINKS: u64 = 0x04;
+    let h = how(&mut t, IN_ROOT);
+    for path in ["/lib/libc.so.6", "libc-link", "../../lib/libc.so.6"] {
+        let p = t.s(path);
+        let fd = t.ok(nr::OPENAT2, &[dir, p, h, 24]);
+        assert_eq!(t.read_n(fd, 16), b"x86", "{path}");
+    }
+    let h = how(&mut t, BENEATH);
+    let p = t.s("../lib-outside");
+    assert_eq!(t.call(nr::OPENAT2, &[dir, p, h, 24]), -errno::EXDEV);
+    let h = how(&mut t, NO_SYMLINKS);
+    let p = t.s("libc-link");
+    assert_eq!(t.call(nr::OPENAT2, &[dir, p, h, 24]), -errno::ELOOP);
+    assert_eq!(t.call(nr::OPENAT2, &[dir, p, h, 16]), -errno::EINVAL, "too small an open_how");
+}
+
+/// personality: Linux's domain, its flags kept; getcpu: CPU 0, node 0.
+#[test]
+fn personality_and_getcpu() {
+    let mut t = T::new();
+    const ADDR_NO_RANDOMIZE: u64 = 0x0040000;
+    assert_eq!(t.ok(nr::PERSONALITY, &[0xffff_ffff]), 0);
+    assert_eq!(t.ok(nr::PERSONALITY, &[ADDR_NO_RANDOMIZE]), 0);
+    assert_eq!(t.ok(nr::PERSONALITY, &[0xffff_ffff]), ADDR_NO_RANDOMIZE);
+    assert_eq!(t.call(nr::PERSONALITY, &[8 /* PER_BSD */]), -errno::EINVAL);
+    let (cpu, node) = (t.put(&7u32.to_le_bytes()), t.put(&7u32.to_le_bytes()));
+    t.ok(nr::GETCPU, &[cpu, node, 0]);
+    assert_eq!((t.u32_at(cpu), t.u32_at(node)), (0, 0));
 }
 
 #[test]
@@ -1385,7 +1927,6 @@ fn record_locks_and_copy_fallbacks() {
 
     // Callers copy with read and write when these say no.
     assert_eq!(t.call(nr::IOCTL, &[fd, 0x4004_9409, 3]), -errno::EOPNOTSUPP, "FICLONE");
-    assert_eq!(t.call(nr::COPY_FILE_RANGE, &[3, 0, fd, 0, 10, 0]), -errno::EXDEV);
     assert_eq!(t.call(nr::PRCTL, &[35, 0, 0]), -errno::EPERM, "PR_SET_MM");
 }
 
@@ -1503,23 +2044,18 @@ fn inotify_reports_changes() {
 
 #[test]
 fn inotify_goes_to_a_forked_child() {
-    use std::os::fd::{FromRawFd, OwnedFd};
     let mut t = T::new();
     let d = t.s("/d");
     t.ok(nr::MKDIRAT, &[FDCWD, d, 0o755]);
     let fd = t.ok(nr::INOTIFY_INIT1, &[0o4000]);
     let wd = t.ok(nr::INOTIFY_ADD_WATCH, &[fd, d, 0x100 /* IN_CREATE */]);
-    // As a fork does: the table encoded, and decoded with its host fds.
-    let mut e = crate::wire::Encoder::default();
-    let host = t.p.fds.encode(&mut e);
-    let mut fds = host.iter().map(|&h| unsafe { OwnedFd::from_raw_fd(libc::dup(h)) });
-    let child = crate::fs::FdTable::decode(&mut crate::wire::Decoder(&e.0), &mut fds).unwrap();
-    let file = child.get(fd).unwrap();
+    let (child, _) = t.p.fork_in_host(&t.th, t.p.pid + 1);
+    let file = child.fds.get(fd).unwrap();
     std::fs::write(t.root().join("d/new"), "x").unwrap();
     let mut buf = [0u8; 64];
     let start = std::time::Instant::now();
     let n = loop {
-        match inotify_read(&file, &mut buf) {
+        match inotify_read(&t.p, &t.th, &file, &mut buf) {
             Ok(n) => break n as usize,
             Err(e) if e == errno::EAGAIN && start.elapsed().as_secs() < 5 => std::thread::sleep(std::time::Duration::from_millis(20)),
             Err(e) => panic!("read: {e}"),
@@ -1566,4 +2102,385 @@ fn memfd_seals() {
     // A dup sees the same seals (they're the object's).
     let dup = t.ok(nr::DUP, &[fd]);
     assert_eq!(t.ok(nr::FCNTL, &[dup, GET_SEALS]), SEAL | SHRINK | GROW | WRITE);
+}
+
+/// A fork inside the host (many processes in one VM): open files shared
+/// (one offset), dispositions copied; signals posted from another process
+/// taken in, ignored ones dropped; SIGCHLD's disposition read for the
+/// kernel.
+#[test]
+fn a_fork_in_the_host_shares_open_files() {
+    let mut t = T::new();
+    let fd = t.open("f", O_RDWR | O_CREAT);
+    t.write_str(fd, "abcdef");
+    t.ok(nr::LSEEK, &[fd, 0, 0]);
+    let ign = t.put(&[1u64.to_le_bytes(), [0; 8], [0; 8], [0; 8]].concat());
+    t.ok(nr::RT_SIGACTION, &[12, ign, 0, 8]); // SIGUSR2 ignored
+    let (child, mut cth) = t.p.fork_in_host(&t.th, 4242);
+    assert_eq!((child.pid, cth.tid), (4242, 4242));
+    let b = t.buf(3);
+    assert_eq!(dispatch(&child, &mut cth, &t.m, nr::READ, [fd, b, 3, 0, 0, 0]), Action::Return(3));
+    assert_eq!(t.get(b, 3), b"abc");
+    assert_eq!(t.ok(nr::LSEEK, &[fd, 0, 1]), 3, "one open file description: the offset moved for the parent too");
+    assert_eq!(dispatch(&child, &mut cth, &t.m, nr::CLOSE, [fd, 0, 0, 0, 0, 0]), Action::Return(0));
+    assert_eq!(t.read_n(fd, 3), b"def", "closed in the child only");
+
+    child.post(None, SigInfo::user(12, signal::SI_USER, 77));
+    child.post(None, SigInfo::user(10, signal::SI_USER, 77));
+    assert_eq!(child.next_delivery(&mut cth), Some(Delivery::Kill(10)), "SIGUSR2 ignored (copied), SIGUSR1 kills");
+    assert_eq!(child.child_policy(), (false, true));
+    t.ok(nr::RT_SIGACTION, &[17, ign, 0, 8]);
+    assert_eq!(t.p.child_policy(), (true, true), "SIGCHLD ignored: children reaped as they end");
+}
+
+/// A thread blocked in a host call is woken by its waker's pipe alone, with
+/// no interrupt to its host thread at all (the extreme of an interrupt lost
+/// just before the call sleeps): a read of an empty pipe, a sleep, a poll
+/// and a read of an eventfd all end once the process is ending.
+#[test]
+fn a_blocked_call_wakes_without_an_interrupt() {
+    use std::sync::Arc;
+    for case in ["read", "nanosleep", "ppoll", "eventfd"] {
+        let root = tempfile::tempdir().unwrap();
+        let p = Arc::new(Process::new(root.path()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p2 = p.clone();
+        let blocked = std::thread::spawn(move || {
+            let mut th = Thread::main(&p2);
+            // Its wake does nothing: only the waker's pipe can end the call.
+            p2.register_thread(&th, Box::new(|| {}));
+            let m = FlatMem(std::cell::RefCell::new(vec![0; 4096]));
+            let call = |th: &mut Thread, nr: u64, a: [u64; 6]| match dispatch(&*p2, th, &m, nr, a) {
+                Action::Return(v) => v,
+                other => panic!("{other:?}"),
+            };
+            let (nr, args) = match case {
+                "read" | "ppoll" => {
+                    assert_eq!(call(&mut th, nr::PIPE2, [BASE, 0, 0, 0, 0, 0]), 0);
+                    let mut fds = [0u8; 8];
+                    m.read(BASE, &mut fds).unwrap();
+                    let rfd = u32::from_le_bytes(fds[..4].try_into().unwrap()) as u64;
+                    if case == "read" {
+                        (nr::READ, [rfd, BASE + 64, 1, 0, 0, 0])
+                    } else {
+                        m.write(BASE + 64, &[rfd as u8, 0, 0, 0, 1, 0, 0, 0]).unwrap(); // { fd, POLLIN }
+                        (nr::PPOLL, [BASE + 64, 1, 0, 0, 0, 0])
+                    }
+                }
+                "nanosleep" => {
+                    m.write(BASE + 64, &[100u64.to_le_bytes(), 0u64.to_le_bytes()].concat()).unwrap();
+                    (nr::NANOSLEEP, [BASE + 64, 0, 0, 0, 0, 0])
+                }
+                _ => {
+                    let efd = call(&mut th, nr::EVENTFD2, [0, 0, 0, 0, 0, 0]) as u64;
+                    (nr::READ, [efd, BASE + 64, 8, 0, 0, 0])
+                }
+            };
+            tx.send(()).unwrap();
+            call(&mut th, nr, args)
+        });
+        rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let start = std::time::Instant::now();
+        p.set_exiting(true);
+        assert_eq!(blocked.join().unwrap(), -errno::EINTR, "{case}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "{case}");
+    }
+}
+
+/// Another process's threads are known by their tids alone: those its
+/// threads get say which process they may be of.
+#[test]
+fn a_tid_says_which_process_it_may_be_of() {
+    let p = Process::new("/");
+    let tid = p.new_tid();
+    assert!(Process::may_be_thread_of(p.pid, tid));
+    assert!(Process::may_be_thread_of(p.pid, p.pid), "the first thread's tid is the pid");
+    assert!(!Process::may_be_thread_of(p.pid + 1, tid));
+    assert!(Process::is_other_thread(tid) && !Process::is_other_thread(p.pid));
+}
+
+impl T {
+    /// The contents of the file at `path`.
+    fn read_file(&mut self, path: &str) -> String {
+        let fd = self.open(path, O_RDONLY);
+        let got = self.read_n(fd, 4096);
+        self.ok(nr::CLOSE, &[fd]);
+        String::from_utf8(got).unwrap()
+    }
+
+    /// Write `s` to the file at `path` (opened read-write): the write's
+    /// result.
+    fn write_file(&mut self, path: &str, s: &str) -> i64 {
+        let fd = self.open(path, O_RDWR);
+        let b = self.put(s.as_bytes());
+        let r = self.call(nr::WRITE, &[fd, b, s.len() as u64]);
+        self.ok(nr::CLOSE, &[fd]);
+        r
+    }
+
+    /// `capget`'s effective, permitted and inheritable sets (version 3).
+    fn caps(&mut self) -> [u64; 3] {
+        let header = self.put(&[0x2008_0522u32.to_le_bytes(), 0u32.to_le_bytes()].concat());
+        let data = self.buf(24);
+        self.ok(nr::CAPGET, &[header, data]);
+        let w = |t: &T, i: u64| t.u32_at(data + 4 * i) as u64 | (t.u32_at(data + 12 + 4 * i) as u64) << 32;
+        [w(self, 0), w(self, 1), w(self, 2)]
+    }
+
+    /// The owner (uid, gid) `stat` shows for `path`.
+    fn owner(&mut self, path: &str) -> (u32, u32) {
+        let p = self.s(path);
+        let b = self.buf(128);
+        self.ok(nr::NEWFSTATAT, &[FDCWD, p, b, 0]);
+        (self.u32_at(b + 24), self.u32_at(b + 28))
+    }
+}
+
+const CLONE_NEWNS: u64 = 0x20000;
+const CLONE_NEWUSER: u64 = 0x1000_0000;
+const CLONE_NEWPID: u64 = 0x2000_0000;
+const CLONE_NEWIPC: u64 = 0x0800_0000;
+const ALL_CAPS: u64 = (1 << 41) - 1;
+
+/// Outside a user namespace: the host's ids, no capabilities, the initial
+/// namespaces' files, and nothing a namespace needs privilege for.
+#[test]
+fn the_initial_user_namespace() {
+    let mut t = T::new();
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    assert_eq!(t.call(nr::GETUID, &[]), uid as i64);
+    assert_eq!(t.read_file("/proc/self/uid_map"), "         0          0 4294967295\n");
+    assert_eq!(t.read_file("/proc/self/setgroups"), "allow\n");
+    assert_eq!(t.read_file("/proc/sys/kernel/overflowuid"), "65534\n");
+    assert_eq!(t.read_file("/proc/sys/user/max_user_namespaces"), "15000\n");
+    assert_eq!(t.write_file("/proc/sys/user/max_user_namespaces", "1"), -errno::EACCES);
+    assert_eq!(t.write_file("/proc/sys/kernel/overflowuid", "1"), -errno::EACCES);
+    assert_eq!(t.readlink("/proc/self/ns/user"), b"user:[4026531837]");
+    assert_eq!(t.readlink("/proc/self/ns/mnt"), b"mnt:[4026531841]");
+    assert_eq!(t.write_file("/proc/self/uid_map", &format!("0 {uid} 1\n")), -errno::EPERM);
+    assert_eq!(t.call(nr::UNSHARE, &[CLONE_NEWNS]), -errno::EPERM, "mount namespaces need CAP_SYS_ADMIN");
+    assert_eq!(t.call(nr::UNSHARE, &[CLONE_NEWPID | CLONE_NEWUSER]), -errno::EINVAL, "no pid namespaces yet");
+    assert_eq!(t.caps(), [0, 0, 0]);
+    assert_eq!(t.call(nr::PRCTL, &[24, 21]), -errno::EPERM, "PR_CAPBSET_DROP needs CAP_SETPCAP");
+    assert_eq!(t.call(nr::PRCTL, &[23, 21]), 1, "the bounding set is full");
+    assert_eq!(t.call(nr::SETGROUPS, &[0, 0]), -errno::EPERM);
+    assert!(!t.p.may_admin_mounts());
+    std::fs::write(t.root().join("f"), b"").unwrap();
+    assert_eq!(t.owner("/f"), (uid, gid));
+    // The stat of a namespace is its number.
+    let p = t.s("/proc/self/ns/user");
+    let b = t.buf(128);
+    t.ok(nr::NEWFSTATAT, &[FDCWD, p, b, 0]);
+    assert_eq!(u64::from_le_bytes(t.get(b + 8, 8).try_into().unwrap()), 4026531837);
+}
+
+/// `unshare -U -r`: a new user namespace, every capability in it, the
+/// overflow id until the maps are written (once, the caller's own ids),
+/// then root; files' owners through the maps.
+#[test]
+fn a_user_namespace_of_ones_own() {
+    let mut t = T::new();
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    std::fs::write(t.root().join("mine"), b"").unwrap();
+    t.ok(nr::UNSHARE, &[CLONE_NEWUSER]);
+    assert!(t.p.may_admin_mounts());
+    assert_eq!(t.call(nr::GETUID, &[]), 65534);
+    assert_eq!(t.call(nr::GETEGID, &[]), 65534);
+    assert_eq!(t.caps(), [ALL_CAPS, ALL_CAPS, 0]);
+    assert!(t.read_file("/proc/self/status").contains("CapEff:\t000001ffffffffff\n"));
+    assert_ne!(t.readlink("/proc/self/ns/user"), b"user:[4026531837]");
+    assert_eq!(t.read_file("/proc/self/uid_map"), "");
+    assert_eq!(t.owner("/mine"), (65534, 65534));
+    // Someone else's id isn't the caller's to map.
+    assert_eq!(t.write_file("/proc/self/uid_map", &format!("0 {} 1\n", uid + 1)), -errno::EPERM);
+    assert_eq!(t.write_file("/proc/self/uid_map", "0 1 2 3\n"), -errno::EINVAL);
+    let map = format!("0 {uid} 1\n");
+    assert_eq!(t.write_file("/proc/self/uid_map", &map), map.len() as i64);
+    assert_eq!(t.write_file("/proc/self/uid_map", &map), -errno::EPERM, "once only");
+    assert_eq!(t.call(nr::GETUID, &[]), 0);
+    assert_eq!(t.read_file("/proc/self/uid_map"), format!("         0 {uid:>10}          1\n"));
+    // A gid map needs setgroups denied first.
+    assert_eq!(t.write_file("/proc/self/gid_map", &format!("0 {gid} 1")), -errno::EPERM);
+    assert_eq!(t.write_file("/proc/self/setgroups", "deny\n"), 5);
+    assert_eq!(t.read_file("/proc/self/setgroups"), "deny\n");
+    assert!(t.write_file("/proc/self/gid_map", &format!("0 {gid} 1")) > 0);
+    assert_eq!(t.write_file("/proc/self/setgroups", "allow\n"), -errno::EPERM, "too late");
+    assert_eq!(t.call(nr::GETGID, &[]), 0);
+    assert_eq!(t.owner("/mine"), (0, 0));
+    assert!(t.read_file("/proc/self/status").contains("Uid:\t0\t0\t0\t0\n"));
+    let res = t.buf(12);
+    t.ok(nr::GETRESUID, &[res, res + 4, res + 8]);
+    assert_eq!([t.u32_at(res), t.u32_at(res + 4), t.u32_at(res + 8)], [0, 0, 0]);
+    // Groups: those the map has, the rest the overflow id; and setgroups
+    // stays denied.
+    let n = t.ok(nr::GETGROUPS, &[0, 0]);
+    let list = t.buf(4 * n.max(1));
+    t.ok(nr::GETGROUPS, &[n, list]);
+    assert!((0..n).all(|i| matches!(t.u32_at(list + 4 * i), 0 | 65534)));
+    assert_eq!(t.call(nr::SETGROUPS, &[0, 0]), -errno::EPERM);
+    // Ids it maps may be set, others not.
+    t.ok(nr::SETUID, &[0]);
+    t.ok(nr::SETRESGID, &[u64::MAX, 0, u64::MAX]);
+    assert_eq!(t.call(nr::SETUID, &[1000]), -errno::EINVAL);
+    // chown to root inside is chown to the user outside.
+    let f = t.s("/mine");
+    t.ok(nr::FCHOWNAT, &[FDCWD, f, 0, 0, 0]);
+    assert_eq!(t.call(nr::FCHOWNAT, &[FDCWD, f, 7, u64::MAX, 0]), -errno::EINVAL);
+    // The other kinds are its to make now.
+    let mnt = t.readlink("/proc/self/ns/mnt");
+    t.ok(nr::UNSHARE, &[CLONE_NEWNS | CLONE_NEWIPC]);
+    assert_ne!(t.readlink("/proc/self/ns/mnt"), mnt);
+}
+
+/// Capabilities in a user namespace: lowered with `capset`, the bounding
+/// and ambient sets, and what an exec leaves (root keeps the bounding set;
+/// anyone else only what's ambient).
+#[test]
+fn capabilities_in_a_user_namespace() {
+    let mut t = T::new();
+    let uid = unsafe { libc::getuid() };
+    t.ok(nr::UNSHARE, &[CLONE_NEWUSER]);
+    const CAP_NET_ADMIN: u64 = 12;
+    const CAP_SYS_ADMIN: u64 = 21;
+    for cap in 0..=40 {
+        if cap != CAP_SYS_ADMIN && cap != CAP_NET_ADMIN && cap != 8 {
+            t.ok(nr::PRCTL, &[24, cap]);
+        }
+    }
+    assert_eq!(t.call(nr::PRCTL, &[23, 1]), 0);
+    assert_eq!(t.call(nr::PRCTL, &[23, 41]), -errno::EINVAL);
+    // Raise ambient: needs permitted and inheritable.
+    assert_eq!(t.call(nr::PRCTL, &[47, 2, CAP_SYS_ADMIN, 0, 0]), -errno::EPERM);
+    let want = 1u64 << CAP_SYS_ADMIN | 1 << CAP_NET_ADMIN;
+    let header = t.put(&[0x2008_0522u32.to_le_bytes(), 0u32.to_le_bytes()].concat());
+    let data = t.put(&[want as u32, want as u32, want as u32, 0, 0, 0].map(u32::to_le_bytes).concat());
+    t.ok(nr::CAPSET, &[header, data]);
+    assert_eq!(t.caps(), [want; 3]);
+    t.ok(nr::PRCTL, &[47, 2, CAP_SYS_ADMIN, 0, 0]);
+    assert_eq!(t.call(nr::PRCTL, &[47, 1, CAP_SYS_ADMIN, 0, 0]), 1);
+    // Raising one dropped is EPERM.
+    let all = t.put(&[u32::MAX; 6].map(u32::to_le_bytes).concat());
+    assert_eq!(t.call(nr::CAPSET, &[header, all]), -errno::EPERM);
+    t.ok(nr::PRCTL, &[8, 1]);
+    assert_eq!(t.call(nr::PRCTL, &[7]), 1);
+    // Exec with no map: not root there, so only the ambient one.
+    let mut th = Thread::main(&t.p);
+    t.p.exec_done(&mut th, b"/bin/true".to_vec(), b"true");
+    assert_eq!(t.caps(), [1 << CAP_SYS_ADMIN, 1 << CAP_SYS_ADMIN, want]);
+    assert_eq!(t.call(nr::PRCTL, &[7]), 0, "keep-caps ends at exec");
+    // Root in it: the bounding set (and the inheritable one).
+    let mut t = T::new();
+    t.ok(nr::UNSHARE, &[CLONE_NEWUSER]);
+    assert!(t.write_file("/proc/self/uid_map", &format!("0 {uid} 1")) > 0);
+    t.ok(nr::PRCTL, &[24, 0]);
+    let mut th = Thread::main(&t.p);
+    t.p.exec_done(&mut th, b"/bin/true".to_vec(), b"true");
+    assert_eq!(t.caps(), [ALL_CAPS & !1, ALL_CAPS & !1, 0]);
+}
+
+/// A child forked in a user namespace is in it, with its maps; one cloned
+/// with CLONE_NEWUSER has one of its own; a namespace in one (bwrap's
+/// second level) maps from the first's ids; and all of it moves with a
+/// process to another host.
+#[test]
+fn user_namespaces_fork_nest_and_move() {
+    let mut t = T::new();
+    let uid = unsafe { libc::getuid() };
+    t.ok(nr::UNSHARE, &[CLONE_NEWUSER]);
+    assert!(t.write_file("/proc/self/uid_map", &format!("0 {uid} 1")) > 0);
+    let (child, _) = t.p.fork_in_host(&t.th, t.p.pid + 1);
+    assert!(child.in_user_namespace() && child.may_admin_mounts());
+    assert_eq!(ns::getid(&child, ns::Id::Uid), 0);
+    let (grandchild, _) = child.fork_in_host(&t.th, t.p.pid + 2);
+    grandchild.enter_namespaces(CLONE_NEWUSER | CLONE_NEWNS);
+    assert_eq!(ns::getid(&grandchild, ns::Id::Uid), 65534);
+    assert_eq!(ns::getid(&child, ns::Id::Uid), 0, "the parent's stays");
+
+    // Nested: map 1000 inside to 0 of the first level. (Its maker's gid
+    // must be mapped too, as on Linux.)
+    assert_eq!(t.call(nr::UNSHARE, &[CLONE_NEWUSER]), -errno::EPERM);
+    let gid = unsafe { libc::getgid() };
+    t.write_file("/proc/self/setgroups", "deny");
+    assert!(t.write_file("/proc/self/gid_map", &format!("0 {gid} 1")) > 0);
+    t.ok(nr::UNSHARE, &[CLONE_NEWUSER]);
+    assert_eq!(t.write_file("/proc/self/uid_map", &format!("1000 {uid} 1")), -errno::EPERM, "ids of the parent namespace");
+    assert!(t.write_file("/proc/self/uid_map", "1000 0 1\n") > 0);
+    assert_eq!(t.call(nr::GETUID, &[]), 1000);
+    assert_eq!(t.read_file("/proc/self/uid_map"), "      1000          0          1\n");
+    std::fs::write(t.root().join("f"), b"").unwrap();
+    assert_eq!(t.owner("/f").0, 1000);
+
+    let mut e = crate::wire::Encoder::default();
+    t.p.creds.encode(&mut e);
+    let mut moved = Process::new("/");
+    moved.creds = ns::Creds::decode(&mut crate::wire::Decoder(&e.0)).unwrap();
+    assert_eq!(ns::getid(&moved, ns::Id::Uid), 1000);
+    assert!(moved.may_admin_mounts());
+}
+
+/// bwrap's `--disable-userns`: root in a user namespace sets its
+/// `max_user_namespaces` to 1, makes one more inside it, and from there no
+/// more can be made (ENOSPC).
+#[test]
+fn max_user_namespaces_per_namespace() {
+    let mut t = T::new();
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    t.ok(nr::UNSHARE, &[CLONE_NEWUSER]);
+    assert!(t.write_file("/proc/self/uid_map", &format!("0 {uid} 1")) > 0);
+    t.write_file("/proc/self/setgroups", "deny");
+    assert!(t.write_file("/proc/self/gid_map", &format!("0 {gid} 1")) > 0);
+    assert_eq!(t.write_file("/proc/sys/user/max_user_namespaces", "1"), 1);
+    assert_eq!(t.read_file("/proc/sys/user/max_user_namespaces"), "1\n");
+    t.ok(nr::UNSHARE, &[CLONE_NEWUSER]);
+    assert!(t.write_file("/proc/self/uid_map", "0 0 1") > 0);
+    t.write_file("/proc/self/setgroups", "deny");
+    assert!(t.write_file("/proc/self/gid_map", "0 0 1") > 0);
+    assert_eq!(t.call(nr::UNSHARE, &[CLONE_NEWUSER]), -errno::ENOSPC);
+}
+
+/// `oom_score_adj` (and the old `oom_adj`): raised freely, never below 0
+/// without privilege.
+#[test]
+fn oom_score_adj() {
+    let mut t = T::new();
+    assert_eq!(t.read_file("/proc/self/oom_score_adj"), "0\n");
+    assert_eq!(t.write_file("/proc/self/oom_score_adj", "300\n"), 4);
+    assert_eq!(t.read_file("/proc/self/oom_score_adj"), "300\n");
+    assert_eq!(t.read_file("/proc/self/oom_adj"), "5\n");
+    assert_eq!(t.write_file("/proc/self/oom_score_adj", "-1"), -errno::EACCES);
+    assert_eq!(t.write_file("/proc/self/oom_score_adj", "1001"), -errno::EINVAL);
+}
+
+/// O_PATH | O_NOFOLLOW opens a symlink itself; readlinkat(fd, "") and
+/// fstatat(fd, "", AT_EMPTY_PATH) then see the link (pressure-vessel walks
+/// a sysroot so). O_PATH ignores the access mode.
+#[test]
+fn o_path_opens_symlinks() {
+    let mut t = T::new();
+    let root = t.root().to_path_buf();
+    std::fs::create_dir_all(root.join("usr/lib64")).unwrap();
+    std::os::unix::fs::symlink("usr/lib64", root.join("lib64")).unwrap();
+    const O_PATH: u64 = 0o10000000;
+    const O_NOFOLLOW: u64 = 0o100000;
+    let fd = t.open("/lib64", O_PATH | O_NOFOLLOW);
+    let (empty, b) = (t.s(""), t.buf(256));
+    let n = t.ok(nr::READLINKAT, &[fd, empty, b, 256]);
+    assert_eq!(t.get(b, n as usize), b"usr/lib64");
+    let st = t.buf(128);
+    t.ok(nr::NEWFSTATAT, &[fd, empty, st, 0x1000 /* AT_EMPTY_PATH */]);
+    assert_eq!(t.u32_at(st + 16) & 0o170000, 0o120000, "a link");
+    let dir = t.open("/usr/lib64", O_PATH | O_RDWR | 0o200000 /* O_DIRECTORY */);
+    assert_eq!(t.call(nr::READLINKAT, &[dir, empty, b, 256]), -errno::ENOENT);
+}
+
+/// dirfd is an `int`: AT_FDCWD zero-extended (as FEX passes it) still means
+/// the working directory.
+#[test]
+fn at_fdcwd_as_a_32_bit_value() {
+    let mut t = T::new();
+    std::fs::write(t.root().join("f"), b"x").unwrap();
+    let p = t.s("f");
+    let fd = t.ok(nr::OPENAT, &[0xffff_ff9c, p, O_RDONLY, 0]);
+    assert_eq!(t.read_n(fd, 4), b"x");
 }

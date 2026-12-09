@@ -22,6 +22,8 @@ pub const EBUSY: i64 = 16;
 pub const EEXIST: i64 = 17;
 pub const EXDEV: i64 = 18;
 pub const ENODEV: i64 = 19;
+pub const EIDRM: i64 = 43;
+pub const ETIME: i64 = 62;
 pub const ENOTDIR: i64 = 20;
 pub const EISDIR: i64 = 21;
 pub const EINVAL: i64 = 22;
@@ -50,6 +52,7 @@ pub const EMSGSIZE: i64 = 90;
 pub const EPROTOTYPE: i64 = 91;
 pub const ENOPROTOOPT: i64 = 92;
 pub const EPROTONOSUPPORT: i64 = 93;
+pub const ESOCKTNOSUPPORT: i64 = 94;
 pub const EOPNOTSUPP: i64 = 95;
 pub const EAFNOSUPPORT: i64 = 97;
 pub const EADDRINUSE: i64 = 98;
@@ -67,6 +70,20 @@ pub const EHOSTUNREACH: i64 = 113;
 pub const EALREADY: i64 = 114;
 pub const EINPROGRESS: i64 = 115;
 pub const ECANCELED: i64 = 125;
+
+/// Not errnos the guest ever sees: what a call that would block tells the
+/// core instead, on a CPU that's wanted for another thread (see
+/// `syscall::block`). PARK: the thread waits off its CPU for what
+/// `Thread::take_park` says, and the call is made again once that comes.
+/// OFFLOAD: the wait can't be watched that way (a file kqueue can't
+/// watch); a worker makes the call. (Linux keeps 512 and up for its own
+/// such values, ERESTARTSYS and friends.)
+pub const PARK: i64 = 600;
+pub const OFFLOAD: i64 = 601;
+/// The core's own result, never the guest's: a worker moved the process to
+/// a host of its own as it exec'd (docs/processes.md, step 9), and its
+/// tasks are to end here.
+pub const MOVED: i64 = 602;
 
 /// Translate a Darwin errno (as from `io::Error::raw_os_error`) to Linux.
 pub fn from_darwin(e: i32) -> i64 {

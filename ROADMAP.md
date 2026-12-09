@@ -12,7 +12,7 @@ native Mac app, measured.
    │  Linux system calls
    ▼
  Track B runtime: Hypervisor.framework, no guest kernel      ← static apps work
-   │  Wayland over a host unix socket; buffers as IOSurfaces
+   │  Wayland over a host unix socket; buffers in shared memory
    ▼
  macwl-compositor (Smithay, wayland_frontend only)           ← working
    │  committed buffers
@@ -40,6 +40,7 @@ remains the fallback if B stalls.
 | Spike 1: full-screen Metal shell | `crates/shell` | Hosts the compositor and blits client frames. On-demand rendering (present immediately on input or commit). |
 | Native latency baseline | `crates/native-probe` | Measures drawRect, CALayer and CAMetalLayer paths via ScreenCaptureKit `displayTime`, cross-checked against `MTLDrawable.presentedTime` (agree to <1 ms). |
 | B1: vCPU limit | `crates/hv-limits`, `scripts/sign-hv.sh` | 64 vCPUs per VM, one VM per process (M4, macOS 27.2; same on M5 Pro, macOS 26.6). |
+| B1: VM limit | `hv-limits vms` | 128 VMs at once, system-wide (M5 Pro, macOS 27.0.1): `kern.hv.max_address_spaces`, read-only. A count of VMs only: the same 128 with no memory mapped or 64 GiB each, no vCPUs or 16 each, IPA 32 to 40 bits. Track B uses one per host, however many Linux processes it runs (`docs/processes.md`; test `one_vm_more_processes_than_vms`: 301 processes, one Mac process). Other hypervisor users share the 128. |
 | `linux-abi` building blocks | `crates/linux-abi` | arm64 syscall numbers, Darwin→Linux errno, `stat`/`timespec`/open-flag layouts, fd table, guest→host path mapping, `GuestMemory` interface. 8 unit tests. |
 | B0 scaffold: core runtime | `crates/runtime` (`macwl-run`) | Loads a static ELF, runs it at EL0 under our own page tables (see item 3); `svc` traps to an EL1 vector that does `hvc` to the host, which calls `linux_abi::dispatch` (`write`, `writev`, `exit_group`, `set_tid_address`, `brk`). Tested with hand-assembled ELFs: hello world, -ENOSYS, null-pointer fault. |
 | B2: Linux Wayland client on the Mac | `crates/runtime`, `scripts/build-guest.sh` | The unmodified `hello-client`, built for `aarch64-unknown-linux-musl`, runs under `macwl-run`, connects to macwl-compositor, shares its pool through `/dev/shm` and `SCM_RIGHTS`, and draws in the full-screen macwl-shell (~90 fps). Frames arrive pixel-exact (test `b2_linux_wayland_client_draws_on_the_mac_compositor`). |
@@ -118,16 +119,27 @@ from a static Linux binary.
    `src/sys` and `src/mm` show the semantics (watch for x86-64 vs arm64
    differences: arm64 has `openat` but no `open`, and some layouts differ).
 3. **Memory management.** Done for private memory: 4-level page tables with
-   4 KiB pages over an 8 GiB pool of guest-physical frames (so the host's 16 KiB
+   4 KiB pages over a 512 GiB pool of guest-physical frames (40-bit IPA,
+   reserved and mapped in doubling segments as used; each address space has
+   its own ASID, `docs/processes.md` step 2, done 2026-11-02) (so the host's 16 KiB
    pages only matter for the one stage-2 mapping), VMAs as the source of truth,
    pages filled on first touch (64 KiB fault-around, ~5 µs per fault), TLB
    flushed via a return path in the vector page when mapped entries change.
    `brk`, anonymous `mmap` (hints, `MAP_FIXED`, `MAP_FIXED_NOREPLACE`),
-   `munmap`, `mprotect`, and private file mappings (copied in).
+   `munmap`, `mprotect`, and private file mappings: read-only ones, and
+   writable ones of files open for writing, read through a window onto the
+   file (pages copied on first write, so unwritten pages follow the file, as
+   Wine's clients need for wineserver's session object); other writable ones
+   copied in.
    Shared mappings (`MAP_SHARED`, file or anonymous) are host `mmap`s placed
    in guest physical memory above the private pool (`crates/runtime/src/shared.rs`),
    so a host process mapping the same file — the compositor reading a `wl_shm`
-   buffer — sees the guest's writes live. Known gaps: past-EOF faults are only
+   buffer — sees the guest's writes live. Windows are the VM's, one per
+   object (file by inode, memfd or `/dev/shm` object by an id in its
+   header) and range: every process of a host mapping a library, a font or
+   a shm segment shares one host mapping (`docs/processes.md` step 7,
+   2026-11-03: 100 processes reading a 128 MiB file, host RSS 13.2 GB →
+   205 MB, 4x faster). Known gaps: past-EOF faults are only
    detected per 16 KiB host page (Linux: per 4 KiB, so up to 12 KiB past EOF
    reads as zero instead of SIGBUS); `mremap` is missing. Freed frames are
    quarantined until every vCPU's TLB has been flushed (the vCPU making the
@@ -153,7 +165,9 @@ from a static Linux binary.
    reach the bound home directory, and `..`/`*at()` tricks reach any host
    file. For untrusted binaries, run `macwl-run` under a macOS sandbox
    profile (not done yet).
-   Not yet: a vDSO (glibc falls back on system calls), the user's own
+   A vDSO (`crates/runtime/src/vdso.rs`): `clock_gettime` and
+   `gettimeofday` read the counter in the guest, ~70 ns instead of a
+   ~1 µs system call. Not yet: the user's own
    entry in the root's `/etc/passwd`, `/proc/self/mounts` (`df` warns).
    `MACWL_STRACE=1` logs every system call, for finding what a program needs
    (`MACWL_STRACE=PATH`: to `PATH.PID`, a file per process).
@@ -188,25 +202,115 @@ from a static Linux binary.
    blocked, so they'd rarely wait.
 6. **Processes.** Done: `clone` as fork and vfork (`posix_spawn`), `execve`
    (with `#!` scripts), `wait4`/`waitid`, `kill` to other processes. Ubuntu's
-   bash runs scripts with pipelines, subshells and background jobs
-   (`crates/runtime/src/fork.rs`, test `processes`). How:
-   - A host `fork()` can't be used: Hypervisor.framework state doesn't survive
-     it (the child's `hv_vcpu_create` crashed in `os_log` ~6% of the time). A
-     fork child is a fresh `macwl-run --fork-child` that's handed the process.
-   - Guest memory goes over as a copy-on-write Mach memory entry
-     (`MAP_MEM_VM_COPY`), in RAM. Not a file: macOS writes dirty file-backed
-     pages back to disk, ~4 GB/min for a busy 1 GiB guest
-     (`examples/disk_writes.rs`). Shared mappings, fds and the rest go over a
-     Unix socket with `SCM_RIGHTS`.
-   - Launching any non-Apple binary costs ~2–3 ms on macOS, so a process that
-     has forked keeps a spare child launched ahead of time.
-     fork + exec + wait of `/bin/true` takes ~2.5 ms in a tight loop (native
-     Linux: ~0.5 ms); fork alone ~0.5 ms with a spare ready. `exec` reuses
-     the VM. `MACWL_PROFILE=1` prints where the time goes.
-   - Wait statuses carry Linux signal numbers (a guest killed by a signal
-     tells its parent over the control socket; host signals are translated).
-   Not yet: threads in a forked process (item 5), `CLONE_VM` without vfork,
-   pidfds, `kill(-1)` (refused: on a Mac that's the whole login session).
+   bash runs scripts with pipelines, subshells and background jobs (test
+   `processes`). Until 2026-11-10 (`docs/processes.md` step 8) each Linux
+   process was a Mac process with a VM of its own (1:1): a host `fork()`
+   can't be used (Hypervisor.framework state doesn't survive it: the
+   child's `hv_vcpu_create` crashed in `os_log` ~6% of the time), so a fork
+   child was a fresh `macwl-run --fork-child` handed the process, guest
+   memory going over as a copy-on-write Mach memory entry (in RAM: macOS
+   writes dirty file-backed pages back to disk, ~4 GB/min for a busy 1 GiB
+   guest, `examples/disk_writes.rs`) and the rest over a Unix socket, with
+   a spare child launched ahead (launching any non-Apple binary costs ~2–3
+   ms on macOS). fork + exec + wait of `/bin/true` took ~2.5 ms, and each
+   live process held one of the Mac's 128 VMs.
+   **Many processes in one VM** (design: `docs/processes.md`). A
+   *host* (one Mac process, one VM) runs every Linux process of a session,
+   each with its own page tables and ASID: a switch between processes
+   measured as cheap as one between threads (1.4 µs a round either way,
+   `examples/switch_cost.rs`). Fork copies page tables copy-on-write inside
+   the VM (estimated 10–50x faster than today's 2.6 ms, `guest/forkbench.c`);
+   pids, groups, sessions, `wait`, signals and job control are the host's
+   own; Mac programs (item 13) become separate processes standing in for the
+   Linux process that exec'd them. The 128-VM cap then counts sessions, not
+   processes. Decided (2026-11-02): a program can have a host of its own
+   and still be an ordinary child in the session (federated hosts, through
+   a per-user coordinator), pids are unique across hosts, scheduling is
+   hierarchical (session, process, thread), blocked threads wait in
+   kqueues rather than a host thread each, and `/proc` is accurate per
+   process, with `macwl-run --ps` on the Mac side.
+   Steps 1–3 done (2026-11-02): behind `MACWL_ONE_VM=1` a `macwl-run` is
+   a host for every process it starts: fork copy on write in the VM
+   (65–70 µs for fork + exit + wait, from 2.2 ms; 185 µs at 200 MB), vfork
+   and CLONE_VM sharing the address space, the process table in memory
+   (zombies, `wait4`/`waitid`, SIGCHLD, stops, groups, sessions, a
+   subreaper, `kill` to pids, groups and -1, `tgkill` across processes,
+   pidfds), pids from per-user ranges, CPU time per process with user and
+   system apart, `/proc/<pid>` for every process (procps `ps`, `top`,
+   `pgrep`, `pidof` work), a runtime panic in a call ending only its
+   process (SIGSYS), 300 processes alive in one host, arm64 Wine booting
+   and running `cmd.exe` within 2-4% of 1:1. Step 3a done (2026-11-02):
+   blocked threads park in kqueues or in memory, not a host thread each
+   (300 blocked guest threads: 22–23 host threads); host threads are
+   budgeted (1024) with a watchdog on their real count, and timers share
+   one thread; real-time signals queue; eventfd wakeups 3x faster and a
+   50 µs sleep 56 µs (was 1.1 ms). Step 4 done (2026-11-02): terminals and
+   job control in one VM, the host keeping each pty's session and
+   foreground group with Linux's rules (keyboard signals on master
+   writes, SIGTTIN/SIGTTOU and EIO, orphaned groups, hangups, SIGWINCH),
+   and a `macwl-run` started in a Mac terminal relaying it to a pty of the
+   host's, stopping with its first process as the Mac shell's job. foot
+   with bash: Ctrl-C, Ctrl-Z, `jobs`, `bg`, `fg` and vim suspended and
+   resumed, the same in one VM and 1:1. Step 5 done (2026-11-02):
+   clients. `macwl-run --serve PATH` is a host with no program of its own;
+   a `macwl-run` with `MACWL_HOST=PATH` joins it as `docker exec` joins a
+   container (starting one if none serves the path), passing its fds 0–2
+   for the process to use directly, relaying its terminal through a pty of
+   the host's, forwarding the Mac side's signals, and ending as its process
+   did (the code, or the signal raised on itself); a client killed with
+   SIGKILL hangs its process up. Hosts go 2 s after their last process and
+   client, and stay for a daemon. `macwl-run --ps` lists a host's
+   processes from the Mac. `scripts/session.sh` with `MACWL_ONE_VM=1` runs
+   the whole session (dbus-daemon, foot, bash and what it starts) in one
+   host. A client starts in 4.4 ms against 5.2 ms for a `macwl-run` of
+   its own; `wine cmd.exe` after `wineboot` returns in 0.65 s as a client
+   (1:1: 0.61 s), where a one-VM `macwl-run` of its own returns only once
+   wineserver has gone (6.1 s).
+   Step 6 done (2026-11-02): Mac programs in one VM, and **one VM is the
+   default** (`MACWL_ONE_VM=0` keeps 1:1 for a release; every test passes
+   in both modes). An `execve` of a Mac program spawns it as a Mac process
+   of its own, by an agent (`macwl-run --tty-agent`, never a VM): one per
+   pty that is a Linux session's terminal, with it as the Mac programs'
+   controlling terminal, and one without a terminal. The Linux process
+   stays in the table as its stand-in; agents report their children's
+   stops, continues and exits, which the stand-in takes as its own, and
+   signals to it are host kills of the Mac program (its Mac group, for a
+   group). An agent keeps a Mac group per Linux group and makes the Mac
+   foreground follow the Linux one, so Ctrl-Z, `bg`, `fg` and SIGTTIN work
+   on Mac programs natively. The host never execs. An experiment chose
+   agents over `posix_spawn` giving each program the terminal itself
+   (`docs/processes.md`, section 7). Mac `true` from Linux bash: 0.85–1.0
+   ms a run (the Mac's own bash: 1.0 ms).
+   Step 7 done (2026-11-03): shared windows deduplicated by object and
+   range, and futexes across processes. One futex table for the host,
+   non-private futexes in shared memory keyed by object and offset:
+   process-shared mutexes, condition variables, semaphores and barriers,
+   requeues, FUTEX_WAKE_OP, PI locks, `futex_waitv` and futex2's calls
+   work between processes (a cross-process round trip 12.8 µs, as between
+   threads); robust lists are walked as threads end (EOWNERDEAD after a
+   holder's exit or SIGKILL). In 1:1, waits on shared futexes looked at
+   their word every 1–32 ms instead. Firefox headless: screenshot in
+   0.6 s, peak host RSS 418–448 MB (was 487–505).
+   Step 8 done (2026-11-10): **1:1 mode is gone**; one VM is the only
+   mode. `MACWL_ONE_VM` and `macwl-run --fork-child` are gone, and with
+   them the fork machinery (spare children, Mach memory entries, the
+   pool's snapshots, control sockets, the fd table's encoding for another
+   process) and the Mac program that replaced its process (`exec_host`).
+   A `macwl-run` without `MACWL_HOST` is the host of its program alone,
+   the isolated mode. Every test runs in the one mode.
+   Step 9 done (2026-11-10): **federated hosts**. A program set to have a
+   host of its own (`MACWL_NEW_HOST=1`, or `~/.config/macwl/hosts`) moves
+   to one at its `execve` (~4 ms) and stays an ordinary process of its
+   session: `wait`, exit and killed-by-signal statuses, signals by pid,
+   group and `-1`, groups and sessions spanning hosts, job control on the
+   other host's terminal (Ctrl-C, Ctrl-Z, `bg`, `fg`, SIGTTIN), `ps -ef`
+   in either host listing both, and either host's death handled (the
+   moved process killed, or reparented to its host's init). Hosts talk
+   over direct links (the hand-off's socket, a tree), each telling the
+   others what groups, pids and terminals it reaches; a per-user
+   coordinator (`macwl-run --coordinator`, started on demand, linked to
+   by every host) lists every host's processes (`macwl-run --ps
+   --all`).
 7. **Signals.** Done: handlers run, in Linux arm64 signal frames on the guest
    stack (siginfo, ucontext with registers and FP/SIMD state, frame record),
    undone by `rt_sigreturn`; handlers without SA_RESTORER (glibc's) return
@@ -262,9 +366,39 @@ from a static Linux binary.
    `SCM_CREDENTIALS`, `sendmmsg`/`recvmmsg`, autobind, host socket paths over
    103 bytes (Darwin's `sun_path` limit).
 10. **B2 milestone.** Done (see Done).
-11. **GPU.** Split Vulkan driver (state tracking and shader translation in the
-    guest, Metal calls on the host) over a shared-memory command ring, plus
-    IOSurface swapchains.
+11. **GPU.** Design (2026-11-14, `docs/gpu.md`): stock Mesa in the guest
+    (Venus for Vulkan, Zink on it for GL and GLES), the runtime as a
+    virtio-gpu kernel driver (`/dev/dri/renderD128`: blobs as shm objects,
+    timeline syncobjs, sync_files), and virglrenderer's Venus renderer on
+    KosmicKrisp in a helper process. Frames are linear textures over shm,
+    offered as LINEAR linux-dmabuf buffers: the shell's zero-copy `wl_shm`
+    path. A split driver (KosmicKrisp in the guest, its Metal calls
+    remoted) is the fallback if Venus's overhead shows. Step 1 done
+    (2026-11-14, `gpu/vtest.sh`): Venus over vtest on the Mac, Linux
+    `vulkaninfo`, `vkcube` and dEQP-VK (1899 of 1900 that run pass) under
+    macwl-run, and GLES through Zink; Zink says only GL 2.1 and GLES 2.0
+    until KosmicKrisp has transform feedback (4.6 and 3.2 by override).
+    Step 2 done (2026-11-14, `gpu/run.sh`): the runtime is a virtio-gpu
+    driver, `/dev/dri/renderD128` with its sysfs, timeline syncobjs and
+    sync files, virglrenderer `dlopen`ed in proxy mode; Venus runs through
+    it as on Linux (`vkcube`, the dEQP-VK subset, fences ~40–70 µs over
+    native a round trip). Transform feedback in KosmicKrisp (our patch,
+    `gpu/kosmickrisp-transform-feedback.patch`): Zink says GL 3.3 and
+    GLES 3.1 without an override. A render worker's death is a lost
+    device to the guest at once. Step 3 done: 91–95% of native frame rate
+    draw-bound (10,000 draws a frame), 95–100% GPU-bound; a fence's round
+    trip ~40 µs over native, broken down (`MACWL_GPU_TRACE`). Step 4
+    done: zero-copy presenting (the guest WSI's prime path: a GPU copy into
+    a dma-buf that is shared memory the shell draws from; linux-dmabuf in
+    the compositor); Zink presents the same way. A guest GPU client's key →
+    glass was ~1.5–2 ms over native Metal (`gpu/latency.sh`); after the
+    GPU warm-up on keys, keys flushed at once and framebuffer-only
+    drawables, ~1 ms on an idle machine; with implicit fencing (Venus
+    commits at once, the shell's GPU waits for the client's fence, told by
+    macwl-run over a socket) ~0.5 ms (key → GPU done p50; docs/gpu.md);
+    for a full-screen client, ~0.4 ms with its frames drawn by the GPU
+    worker straight into the shell's drawable (~1.1 composited). Step 5
+    under way (2026-11-24): GTK 4 and Firefox on the GPU (item 12).
 12. **Real apps.** In progress. Done: `epoll` (on kqueue; a fork child gets
     its own kqueue watching the same fds), `eventfd` and `timerfd` (kqueue
     based, so epoll can watch them), pseudo-terminals (`/dev/ptmx` with
@@ -335,45 +469,74 @@ from a static Linux binary.
     - fontconfig had no `Sans` (GTK's default), so "Sans" was Hiragino;
     - `flock`, `readahead`, `getpriority` and the `sched_get*` queries.
     Still unimplemented, not in the way yet: `quotactl`, `ioprio_get`,
-    `pidfd_open`, `capget`, `prctl(PR_SET_TIMERSLACK)`. One process
-    ends with "unexpected VM exit: reason 3" when the run is killed (not
-    looked at yet). Its sandbox
+    `pidfd_open`, `capget`, `prctl(PR_SET_TIMERSLACK)`. "Unexpected VM
+    exit: reason 3" (Hypervisor.framework's unknown exit) killed it at
+    startup in most early runs on 2026-11-24, at ordinary instructions in
+    libxul right after a page fault there; running the vCPU again carries
+    on, so macwl-run does (docs/gpu.md, "Real apps"; the cause is still
+    unknown). Its sandbox
     needs seccomp-bpf (the dispatcher can enforce filters itself, SIGSYS
     included); namespaces and `chroot` it can do without.
     Diagnostics added for it: `MACWL_FAULTS=1` (each fault that becomes a
     signal: pc, address, and the files and offsets of the frame-pointer
     chain), `/proc/self/maps` names mapped files, and a thread that gets no
     vCPU says so.
+    **On the GPU** (2026-11-24, docs/gpu.md "Real apps"): GTK 4's widget
+    factory draws with GSK's GL renderer (`GSK_RENDERER=gl`, and by
+    default: EGL, Zink on Venus) and its Vulkan renderer
+    (`GSK_RENDERER=vulkan`), and Firefox 160 with WebRender on the GPU
+    (`gfx.webrender.software=false`, hardware WebRender forced by pref;
+    `about:support`: Compositing
+    WebRender, GPU zink on Venus, WebGL 1 and 2 on it), in macwl-shell.
+    The runtime needed: Zink picked for Mesa's loader when the GPU is on
+    (`MESA_LOADER_DRIVER_OVERRIDE=zink`: Mesa took the virgl driver for a
+    virtio-gpu node, which found no virgl context and fell back to llvmpipe
+    without a word), `mincore` (libglvnd and Mesa tell a `wl_display` from
+    other displays with it), and the GPU on `/sys/bus/pci/devices` (libpci,
+    Firefox's GPU probe). `gpu/run.sh` gives guests nixpkgs Mesa's EGL
+    vendor file and GBM backends; unwrapped Firefox needs libglvnd, libgbm
+    and pciutils on `LD_LIBRARY_PATH` (as nixpkgs' wrapper sets).
+    Tests `gtk4_draws_with_gl_and_vulkan`,
+    `firefoxs_gpu_probe_finds_zink_on_venus`. Its `about:support` hung on
+    audio: an eventfd written twice woke an edge-triggered epoll once
+    (mio's waker, in Firefox's audio IPC server); fixed, each write is an
+    edge. **GBM dma-bufs** (2026-11-24): Firefox's WebGL frames are
+    dma-bufs it allocates with GBM, and every allocation failed. Now
+    linear ones allocate, export and import, between processes too (test
+    `gbm_dma_bufs_between_processes`, `gpu/gbmshare.c`): virglrenderer
+    offers `VK_EXT_queue_family_foreign` (Zink's condition for dma-bufs),
+    takes dma-buf images as host allocations, and imports shm blobs (this
+    context's or another's) as host memory; KosmicKrisp renders to linear
+    images (our patch); the node keeps PRIME handles on an fd without a
+    context (a GBM device's); the compositor offers the implicit modifier
+    alone, so Firefox asks GBM for linear buffers (with LINEAR offered,
+    Zink ignored it and made a buffer it couldn't export). Non-linear
+    GBM buffers still can't be exported (Zink wants DRM format modifiers,
+    which would change the guest WSI's presenting path).
 13. **Mach-O passthrough.** Let Linux programs run native Mac binaries, as
     WSL runs Windows ones, so a shell in foot can run macOS tools (`open`,
     `pbcopy`, `git`, Xcode's) next to Linux ones. **Works** (tested
-    below; on in `scripts/session.sh`, opt-in in `macwl-run`).
+    below; on in `scripts/session.sh`, opt-in in `macwl-run`). Since
+    2026-11-02 (`docs/processes.md` step 6) a Mac program runs as a Mac
+    process of its own, the Linux process standing in for it; the host
+    never execs. (Until step 8, 2026-11-10, 1:1 mode instead replaced the
+    process with the Mac program, `posix_spawn` with
+    `POSIX_SPAWN_SETEXEC` once its VM was gone; that path went with 1:1.)
     - Done in code: `execve` reads a file's first 256 bytes; a Mach-O
       (thin 64-bit, or universal with < 20 architectures, which tells it
-      from a Java class file) becomes `Action::ExecHost`, as does a `#!`
-      script whose interpreter is one. `linux_abi::syscall::exec_host`
-      replaces the process with it for real: `posix_spawn` with
-      `POSIX_SPAWN_SETEXEC` (same pid, so the parent's `wait`, the
-      terminal and job control carry on), `CLOEXEC_DEFAULT` plus `adddup2`
-      putting each inherited guest fd at its guest number (by way of fds
-      above all of them, so no move clobbers a later source),
-      `addchdir_np` to the guest cwd, the guest's ignored signals kept
-      ignored and the rest defaulted, the guest's mask as its mask. The
-      environment is the guest's but with the Mac's `PATH` and `SHELL`
-      (those macwl-run started with), so Mac `git` finds Mac `less` and
-      `vim`. A parent's `setpgid` on a child that has gone Mac gets EACCES
-      (Linux's answer for an exec'd child). Off by default;
-      `--mac-programs` / `MACWL_MAC_PROGRAMS=1` turn it on.
-    - **The VM goes first:** before `SETEXEC` (see `execute` in
-      `crates/runtime/src/lib.rs`) the exec'ing thread stops the others,
-      each vCPU is destroyed on its own thread, then guest memory is
-      unmapped, the VM destroyed, the memory, fork memory entries and spare
-      child dropped; the exec is refused if `hv_vm_destroy` fails, so the
-      Mac program starts from a clean process with nothing of the guest
-      left in it. With
-      `SETEXEC`, close-on-exec fds are closed *before* the file actions
-      run, so `dup2` from one fails with EBADF, and every host fd is
-      close-on-exec: the flag is cleared on the fds passed on.
+      from a Java class file) becomes `Action::MacStandIn`, as does a `#!`
+      script whose interpreter is one. An agent spawns it
+      (`posix_spawn`, never `SETEXEC`: `mac::spawn` checks) with
+      `CLOEXEC_DEFAULT` plus `adddup2` putting each inherited guest fd at
+      its guest number, `addchdir_np` to the guest cwd, the guest's
+      ignored signals kept ignored and the rest defaulted, the guest's
+      mask as its mask; the stand-in keeps the pid, so the parent's
+      `wait`, the terminal and job control carry on. The environment is
+      the guest's but with the Mac's `PATH` and `SHELL` (those macwl-run
+      started with), so Mac `git` finds Mac `less` and `vim`. A parent's
+      `setpgid` on a child that has gone Mac gets EACCES (Linux's answer
+      for an exec'd child). Off by default; `--mac-programs` /
+      `MACWL_MAC_PROGRAMS=1` turn it on.
     - `#!/usr/bin/env NAME` (and `/bin/env`) with a plain NAME looks NAME
       up on the guest's `PATH` itself, as Linux `env` would, so portable
       scripts run on Linux when a Linux NAME exists, falling back to `env`
@@ -409,11 +572,17 @@ from a static Linux binary.
       after the Linux directories.
     - Limits: Mac programs can't start Linux ones (macOS's `execve` has no
       hook for ELF files); under `--root` they see the Mac's file system,
-      not the guest's, and path arguments aren't translated. A Mac binary
-      that fails to exec can't return the error to the caller (the VM is
-      torn down first), so `execve`/`posix_spawn` "succeed" and the process
-      exits 127 (Linux bash would say 126). Still off by default in
-      `macwl-run` itself.
+      not the guest's, and path arguments aren't translated. (A Mac
+      binary that fails to start makes `execve` fail with its errno: bash
+      says 126. In 1:1 the process exited 127 instead.) Still off by
+      default in `macwl-run` itself.
+    - **Tested in one VM** (2026-11-02, scripted: tests
+      `one_vm_mac_programs`, `one_vm_spawns_mac_programs`,
+      `one_vm_mac_programs_on_a_terminal`, `session_runs_mac_programs`,
+      `stand_ins_in_the_hosts_listing`): everything in the two lists above
+      but `brew` and Xcode's tools (not repeated), with the stand-in in
+      `/proc`, `ps` and `macwl-run --ps`, and a Mac binary that can't run
+      now failing `execve` with ENOEXEC.
 
 14. **The long tail: a real kernel for what's missing?** System calls the
     runtime doesn't implement could go to the real Linux kernel, run as a
@@ -423,18 +592,13 @@ from a static Linux binary.
     which the runtime owns, so the kernel would need them mirrored.
     Subsystems that stand alone (a filesystem driver, a network stack)
     fit best. An idea, not started (2026-10-26).
-15. **Per-process `/proc`.** `ps`, `top`, `htop`, `pgrep`, `kill -l` by name
-    and the like list `/proc` and read `/proc/<pid>/{stat,status,cmdline,
-    comm,environ}`, plus the system-wide `/proc/stat` (CPU time) for
-    percentages. Today only the process's own `/proc/self` (or its own pid)
-    exists. Guest pids are host pids, so the macOS process list
-    (`proc_listpids`, `proc_pidinfo`, `KERN_PROCARGS2`) can supply them:
-    state, parent, process group, session, tty, CPU times, memory sizes,
-    start time, and argv/environment where macOS allows reading them (only
-    for our own user's processes). Open questions: whether to list only
-    guest processes (macwl-run ones, with their Linux names and argv rather
-    than `macwl-run --fork-child`) or every Mac process too; and keeping
-    `readdir` on `/proc` cheap enough for `top` refreshing every second.
+15. **Per-process `/proc`.** Done (`docs/processes.md` steps 3 and 9f): the
+    host's process table is the source, so `/proc/<pid>` exists for every
+    process of the session, its own host's and (asked along the links)
+    other hosts', with `stat`, `status`, `cmdline`, `comm`, `environ`,
+    `maps`, `fd/`, `task/` and the system-wide `/proc/stat`. procps `ps`,
+    `top`, `pgrep` and `pidof` work; Mac programs show as their stand-ins.
+    `macwl-run --ps` (`--all`: every host) lists them from the Mac side.
 
 ## Compositor and shell: remaining work
 
@@ -464,9 +628,11 @@ Needed whichever way Linux apps end up running.
   hotspot. Off every window, the arrow. `MACWL_CURSOR_SHAPE=0` leaves
   cursor-shape-v1 out, so clients draw their own (to test that path).
   Not yet: animated cursors (a cursor surface's frame callbacks).
-- What's drawn: a window and its popups, as layers the host composites
-  (the window copied in, popups blended over it). Subsurfaces aren't drawn
-  yet (GTK 4's GL renderer, video players use them).
+- What's drawn: a window, its subsurfaces and its popups, as layers the
+  host composites (the window copied in, the rest blended over it).
+  Subsurface trees are composited with Smithay's rules: synchronized ones
+  apply with their parent's commit, stacked above or below it
+  (`crates/compositor/tests/subsurfaces.rs`; Firefox draws into one).
 - Buffers drawn where they are (2026-11-01): the shell maps each client's
   `wl_shm` pool itself, wraps it as an `MTLBuffer`
   (`newBufferWithBytesNoCopy`) and draws from a linear texture over the
@@ -540,6 +706,39 @@ step 4 lands. Real apps (foot, waybar, browsers) arrive with Track B. Until
 then Hayashi on macOS is mainly useful for developing its window-management
 logic on the Mac.
 
+## Target: Steam
+
+Valve's native arm64 Linux Steam client (docs/steam.md). Done (2026-11-25):
+it updates itself from Valve's CDN, starts its web UI (CEF, no sandbox, no
+container) and shows its login window in macwl-shell (and signs in), under rootful
+Xwayland, in a guest root built from the Steam Runtime it ships (with
+nixpkgs' glibc and Mesa, as pressure-vessel brings a newer host's).
+`scripts/steam/setup.sh`, `scripts/steam/run.sh`. The runtime needed
+System V semaphores and shared memory, SCM_CREDENTIALS, `/proc/net/tcp`
+and socket identities (the client checks connections with lsof), read-only
+shared memory mapped through a writable twin, and fixes to epoll (a lost
+edge, closed files) and abstract sockets. The library, store and downloads
+work too, and Xwayland fills the shell at its scale. Valve's FEX (installed by Steam)
+runs x86-64 programs, with hardware TSO (ID register reads, `openat2`
+RESOLVE_IN_ROOT, `execveat`). Games (2026-11-25): Steam's own launch of a
+Windows game runs end to end into Wine: user and mount namespaces (a mount
+table per process; bubblewrap and pressure-vessel build the Steam Linux
+Runtime 4.0 container), FEX (x86-64 Proton, the install-script evaluator,
+the Wine prefix), and Wine's first window on screen through Xwayland
+(docs/steam.md "Starting a Windows game": `mremap`, live private views of
+memfds, WFE not trapping, Linux's POLLHUP, O_PATH and `/proc/self/fd/N/…`
+paths). Balatro runs (OpenGL under llvmpipe); Blue Prince through the
+D3DMetal proxy DLLs ("Target: Windows games"); Deadlock, in the arm64
+Proton, reaches its first menu dialog (DXVK on lavapipe; netlink, CPU
+topology in sysfs, AFP in MMFR1). Long runs needed parked epoll waits'
+dups closed only while no waiter takes events (else wineserver's epoll
+set refused `kevent` for good after some minutes). On the GPU
+(`STEAM_GPU=1`), DXVK runs on Venus and Deadlock's title screen draws
+there, at about 53 frames a second, presenting through DRI3 to Xwayland
+on glamor (3 before Unix stream sockets got Linux's buffers and the run
+queue stopped signalling under its lock; 37 through Mesa's software
+present path). Next: DXVK's start-up timeout, input in headless runs.
+
 ## Target: Windows games (Proton with D3DMetal)
 
 Steam in the session with a **Proton-D3DMetal** compatibility tool: Valve's
@@ -552,10 +751,16 @@ d3dmetal-native (51 of 55 of its tests pass). Step 1 done: a D3D11
 triangle reaches macwl-compositor as `wl_shm` buffers over D3D shared
 textures (shm fds), so no new protocol is needed. Step 2 done: a Linux
 client under macwl-run drives the helper through a command ring in shared
-memory (6.4 µs round trips), and D3D12 heaps over guest memory work. Next,
-proxy DLLs under arm64 Wine. Needs FEX under
-macwl-run for real games, but the graphics side can be built and tested
-with arm64 Wine and Windows-on-ARM test programs first.
+memory (6.4 µs round trips), and D3D12 heaps over guest memory work. Step
+3 done on the Mac host (2026-11-25): x86-64 PE proxy d3d11/dxgi DLLs (Steam
+runs the x86-64 Proton under FEX on arm64, so that's what they load into),
+generated from the IDL, drive D3DMetal 4.0b3 in the helper at 73–90% of
+in-process D3DMetal's frame rate with 10k draws a frame; in Proton under
+FEX in macwl, the same DLLs at 80–90% of that. A DX11 game, Blue Prince
+(Unity), draws its main menu at 60 fps paced, 210–256 unpaced at
+1920×1200, about the Mac build's 4.8 ms of GPU time a frame. Next:
+presenting without GDI (the helper's frames straight to the compositor),
+the DLLs built for ARM64EC in the arm64 Proton, and play past menus.
 
 ## Target: ROS 2 and Gazebo
 
@@ -583,16 +788,15 @@ gets used. Audited against the runtime 2026-10-28; in the order they'd be hit:
 4. **RViz2.** Qt + Ogre, X11 only in practice (`QT_QPA_PLATFORM=xcb`), so
    it needs XWayland on macwl-compositor. With that, Mesa's llvmpipe should
    draw it without any GPU work (threads, executable mappings).
-5. **Futexes shared between processes.** Fast DDS's shared-memory transport
-   (on by default) and iceoryx (Cyclone's) keep process-shared mutexes and
-   condvars in `/dev/shm`. `futex.rs` ignores `FUTEX_PRIVATE_FLAG`, and each
-   process is its own VM, so a wake never crosses processes: key non-private
-   futexes by (shm object, offset) in a table every macwl-run process sees.
-   `set_robust_list` is a no-op (`syscall.rs`), so a node dying holding such
-   a lock hangs the rest; robust lists need walking on exit. Until then,
-   UDPv4 only (item 1).
-6. **vDSO.** DDS and executors call `clock_gettime` constantly; each is a
-   trap today. Throughput, not correctness.
+5. **Futexes shared between processes.** Done (2026-11-03,
+   `docs/processes.md` step 7): Fast DDS's shared-memory transport (on by
+   default) and iceoryx (Cyclone's) keep process-shared mutexes and
+   condvars in `/dev/shm`; in one host, non-private futexes are keyed by
+   (shm object, offset), and robust lists are walked as threads end, so a
+   node dying holding such a lock gives the next EOWNERDEAD. Not tried with
+   Fast DDS itself: nixpkgs' `fastdds` is marked broken (not cached).
+6. **vDSO.** Done (`crates/runtime/src/vdso.rs`): DDS and executors call
+   `clock_gettime` constantly; it no longer leaves the VM.
 7. **Gazebo.** Ogre2 wants OpenGL 3.3+. With item 11's Vulkan driver, GL
    comes from Mesa's Zink on top, which asks a lot of Vulkan (more than a
    swapchain), plus a WSI handing out IOSurface-backed buffers through

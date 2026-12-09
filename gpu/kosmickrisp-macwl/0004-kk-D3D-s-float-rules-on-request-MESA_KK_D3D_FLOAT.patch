@@ -1,0 +1,150 @@
+From b84d7d0c717b811df369f89c0a78b68d1b48ef7f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 27 Nov 2026 22:09:54 -0800
+Subject: [PATCH] kk: D3D's float rules on request (MESA_KK_D3D_FLOAT)
+
+With MESA_KK_D3D_FLOAT=1, shaders are translated to MSL with the float
+rules D3D sets rather than all of what SPIR-V's float controls ask
+(DXVK and vkd3d-proton ask for SignedZeroInfNanPreserve): min and max
+needn't keep the sign of zero, so they lose the compare-and-select that
+does, and the transcendental and rounding functions (sqrt, rsqrt, exp2,
+log2, pow, sin, cos, fma, floor, ...) use Metal's default functions
+rather than its precise:: ones. NaN and infinity are kept as the float
+controls say (comparisons stay math_mode(safe), the rest relaxed).
+
+On Deadlock's main menu (DXVK) this takes the GPU's time per frame from
+~10.7 ms to ~9.6 ms: a full-screen compute dispatch 830 -> 630 us, a
+full-screen one-draw pass 170 -> 50 us.
+
+The setting is part of the pipeline cache UUID.
+---
+ src/kosmickrisp/compiler/msl_private.h      |  1 +
+ src/kosmickrisp/compiler/nir_to_msl.c       | 11 +++++++----
+ src/kosmickrisp/compiler/nir_to_msl.h       |  6 ++++++
+ src/kosmickrisp/vulkan/kk_physical_device.c |  4 ++++
+ src/kosmickrisp/vulkan/kk_physical_device.h |  2 ++
+ src/kosmickrisp/vulkan/kk_shader.c          |  1 +
+ 6 files changed, 21 insertions(+), 4 deletions(-)
+
+diff --git a/src/kosmickrisp/compiler/msl_private.h b/src/kosmickrisp/compiler/msl_private.h
+index 75da653..52e8a65 100644
+--- a/src/kosmickrisp/compiler/msl_private.h
++++ b/src/kosmickrisp/compiler/msl_private.h
+@@ -24,6 +24,7 @@ struct nir_to_msl_ctx {
+    nir_shader *shader;
+    struct _mesa_string_buffer *text;
+    uint64_t disabled_workarounds;
++   bool d3d_float;
+    bool uses_per_draw_data;
+    unsigned short indentlevel;
+    struct io_slot_info inputs_info[NUM_TOTAL_VARYING_SLOTS];
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+index 98ff1e4..284c04c 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -243,8 +243,9 @@ alu_funclike_precise(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr,
+                      const char *name)
+ {
+    /* Metal's precise:: functions are fp32 only */
+-   if (instr->def.bit_size == 32 && (nir_alu_instr_is_inf_preserve(instr) ||
+-                                     nir_alu_instr_is_nan_preserve(instr)))
++   if (!ctx->d3d_float && instr->def.bit_size == 32 &&
++       (nir_alu_instr_is_inf_preserve(instr) ||
++        nir_alu_instr_is_nan_preserve(instr)))
+       P(ctx, "precise::");
+ 
+    alu_funclike(ctx, instr, name);
+@@ -513,7 +514,7 @@ alu_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr)
+        * value to int which then won't be able to demote for 16-bit values...
+        */
+       const bool is_min = instr->op == nir_op_fmin;
+-      if (nir_alu_instr_is_signed_zero_preserve(instr)) {
++      if (!ctx->d3d_float && nir_alu_instr_is_signed_zero_preserve(instr)) {
+          const char *ftype = msl_type_for_def(ctx->types, &instr->def);
+          const char *utype = msl_uint_type(instr->def.bit_size, 1);
+          alu_fcmp_to_msl(ctx, instr, "==");
+@@ -2062,7 +2063,8 @@ alu_fp_math_mode_pragma(struct nir_to_msl_ctx *ctx, const nir_alu_instr *alu)
+    /* KK_WORKAROUND_14 Since comparison operations must always preserve NANs,
+     * this is always applied */
+    if (!(ctx->disabled_workarounds & BITFIELD64_BIT(14))) {
+-      bool is_min_max_sz = (alu->op == nir_op_fmin || alu->op == nir_op_fmax) &&
++      bool is_min_max_sz = !ctx->d3d_float &&
++                           (alu->op == nir_op_fmin || alu->op == nir_op_fmax) &&
+                            (fp_math_ctrl & nir_fp_preserve_signed_zero);
+       if (is_min_max_sz || nir_alu_instr_is_comparison(alu))
+          return "safe";
+@@ -2502,6 +2504,7 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
+       .shader = shader,
+       .text = _mesa_string_buffer_create(options->mem_ctx, 1024),
+       .disabled_workarounds = options->disabled_workarounds,
++      .d3d_float = options->d3d_float,
+    };
+    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+    msl_gather_info(&ctx, options);
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.h b/src/kosmickrisp/compiler/nir_to_msl.h
+index 40e11ba..7f9946c 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.h
++++ b/src/kosmickrisp/compiler/nir_to_msl.h
+@@ -18,6 +18,12 @@ struct nir_to_msl_options {
+    void *mem_ctx;
+    uint64_t disabled_workarounds;
+ 
++   /* Floats as D3D defines them, whatever the shader's float controls ask:
++    * min and max needn't keep the sign of zero, and transcendentals may use
++    * Metal's fast functions rather than its precise:: ones. NaN and infinity
++    * stay as the float controls say. */
++   bool d3d_float;
++
+    /* Required to correctly declare fragment outputs. Shader may contain
+     * shrinked writes which can lead to writting less components than the ones
+     * the render target has. This leads to an incorrect calculation of the
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 9813ccb..d0cc2e5 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -982,6 +982,9 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
+ 
+    _mesa_blake3_update(&blake3_ctx, instance->driver_build_sha,
+                        sizeof(instance->driver_build_sha));
++   /* Shaders translated with D3D's float rules are other binaries. */
++   _mesa_blake3_update(&blake3_ctx, &pdev->settings.d3d_float,
++                       sizeof(pdev->settings.d3d_float));
+ 
+    unsigned char blake3[BLAKE3_KEY_LEN];
+    _mesa_blake3_final(&blake3_ctx, blake3);
+@@ -1102,6 +1105,7 @@ kk_parse_environment_options(struct kk_physical_device *pdev)
+ 
+    settings->gpu_capture_enabled =
+       debug_get_bool_option("MESA_KK_GPU_CAPTURE", false);
++   settings->d3d_float = debug_get_bool_option("MESA_KK_D3D_FLOAT", false);
+ 
+    if (settings->gpu_capture_enabled) {
+       settings->gpu_capture_dir =
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.h b/src/kosmickrisp/vulkan/kk_physical_device.h
+index 1c05ffc..6be7372 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.h
++++ b/src/kosmickrisp/vulkan/kk_physical_device.h
+@@ -56,6 +56,8 @@ struct kk_env_settings {
+    bool gpu_capture_immediately;
+    const char *gpu_capture_dir;
+    uint64_t disabled_workarounds;
++   /* MESA_KK_D3D_FLOAT: nir_to_msl_options::d3d_float */
++   bool d3d_float;
+ };
+ 
+ struct kk_physical_device {
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index e31f432..f097bec 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -1063,6 +1063,7 @@ kk_compile_msl(struct kk_physical_device *pdev, nir_shader *nir,
+    struct nir_to_msl_options translate_options = {
+       .mem_ctx = NULL,
+       .disabled_workarounds = pdev->settings.disabled_workarounds,
++      .d3d_float = pdev->settings.d3d_float,
+    };
+ 
+    if (!apply_wa19)
+-- 
+2.55.0
+

@@ -338,8 +338,25 @@ signal) must reach workers too, so workers get a table of their own.
    from 3% hung to 0 in 960 runs, at 18 and 2 CPUs.
    `manythreads` gained 200 threads on a condition variable and a 200-pipe
    ring; it and `threads` pass at 18, 2 and 1 CPUs, also run 8 at a time.
+   A first piece of step 5 (2026-11-27): **woken tasks first**. A task
+   back from a wait (a parked call ready, a worker's call done) goes ahead
+   of the preempted ones in the run queue, and takes the CPU of a task
+   that has run 1 ms (`WAKE_SLICE`; the ticker comes every 1 ms while one
+   waits), not 10 ms. The FIFO queue put a woken thread behind every busy
+   thread's slice: `wakebench` with 24 spinning threads on 18 CPUs took
+   20 ms a futex round trip and 25 ms a pipe one; now 11 µs and 56 µs
+   (p50). Linux's EEVDF gives a waking thread the same edge (its lag).
 5. **The scheduler proper**: classes, EEVDF, wakeup preemption, RT
    throttling, affinity; the priority system calls; host QoS by priority.
+   Built on the host's run queue once processes share one VM
+   (`docs/processes.md`, step 3), and **hierarchical** (decided there,
+   2026-11-02): the fair class is EEVDF over weighted group entities,
+   Linux session (autogroup) then process then thread, as Linux nests
+   `sched_entity`s for group scheduling, so that a busy process or terminal
+   gets its share and not one per thread. Real-time and idle tasks stay
+   flat. The tests below then also check shares between processes (two
+   processes, one with 8 spinning threads and one with 1: ~1:1, not 8:1)
+   and between sessions.
 6. **Firefox**, and whatever it hits next.
 
 ## Tests

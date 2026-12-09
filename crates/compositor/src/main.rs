@@ -1,6 +1,11 @@
 //! Headless host: runs the compositor and dumps the first few frames of the
-//! screen as PPMs (and the latest one as `frame-last.ppm`): the window, and
-//! its popups over it.
+//! screen as PPMs: the window, and its popups over it. The latest frame,
+//! as `frame-last.ppm`, is written when asked for: when a file
+//! `frame-last.want` appears (which the dump takes away), or every
+//! `MACWL_DUMP_EVERY_MS` milliseconds. A full-screen frame is ~7 MB: one
+//! written twice a second through a game's run was ~50 GB an hour of the
+//! SSD's writes (and written at every commit, it held a game to ~45 frames
+//! a second).
 //!
 //! `MACWL_TYPE="text"` types `text` into the focused window a second after
 //! the first frame, through the same input path the shell uses (a test aid:
@@ -30,7 +35,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         macwl_compositor::Options { input: Some(key_events), clipboard: Some(clipboard_events), ..Default::default() };
     let screen = options.screen;
     macwl_compositor::run_with(
-        Box::new(Screen { keys, text: std::env::var("MACWL_TYPE").ok(), n: 0, screen, surfaces: HashMap::new(), layers: Vec::new() }),
+        Box::new(Screen {
+            keys,
+            text: std::env::var("MACWL_TYPE").ok(),
+            n: 0,
+            screen,
+            surfaces: HashMap::new(),
+            layers: Vec::new(),
+            last_dump: None,
+        }),
         options,
     )
 }
@@ -46,6 +59,23 @@ struct Screen {
     /// they're opaque.
     surfaces: HashMap<u32, (Vec<u8>, i32, i32, bool)>,
     layers: Vec<Layer>,
+    /// When `frame-last.ppm` was last written.
+    last_dump: Option<std::time::Instant>,
+}
+
+/// How often `frame-last.ppm` is written unasked (MACWL_DUMP_EVERY_MS), if
+/// at all.
+fn dump_every() -> Option<std::time::Duration> {
+    static EVERY: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let ms: u64 = std::env::var("MACWL_DUMP_EVERY_MS").ok()?.parse().ok()?;
+        (ms > 0).then(|| std::time::Duration::from_millis(ms))
+    })
+}
+
+/// Whether `frame-last.ppm` was asked for (`frame-last.want`, taken away).
+fn dump_wanted() -> bool {
+    std::fs::remove_file("frame-last.want").is_ok()
 }
 
 impl macwl_compositor::Host for Screen {
@@ -96,22 +126,35 @@ impl Screen {
         if self.layers.is_empty() {
             return;
         }
+        // The first frames, then the latest when asked for.
+        let due = dump_every().is_some_and(|every| self.last_dump.is_none_or(|t| t.elapsed() >= every));
+        if self.n >= 3 && !due && !dump_wanted() {
+            self.n += 1;
+            self.start_typing();
+            return;
+        }
+        self.last_dump = Some(std::time::Instant::now());
         let (sw, sh) = (self.screen.0 as usize, self.screen.1 as usize);
         let mut out = vec![0u8; sw * sh * 3];
         for layer in &self.layers {
             let Some((pixels, w, h, opaque)) = self.surfaces.get(&layer.id) else { continue };
-            for y in 0..*h {
+            // The layer's part of the buffer, stretched to its size on
+            // screen (a viewport), nearest pixel.
+            let (bx, by, bw, bh) = layer.src;
+            for y in 0..layer.h {
                 let sy = layer.y + y;
-                if !(0..sh as i32).contains(&sy) {
+                let ty = by + y * bh / layer.h.max(1);
+                if !(0..sh as i32).contains(&sy) || !(0..*h).contains(&ty) {
                     continue;
                 }
-                for x in 0..*w {
+                for x in 0..layer.w {
                     let sx = layer.x + x;
-                    if !(0..sw as i32).contains(&sx) {
+                    let tx = bx + x * bw / layer.w.max(1);
+                    if !(0..sw as i32).contains(&sx) || !(0..*w).contains(&tx) {
                         continue;
                     }
                     // wl_shm formats are little-endian: bytes are B, G, R, A.
-                    let p = &pixels[(y * w + x) as usize * 4..][..4];
+                    let p = &pixels[(ty * w + tx) as usize * 4..][..4];
                     let a = if *opaque { 255 } else { p[3] as u32 };
                     let o = &mut out[(sy as usize * sw + sx as usize) * 3..][..3];
                     for (dst, src) in o.iter_mut().zip([p[2], p[1], p[0]]) {
@@ -122,8 +165,9 @@ impl Screen {
         }
         if self.n < 3 {
             dump_ppm(&format!("frame-{}.ppm", self.n), &out, sw, sh);
+        } else {
+            dump_ppm("frame-last.ppm", &out, sw, sh);
         }
-        dump_ppm("frame-last.ppm", &out, sw, sh);
         self.n += 1;
         self.start_typing();
     }
@@ -262,7 +306,8 @@ fn move_pointer(keys: &macwl_compositor::InputSender, at: &mut Option<(f64, f64)
     for i in 1..=STEPS {
         let t = i as f64 / STEPS as f64;
         let (x, y) = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
-        let _ = keys.send(InputEvent::PointerMotion { x, y, time_ms: START.elapsed().as_millis() as u32 });
+        let (dx, dy) = ((to.0 - from.0) / STEPS as f64, (to.1 - from.1) / STEPS as f64);
+        let _ = keys.send(InputEvent::PointerMotion { x, y, dx, dy, time_ms: START.elapsed().as_millis() as u32 });
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     info!("pointer at {to:?}");

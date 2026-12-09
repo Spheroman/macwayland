@@ -1,0 +1,142 @@
+From 89014a13d559125623287da0070412cb39f12a79 Mon Sep 17 00:00:00 2001
+From: Nilton Perim Neto <niltonperimneto@gmail.com>
+Date: Fri, 20 Nov 2026 02:12:39 -0300
+Subject: [PATCH 4/8] kk/compiler: call vertex input prolog functions
+
+Emit load_vi_prolog_kk as a call to kk_vi_<slot>(). The functions are
+declared extern, to be linked into the render pipeline, unless the
+caller passes their definitions to place in the shader source.
+
+Signed-off-by: Nilton Perim Neto <niltonperimneto@gmail.com>
+Generated-by: LLM
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kosmickrisp/compiler/msl_type_inference.c |  6 +++
+ src/kosmickrisp/compiler/nir_to_msl.c         | 52 +++++++++++++++++++
+ src/kosmickrisp/compiler/nir_to_msl.h         |  9 ++++
+ 3 files changed, 67 insertions(+)
+
+diff --git a/src/kosmickrisp/compiler/msl_type_inference.c b/src/kosmickrisp/compiler/msl_type_inference.c
+index 12e46d5..ef54be2 100644
+--- a/src/kosmickrisp/compiler/msl_type_inference.c
++++ b/src/kosmickrisp/compiler/msl_type_inference.c
+@@ -381,6 +381,12 @@ infer_types_from_intrinsic(struct hash_table *types, nir_intrinsic_instr *instr)
+    case nir_intrinsic_load_buffer_ptr_kk:
+       set_type(types, &instr->def, TYPE_UINT);
+       break;
++   case nir_intrinsic_load_vi_prolog_kk:
++      set_type(types, &instr->def,
++               ti_type_from_nir(nir_intrinsic_dest_type(instr)));
++      for (unsigned i = 0; i < 4; i++)
++         set_type(types, &instr->src[i], TYPE_UINT);
++      break;
+    // The defs of these instructions don't participate in type inference
+    // but their sources are pointers (i.e. uints).
+    case nir_intrinsic_load_texture_handle_kk:
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.c b/src/kosmickrisp/compiler/nir_to_msl.c
+index 284c04c..d16bae3 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.c
++++ b/src/kosmickrisp/compiler/nir_to_msl.c
+@@ -1093,6 +1093,44 @@ global_access_qualifier(struct nir_to_msl_ctx *ctx,
+    return access & ACCESS_COHERENT ? "coherent device" : "device";
+ }
+ 
++const char *
++msl_vi_prolog_type(nir_alu_type type)
++{
++   switch (nir_alu_type_get_base_type(type)) {
++   case nir_type_int:
++      return "int4";
++   case nir_type_uint:
++      return "uint4";
++   default:
++      return "float4";
++   }
++}
++
++/* Declare the vertex input prolog functions this shader calls. Their
++ * definitions are linked into the render pipeline. */
++static void
++emit_vi_prolog_decls(struct nir_to_msl_ctx *ctx, nir_function_impl *impl)
++{
++   uint64_t declared = 0;
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         if (intr->intrinsic != nir_intrinsic_load_vi_prolog_kk)
++            continue;
++         unsigned slot = nir_intrinsic_base(intr);
++         if (declared & BITFIELD64_BIT(slot))
++            continue;
++         declared |= BITFIELD64_BIT(slot);
++         P(ctx,
++           "[[visible]] extern %s " MSL_VI_PROLOG_NAME
++           "(ulong, uint, uint, uint);\n",
++           msl_vi_prolog_type(nir_intrinsic_dest_type(intr)), slot);
++      }
++   }
++}
++
+ static void
+ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+ {
+@@ -1110,6 +1148,15 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
+       P_IND(ctx, "t%d = ", instr->def.index);
+    }
+    switch (instr->intrinsic) {
++   case nir_intrinsic_load_vi_prolog_kk:
++      P(ctx, MSL_VI_PROLOG_NAME "(", nir_intrinsic_base(instr));
++      for (unsigned i = 0; i < 4; i++) {
++         if (i)
++            P(ctx, ", ");
++         src_to_msl(ctx, &instr->src[i]);
++      }
++      P(ctx, ");\n");
++      break;
+    case nir_intrinsic_decl_reg: {
+       const char *reg_type = msl_uint_type(nir_intrinsic_bit_size(instr),
+                                            nir_intrinsic_num_components(instr));
+@@ -2515,6 +2562,11 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
+       P(&ctx, "#include <metal_compute>\n");
+    P(&ctx, "#include <metal_stdlib>\n");
+    P(&ctx, "using namespace metal;\n");
++   if (options->vi_prolog) {
++      P(&ctx, "%s", options->vi_prolog);
++   } else {
++      emit_vi_prolog_decls(&ctx, impl);
++   }
+ 
+    msl_emit_constant_data(&ctx, shader);
+ 
+diff --git a/src/kosmickrisp/compiler/nir_to_msl.h b/src/kosmickrisp/compiler/nir_to_msl.h
+index 7f9946c..fcb8f3b 100644
+--- a/src/kosmickrisp/compiler/nir_to_msl.h
++++ b/src/kosmickrisp/compiler/nir_to_msl.h
+@@ -10,6 +10,11 @@
+ 
+ #define MSL_MAX_SAMPLERS 4096
+ 
++/* Vertex input prolog functions, one per attribute slot, called by vertex
++ * shaders lowered with load_vi_prolog_kk. */
++#define MSL_VI_PROLOG_NAME "kk_vi_%u"
++const char *msl_vi_prolog_type(nir_alu_type type);
++
+ enum pipe_format;
+ struct vk_input_attachment_location_state;
+ struct vk_color_attachment_location_state;
+@@ -29,6 +34,10 @@ struct nir_to_msl_options {
+     * the render target has. This leads to an incorrect calculation of the
+     * component count for the render target formats. */
+    uint8_t rts_component_count[MAX_DRAW_BUFFERS];
++
++   /* Definitions of the vertex input prolog functions. When NULL, they are
++    * declared extern and linked into the pipeline. */
++   const char *vi_prolog;
+ };
+ 
+ /* Assumes nir_shader_gather_info has been called beforehand. */
+-- 
+2.55.0
+

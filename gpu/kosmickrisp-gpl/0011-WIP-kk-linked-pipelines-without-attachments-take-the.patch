@@ -1,0 +1,65 @@
+From d9f420e03f4b6f66efb1cc453d02ddaeec675938 Mon Sep 17 00:00:00 2001
+From: Jack Wen <noreply@example.invalid>
+Date: Sun, 29 Nov 2026 00:43:57 -0800
+Subject: [PATCH] WIP kk: linked pipelines without attachments take their
+ sample count from the dynamic state; debug logs (KK_GPL_DEBUG)
+
+---
+ src/kosmickrisp/vulkan/kk_cmd_buffer.c | 5 +++++
+ src/kosmickrisp/vulkan/kk_cmd_draw.c   | 3 +++
+ src/kosmickrisp/vulkan/kk_gpl.c        | 9 +++++++++
+ 3 files changed, 17 insertions(+)
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 9ba8a71..3132e42 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -303,6 +303,11 @@ cs_get_render(struct kk_cmd_buffer *cmd)
+ 
+    if (gfx->need_to_start_render_pass) {
+       gfx->render.samples = gfx->pipeline_sample_count;
++      /* A pipeline linked from libraries has its sample count in the
++       * dynamic state (its vertex shader doesn't know it) */
++      if (!gfx->render.samples)
++         gfx->render.samples =
++            MAX2(cmd->vk.dynamic_graphics_state.ms.rasterization_samples, 1);
+       mtl_render_pass_descriptor_set_default_raster_sample_count(
+          cmd->state.gfx.render_pass_descriptor, gfx->render.samples);
+       gfx->need_to_start_render_pass = false;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 6356440..55b04ff 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -269,6 +269,9 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+    render->layer_count = pRenderingInfo->layerCount;
+    render->samples = 0;
+    render->color_att_count = pRenderingInfo->colorAttachmentCount;
++   if (getenv("KK_GPL_DEBUG"))
++      fprintf(stderr, "kk-gpl begin rendering: %u attachments\n",
++              render->color_att_count);
+ 
+    const uint32_t layer_count = render->view_mask
+                                    ? util_last_bit(render->view_mask)
+diff --git a/src/kosmickrisp/vulkan/kk_gpl.c b/src/kosmickrisp/vulkan/kk_gpl.c
+index efa7f28..662d8a8 100644
+--- a/src/kosmickrisp/vulkan/kk_gpl.c
++++ b/src/kosmickrisp/vulkan/kk_gpl.c
+@@ -212,6 +212,15 @@ key_init(struct kk_gpl_key *key, struct kk_cmd_buffer *cmd,
+    if (dyn->cb.logic_op_enable)
+       warn_once(&warned_logic_op, "a logic op");
+ 
++   if (getenv("KK_GPL_DEBUG")) {
++      fprintf(stderr, "kk-gpl key: %u attachments, level %d:",
++              render->color_att_count, cmd->vk.level);
++      for (uint32_t i = 0; i < render->color_att_count; i++)
++         fprintf(stderr, " %u->%u", render->color_att[i].vk_format,
++                 dyn->cal.color_map[i]);
++      fprintf(stderr, "\n");
++   }
++
+    for (uint32_t i = 0; i < render->color_att_count; i++) {
+       uint8_t location = dyn->cal.color_map[i];
+       VkFormat format = render->color_att[i].vk_format;
+-- 
+2.55.0
+

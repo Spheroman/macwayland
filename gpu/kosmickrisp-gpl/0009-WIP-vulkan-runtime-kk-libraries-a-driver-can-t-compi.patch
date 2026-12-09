@@ -1,0 +1,251 @@
+From c8fc3ee77676a7b16ce740d9535746c2981aca82 Mon Sep 17 00:00:00 2001
+From: Jack Wen <noreply@example.invalid>
+Date: Sun, 29 Nov 2026 00:38:09 -0800
+Subject: [PATCH] WIP vulkan/runtime, kk: libraries a driver can't compile
+ alone compile when linked
+
+vk_device_shader_ops::library_stage_needs_link: a library holding such a
+stage keeps its precompiled shaders and compiles nothing; a pipeline linked
+from it is compiled whole (as with link time optimization). With the op
+set, every library keeps its precompiled shaders. KosmicKrisp: tessellation,
+geometry shaders and transform feedback.
+---
+ src/kosmickrisp/vulkan/kk_shader.c | 65 +++++++++++++++++-------------
+ src/vulkan/runtime/vk_pipeline.c   | 57 ++++++++++++++++++++++----
+ src/vulkan/runtime/vk_shader.h     | 11 +++++
+ 3 files changed, 98 insertions(+), 35 deletions(-)
+
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index a275fa5..7835c3e 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -2060,6 +2060,25 @@ kk_xfb_passthrough_create(nir_shader *last, nir_shader *tcs,
+    return xfb;
+ }
+ 
++/* What a library can't hold: stages running as compute before the render
++ * pipeline (tessellation, geometry) and transform feedback. The runtime
++ * compiles a library with such a stage only when it's linked, with the
++ * whole pipeline's state (kk_library_stage_needs_link), so a compile with
++ * them is never a library's. */
++static bool
++kk_library_compile_supported(uint32_t shader_count,
++                             const struct vk_shader_compile_info *infos)
++{
++   for (uint32_t i = 0u; i < shader_count; ++i) {
++      if (infos[i].stage != MESA_SHADER_VERTEX &&
++          infos[i].stage != MESA_SHADER_FRAGMENT)
++         return false;
++      if (infos[i].nir->xfb_info != NULL)
++         return false;
++   }
++   return true;
++}
++
+ /* Whether the stages are compiled into a graphics pipeline library, without
+  * the state of the libraries they'll be linked with (kk_gpl.c). The runtime
+  * compiles a library's stages with only the library's state, and a pipeline
+@@ -2074,7 +2093,8 @@ kk_is_library_compile(struct kk_physical_device *pdev, uint32_t shader_count,
+                       const struct vk_shader_compile_info *infos,
+                       const struct vk_graphics_pipeline_state *state)
+ {
+-   if (!pdev->settings.gpl || state == NULL)
++   if (!pdev->settings.gpl || state == NULL ||
++       !kk_library_compile_supported(shader_count, infos))
+       return false;
+ 
+    bool has_vs = false, has_fs = false;
+@@ -2102,22 +2122,6 @@ kk_is_library_compile(struct kk_physical_device *pdev, uint32_t shader_count,
+    return !fo_known || state->ia == NULL;
+ }
+ 
+-/* What a library can't hold yet: stages running as compute before the render
+- * pipeline (tessellation, geometry) and transform feedback. */
+-static bool
+-kk_library_compile_supported(uint32_t shader_count,
+-                             const struct vk_shader_compile_info *infos)
+-{
+-   for (uint32_t i = 0u; i < shader_count; ++i) {
+-      if (infos[i].stage != MESA_SHADER_VERTEX &&
+-          infos[i].stage != MESA_SHADER_FRAGMENT)
+-         return false;
+-      if (infos[i].nir->xfb_info != NULL)
+-         return false;
+-   }
+-   return true;
+-}
+-
+ static VkResult
+ kk_compile_shaders_impl(struct vk_device *device, uint32_t shader_count,
+                         struct vk_shader_compile_info *infos,
+@@ -2379,16 +2383,6 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+               state->rp ? vk_render_pass_state_has_attachment_info(state->rp)
+                         : -1);
+    }
+-   if (library && !kk_library_compile_supported(shader_count, infos)) {
+-      for (uint32_t i = 0; i < shader_count; i++)
+-         ralloc_free(infos[i].nir);
+-      memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
+-      return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
+-                       "kk: no graphics pipeline libraries with "
+-                       "tessellation, geometry shaders or transform "
+-                       "feedback yet");
+-   }
+-
+    kk_compiling_library = library;
+    VkResult result =
+       kk_compile_shaders_impl(device, shader_count, infos, state,
+@@ -2866,7 +2860,24 @@ static const struct vk_shader_ops kk_shader_ops = {
+       kk_shader_get_executable_internal_representations,
+ };
+ 
++static bool
++kk_library_stage_needs_link(struct vk_physical_device *vk_pdev,
++                            const nir_shader *nir)
++{
++   struct kk_physical_device *pdev =
++      container_of(vk_pdev, struct kk_physical_device, vk);
++   if (!pdev->settings.gpl)
++      return false;
++
++   struct vk_shader_compile_info info = {
++      .stage = nir->info.stage,
++      .nir = (nir_shader *)nir,
++   };
++   return !kk_library_compile_supported(1, &info);
++}
++
+ const struct vk_device_shader_ops kk_device_shader_ops = {
++   .library_stage_needs_link = kk_library_stage_needs_link,
+    .get_nir_options = kk_get_nir_options,
+    .get_spirv_options = kk_get_spirv_options,
+    .preprocess_nir = kk_preprocess_nir,
+diff --git a/src/vulkan/runtime/vk_pipeline.c b/src/vulkan/runtime/vk_pipeline.c
+index d134e22..f0aeda2 100644
+--- a/src/vulkan/runtime/vk_pipeline.c
++++ b/src/vulkan/runtime/vk_pipeline.c
+@@ -1129,6 +1129,10 @@ struct vk_graphics_pipeline {
+ 
+    uint32_t stage_count;
+    struct vk_pipeline_stage stages[MESA_VK_MAX_GRAPHICS_PIPELINE_STAGES];
++
++   /* A library whose stages are compiled only when linked
++    * (vk_device_shader_ops::library_stage_needs_link) */
++   bool deferred;
+ };
+ 
+ static void
+@@ -1308,6 +1312,8 @@ struct vk_graphics_pipeline_compile_info {
+ 
+    bool retain_precomp;
+    bool optimize;
++   /* A library imported (or being made) compiles only when linked */
++   bool deferred;
+ 
+    uint32_t part_count;
+    uint32_t partition[MESA_VK_MAX_GRAPHICS_PIPELINE_STAGES + 1];
+@@ -1338,6 +1344,11 @@ vk_get_graphics_pipeline_compile_info(struct vk_graphics_pipeline_compile_info *
+       (pipeline_flags &
+        VK_PIPELINE_CREATE_2_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT) != 0;
+ 
++   /* A library may be linked with one whose stages compile only then */
++   if ((pipeline_flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) &&
++       device->shader_ops->library_stage_needs_link != NULL)
++      info->retain_precomp = true;
++
+    const VkPipelineBinaryInfoKHR *bin_info =
+       vk_find_struct_const(pCreateInfo->pNext,
+                            PIPELINE_BINARY_INFO_KHR);
+@@ -1357,6 +1368,9 @@ vk_get_graphics_pipeline_compile_info(struct vk_graphics_pipeline_compile_info *
+ 
+          vk_graphics_pipeline_state_merge(info->state, &lib_gfx_pipeline->lib.state);
+ 
++         if (lib_gfx_pipeline->deferred)
++            info->deferred = true;
++
+          info->set_layout_count = MAX2(info->set_layout_count,
+                                         lib_gfx_pipeline->set_layout_count);
+          for (uint32_t i = 0; i < lib_gfx_pipeline->set_layout_count; i++) {
+@@ -1507,7 +1521,7 @@ vk_get_graphics_pipeline_compile_info(struct vk_graphics_pipeline_compile_info *
+     */
+    info->optimize =
+       !device->disable_lto &&
+-      (libs_info == NULL ||
++      (libs_info == NULL || info->deferred ||
+        (pipeline_flags & VK_PIPELINE_CREATE_2_LINK_TIME_OPTIMIZATION_BIT_EXT));
+ 
+    /* Partition the shaders. Whenever pipelines are used,
+@@ -2146,14 +2160,41 @@ vk_create_graphics_pipeline(struct vk_device *device,
+          stage_feedbacks[stage].duration += stage_end - stage_start;
+       }
+ 
+-      result = vk_graphics_pipeline_compile_shaders(device, cache,
+-                                                    pipeline_flags,
+-                                                    pipeline_layout,
+-                                                    &compile_info,
+-                                                    stage_feedbacks);
+-      if (result != VK_SUCCESS)
+-         goto fail_stages;
++      /* A library with a stage the driver can't compile on its own
++       * compiles when linked */
++      if (is_library && !compile_info.deferred &&
++          device->shader_ops->library_stage_needs_link != NULL) {
++         const struct vk_device_shader_ops *ops = device->shader_ops;
++         for (uint32_t i = 0; i < compile_info.stage_count; i++) {
++            struct vk_pipeline_stage *stage = &compile_info.stages[i];
++            if (stage->imported || stage->precomp == NULL)
++               continue;
++
++            nir_shader *nir = vk_pipeline_precomp_shader_get_nir(
++               stage->precomp,
++               ops->get_nir_options(device->physical, stage->stage,
++                                    &stage->precomp->rs));
++            if (nir == NULL) {
++               result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++               goto fail_stages;
++            }
++            if (ops->library_stage_needs_link(device->physical, nir))
++               compile_info.deferred = true;
++            ralloc_free(nir);
++         }
++      }
++
++      if (!(is_library && compile_info.deferred)) {
++         result = vk_graphics_pipeline_compile_shaders(device, cache,
++                                                       pipeline_flags,
++                                                       pipeline_layout,
++                                                       &compile_info,
++                                                       stage_feedbacks);
++         if (result != VK_SUCCESS)
++            goto fail_stages;
++      }
+    }
++   pipeline->deferred = is_library && compile_info.deferred;
+ 
+    /* Keep a reference on the set layouts */
+    pipeline->set_layout_count = compile_info.set_layout_count;
+diff --git a/src/vulkan/runtime/vk_shader.h b/src/vulkan/runtime/vk_shader.h
+index bdf5768..72cb5d4 100644
+--- a/src/vulkan/runtime/vk_shader.h
++++ b/src/vulkan/runtime/vk_shader.h
+@@ -336,6 +336,17 @@ struct vk_device_shader_ops {
+                                   struct vk_shader **vk_shaders,
+                                   const void *replay_data);
+ 
++   /** Whether a stage of a graphics pipeline library can't be compiled
++    * without the other libraries' state (optional)
++    *
++    * A library holding such a stage compiles nothing: it keeps its
++    * precompiled shaders, and a pipeline linked from it is compiled whole, as
++    * with VK_PIPELINE_CREATE_2_LINK_TIME_OPTIMIZATION_BIT_EXT. With this set,
++    * every library keeps its precompiled shaders.
++    */
++   bool (*library_stage_needs_link)(struct vk_physical_device *device,
++                                    const nir_shader *nir);
++
+    /** Bind a set of shaders
+     *
+     * This is roughly equivalent to vkCmdBindShadersEXT()
+-- 
+2.55.0
+

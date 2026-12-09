@@ -168,6 +168,7 @@ fn load_at(
                 let page_end = seg_end.checked_next_multiple_of(PAGE_SIZE).ok_or(LoadError::OutOfRange(vaddr))?;
                 space.map_segment(vaddr & !(PAGE_SIZE - 1), page_end, p).map_err(LoadError::OutOfRange)?;
                 space.poke(vaddr, contents()?).map_err(|f| LoadError::OutOfRange(f.addr))?;
+                space.mark_filled(vaddr, vaddr + filesz);
                 // The rest (.bss) is zero: fresh pages are.
                 // The program headers usually sit inside the first segment.
                 if phdr_addr.is_none() && (offset..offset + filesz).contains(&(phoff as u64)) {
@@ -191,11 +192,13 @@ fn load_at(
 ///      ... then the strings and AT_RANDOM's 16 bytes, up to STACK_TOP
 /// ```
 ///
-/// `interp` is the dynamic linker loaded for `image`, if any (AT_BASE).
+/// `interp` is the dynamic linker loaded for `image`, if any (AT_BASE);
+/// `vdso`, where the vDSO is, if there is one (AT_SYSINFO_EHDR).
 pub fn build_stack(
     space: &mut AddressSpace,
     image: &Image,
     interp: Option<&Image>,
+    vdso: Option<u64>,
     argv: &[&[u8]],
     envp: &[&[u8]],
 ) -> Result<u64, LoadError> {
@@ -206,13 +209,21 @@ pub fn build_stack(
         space.write(top, bytes).map_err(|f| LoadError::OutOfRange(f.addr))?;
         Ok(top)
     };
-    let mut push_str = |space: &mut AddressSpace, s: &[u8]| {
-        let mut owned = s.to_vec();
-        owned.push(0);
-        push(space, &owned)
-    };
-    let argv_ptrs = argv.iter().map(|s| push_str(space, s)).collect::<Result<Vec<_>, _>>()?;
-    let envp_ptrs = envp.iter().map(|s| push_str(space, s)).collect::<Result<Vec<_>, _>>()?;
+    // The strings as one block, as Linux lays them out: argv's then envp's,
+    // each in order, so argv[0] is lowest and each string follows the one
+    // before. Programs rely on this: Wine's preloader drops argv[0] by
+    // sliding argv[1..] down over it in place (off = argv[1] - argv[0]).
+    let mut block = Vec::new();
+    let mut offsets = Vec::with_capacity(argv.len() + envp.len());
+    for s in argv.iter().chain(envp) {
+        offsets.push(block.len() as u64);
+        block.extend_from_slice(s);
+        block.push(0);
+    }
+    let strings = push(space, &block)?;
+    let mut ptrs = offsets.into_iter().map(|off| strings + off);
+    let argv_ptrs: Vec<u64> = ptrs.by_ref().take(argv.len()).collect();
+    let envp_ptrs: Vec<u64> = ptrs.collect();
     let mut random = [0u8; 16];
     unsafe { libc::arc4random_buf(random.as_mut_ptr().cast(), random.len()) };
     let random_ptr = push(space, &random)?;
@@ -229,13 +240,16 @@ pub fn build_stack(
         (auxv::EUID, unsafe { libc::geteuid() } as u64),
         (auxv::GID, unsafe { libc::getgid() } as u64),
         (auxv::EGID, unsafe { libc::getegid() } as u64),
-        (auxv::HWCAP, auxv::HWCAP_FP | auxv::HWCAP_ASIMD),
+        (auxv::HWCAP, auxv::HWCAP_FP | auxv::HWCAP_ASIMD | auxv::HWCAP_CPUID),
         (auxv::CLKTCK, 100),
         (auxv::SECURE, 0),
         (auxv::RANDOM, random_ptr),
         (auxv::EXECFN, argv_ptrs.first().copied().unwrap_or(0)),
+        (auxv::SYSINFO_EHDR, vdso.unwrap_or(0)),
         (auxv::NULL, 0),
     ];
+    // Without a vDSO, no AT_SYSINFO_EHDR at all, as Linux leaves it out.
+    let auxv: Vec<_> = auxv.into_iter().filter(|&(k, v)| k != auxv::SYSINFO_EHDR || v != 0).collect();
 
     let mut words = vec![argv.len() as u64];
     words.extend(&argv_ptrs);
