@@ -411,11 +411,19 @@ impl macwl_compositor::Host for ShellHost {
 
     /// The client under the pointer changed its cursor.
     fn cursor(&mut self, cursor: Cursor) {
+        CURSOR_HIDDEN.store(cursor == Cursor::Hidden, Ordering::Relaxed);
         DispatchQueue::main().exec_async(move || {
+            hold_cursor(want_held());
             let cursor = ns_cursor(&cursor);
             cursor.set();
             CURSOR.with_borrow_mut(|c| *c = Some(cursor));
         });
+    }
+
+    /// A client locked the pointer (a game looking around) or let it go.
+    fn pointer_lock(&mut self, locked: bool) {
+        POINTER_LOCKED.store(locked, Ordering::Relaxed);
+        DispatchQueue::main().exec_async(|| hold_cursor(want_held()));
     }
 
     /// A client copied: onto the Mac's clipboard.
@@ -437,6 +445,39 @@ impl macwl_compositor::Host for ShellHost {
         drop(scene);
         request_render();
     }
+}
+
+/// Whether a client has the pointer locked ([`ShellHost::pointer_lock`]),
+/// and whether the cursor it asked for is none.
+static POINTER_LOCKED: AtomicBool = AtomicBool::new(false);
+static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether to hold the Mac's cursor: while the shell is in front and a
+/// client locked the pointer, or hid the cursor. Rootful Xwayland never
+/// locks it (its lock on a hidden cursor is rootless only), so a game's
+/// mouse-look hides the cursor and turns by the mouse's motion while the
+/// Mac's cursor ran into the menu bar; it shows again in the game's menus.
+/// The cost, knowingly taken: held, the pointer's position stays put, so a
+/// client that hides the cursor and goes by where the pointer is (a game
+/// drawing its own cursor, a video player hiding it until the mouse moves:
+/// an X client hears of no move then) sees it stuck until the cursor shows
+/// again. Holding only for a lock would need Xwayland to tell look from
+/// pointing, which rootful it doesn't.
+fn want_held() -> bool {
+    let active = NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).isActive();
+    active && (POINTER_LOCKED.load(Ordering::Relaxed) || CURSOR_HIDDEN.load(Ordering::Relaxed))
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGAssociateMouseAndMouseCursorPosition(connected: u32) -> i32;
+}
+
+/// Hold the Mac's cursor where it is (the mouse's motion still comes, as
+/// events' deltas) or let it follow the mouse again. While the shell is in
+/// front only: it lets go when another app comes forward.
+fn hold_cursor(hold: bool) {
+    unsafe { CGAssociateMouseAndMouseCursorPosition(u32::from(!hold)) };
 }
 
 thread_local! {
@@ -547,7 +588,7 @@ const QUAD_SHADER: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
-struct Quad { float2 origin; float2 size; float2 screen; uint opaque; };
+struct Quad { float2 origin; float2 size; float2 src_origin; float2 src_size; float2 screen; uint opaque; };
 struct Vertex { float4 position [[position]]; float2 pixel; };
 
 vertex Vertex quad_vertex(uint id [[vertex_id]], constant Quad &q [[buffer(0)]]) {
@@ -555,13 +596,15 @@ vertex Vertex quad_vertex(uint id [[vertex_id]], constant Quad &q [[buffer(0)]])
     float2 p = q.origin + corner * q.size;
     Vertex v;
     v.position = float4(p.x / q.screen.x * 2 - 1, 1 - p.y / q.screen.y * 2, 0, 1);
-    v.pixel = corner * q.size;
+    v.pixel = q.src_origin + corner * q.src_size;
     return v;
 }
 
+// 1:1, each pixel its texel; stretched (a viewport), filtered.
 fragment float4 quad_fragment(Vertex v [[stage_in]], constant Quad &q [[buffer(0)]],
                               texture2d<float> tex [[texture(0)]]) {
-    float4 c = tex.read(uint2(v.pixel));
+    constexpr sampler s(coord::pixel, filter::linear, address::clamp_to_edge);
+    float4 c = all(q.size == q.src_size) ? tex.read(uint2(v.pixel)) : tex.sample(s, v.pixel);
     if (q.opaque) c.a = 1;
     return c;
 }
@@ -572,6 +615,8 @@ fragment float4 quad_fragment(Vertex v [[stage_in]], constant Quad &q [[buffer(0
 struct Quad {
     origin: [f32; 2],
     size: [f32; 2],
+    src_origin: [f32; 2],
+    src_size: [f32; 2],
     screen: [f32; 2],
     opaque: u32,
     _pad: u32,
@@ -838,7 +883,7 @@ impl Renderer {
         let size = self.layer.drawableSize();
         let full = (self.layers.len() == 1)
             .then(|| &self.layers[0])
-            .filter(|l| l.x == 0 && l.y == 0)
+            .filter(|l| l.x == 0 && l.y == 0 && (l.w, l.h) == (l.src.2, l.src.3) && l.src.0 == 0 && l.src.1 == 0)
             .and_then(|l| self.textures.get(&l.id).map(|e| (l.id, e)))
             .and_then(|(id, (tex, _, opaque, lease))| {
                 let key = lease.as_ref()?.key?;
@@ -1160,7 +1205,9 @@ impl Renderer {
             for (layer, tex, opaque) in popups {
                 let quad = Quad {
                     origin: [layer.x as f32, layer.y as f32],
-                    size: [tex.width() as f32, tex.height() as f32],
+                    size: [layer.w as f32, layer.h as f32],
+                    src_origin: [layer.src.0 as f32, layer.src.1 as f32],
+                    src_size: [layer.src.2 as f32, layer.src.3 as f32],
                     screen: [tw as f32, th as f32],
                     opaque: opaque as u32,
                     _pad: 0,
@@ -1314,6 +1361,27 @@ fn start_refresh_ticks(screen: &NSScreen, refresh: macwl_compositor::RefreshSend
         .expect("refresh tick thread");
 }
 
+define_class!(
+    /// A borderless window over the whole screen (MACWL_NOTCH) that takes
+    /// the keyboard, which a borderless window doesn't by default.
+    #[unsafe(super(NSWindow))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "MacwlWholeScreenWindow"]
+    struct WholeScreenWindow;
+
+    impl WholeScreenWindow {
+        #[unsafe(method(canBecomeKeyWindow))]
+        fn can_become_key(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(canBecomeMainWindow))]
+        fn can_become_main(&self) -> bool {
+            true
+        }
+    }
+);
+
 /// Set once the window is full screen (and its transition has had time to
 /// finish); the `--auto` benchmarks wait for it.
 static FULL_SCREEN: AtomicBool = AtomicBool::new(false);
@@ -1414,11 +1482,21 @@ fn forward_mouse(keys: &macwl_compositor::InputSender, event: &NSEvent, ty: NSEv
         | NSEventType::RightMouseDragged
         | NSEventType::OtherMouseDragged => {
             let p = view.convertPoint_fromView(event.locationInWindow(), None);
-            let (bounds, drawable) = (view.bounds().size, layer.drawableSize());
+            // Over the Metal layer's frame (below the notch's band with
+            // MACWL_NOTCH, the view's bounds otherwise), clamped to it.
+            let frame = layer.frame();
+            let p = objc2_foundation::NSPoint::new(
+                (p.x - frame.origin.x).clamp(0.0, frame.size.width),
+                (p.y - frame.origin.y).clamp(0.0, frame.size.height),
+            );
+            let (bounds, drawable) = (frame.size, layer.drawableSize());
             let x = p.x / bounds.width * drawable.width;
             let y = (bounds.height - p.y) / bounds.height * drawable.height;
+            // The mouse's motion, in pixels: it goes on at the screen's
+            // edges and while the cursor is held still (a pointer lock).
+            let (dx, dy) = (event.deltaX() * scale, event.deltaY() * scale);
             CURSOR.with_borrow(|cursor| cursor.as_ref().map(|c| c.set()));
-            let _ = keys.send(InputEvent::PointerMotion { x, y, time_ms });
+            let _ = keys.send(InputEvent::PointerMotion { x, y, dx, dy, time_ms });
         }
         NSEventType::LeftMouseDown
         | NSEventType::RightMouseDown
@@ -1521,6 +1599,20 @@ fn main() {
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
 
     let screen = NSScreen::mainScreen(mtm).expect("no screen");
+    // What a full-screen window gets of the screen, in points: all of it
+    // but the notch's band on MacBooks that have one (safeAreaInsets.top).
+    // The output and the drawable are this size: the whole screen's, the
+    // picture was scaled down into the shorter window, black bars beside it.
+    // MACWL_NOTCH=1: the shell takes the whole screen, the notch's band
+    // too (a borderless window, the menu bar and Dock hidden, so the menu
+    // bar can't drop down over a game), and leaves the band black: the
+    // output is still the area below it.
+    let notch = std::env::var_os("MACWL_NOTCH").is_some_and(|v| v != "0");
+    let insets = screen.safeAreaInsets();
+    let area = {
+        let frame = screen.frame().size;
+        objc2_foundation::NSSize { width: frame.width - insets.left - insets.right, height: frame.height - insets.top - insets.bottom }
+    };
 
     let device = MTLCreateSystemDefaultDevice().expect("no Metal device");
 
@@ -1555,8 +1647,8 @@ fn main() {
         }
         let scale = screen.backingScaleFactor();
         let pixels = (
-            (screen.frame().size.width * scale) as i32,
-            (screen.frame().size.height * scale) as i32,
+            (area.width * scale) as i32,
+            (area.height * scale) as i32,
         );
         let refresh_mhz = screen.maximumFramesPerSecond() as i32 * 1000;
         std::thread::spawn(move || {
@@ -1575,14 +1667,27 @@ fn main() {
             .expect("compositor failed");
         });
     }
-    let window = unsafe {
-        NSWindow::initWithContentRect_styleMask_backing_defer(
-            NSWindow::alloc(mtm),
-            screen.frame(),
-            NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Resizable,
-            NSBackingStoreType::Buffered,
-            false,
-        )
+    let window: Retained<NSWindow> = if notch {
+        let w: Retained<WholeScreenWindow> = unsafe {
+            msg_send![
+                WholeScreenWindow::alloc(mtm),
+                initWithContentRect: screen.frame(),
+                styleMask: NSWindowStyleMask::Borderless,
+                backing: NSBackingStoreType::Buffered,
+                defer: false
+            ]
+        };
+        Retained::into_super(w)
+    } else {
+        unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                screen.frame(),
+                NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Resizable,
+                NSBackingStoreType::Buffered,
+                false,
+            )
+        }
     };
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(&NSString::from_str("macwayland"));
@@ -1601,15 +1706,29 @@ fn main() {
 
     window.setAcceptsMouseMovedEvents(true);
     let view = window.contentView().expect("no content view");
-    view.setWantsLayer(true);
-    view.setLayer(Some(&layer));
+    if notch {
+        // The view hosts a plain layer, the Metal layer on it below the
+        // band; the band is the window's black.
+        window.setBackgroundColor(Some(&objc2_app_kit::NSColor::blackColor()));
+        let root = objc2_quartz_core::CALayer::new();
+        view.setLayer(Some(&root));
+        view.setWantsLayer(true);
+        layer.setFrame(objc2_foundation::NSRect::new(
+            objc2_foundation::NSPoint::new(insets.left, insets.bottom),
+            area,
+        ));
+        root.addSublayer(&layer);
+    } else {
+        view.setWantsLayer(true);
+        view.setLayer(Some(&layer));
+    }
     // Size the drawable to the full-screen backing size up front; the window
     // only changes size during the full-screen transition.
     let scale = screen.backingScaleFactor();
     layer.setContentsScale(scale);
     layer.setDrawableSize(objc2_foundation::NSSize {
-        width: screen.frame().size.width * scale,
-        height: screen.frame().size.height * scale,
+        width: area.width * scale,
+        height: area.height * scale,
     });
 
     // --- Input: handled the moment AppKit delivers it --------------------------
@@ -1668,6 +1787,17 @@ fn main() {
         if is_key { std::ptr::null_mut() } else { event as *const NSEvent as *mut NSEvent }
     });
     let _monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::Any, &monitor) };
+    // A held cursor (a client's pointer lock) goes back to the mouse while
+    // another app is in front, and is held again on coming back.
+    let center = objc2_foundation::NSNotificationCenter::defaultCenter();
+    let resigned = RcBlock::new(|_: NonNull<objc2_foundation::NSNotification>| hold_cursor(false));
+    let became = RcBlock::new(|_: NonNull<objc2_foundation::NSNotification>| hold_cursor(want_held()));
+    let _observers = unsafe {
+        [
+            center.addObserverForName_object_queue_usingBlock(Some(objc2_app_kit::NSApplicationDidResignActiveNotification), None, None, &resigned),
+            center.addObserverForName_object_queue_usingBlock(Some(objc2_app_kit::NSApplicationDidBecomeActiveNotification), None, None, &became),
+        ]
+    };
 
     // --- Auto mode: fake input events at random times ---------------------------
     let auto = auto_samples.map(|samples| {
@@ -1768,7 +1898,17 @@ fn main() {
     window.makeKeyAndOrderFront(None);
     #[allow(deprecated)]
     app.activateIgnoringOtherApps(true);
-    enter_full_screen(window, mtm);
+    if notch {
+        // While the shell is in front: no menu bar (not even at the top
+        // edge) and no Dock.
+        app.setPresentationOptions(
+            objc2_app_kit::NSApplicationPresentationOptions::HideDock | objc2_app_kit::NSApplicationPresentationOptions::HideMenuBar,
+        );
+        window.setFrame_display(screen.frame(), true);
+        FULL_SCREEN.store(true, Ordering::Release);
+    } else {
+        enter_full_screen(window, mtm);
+    }
     // First frame (on-demand pacing only draws when something changes).
     request_render();
     app.run();

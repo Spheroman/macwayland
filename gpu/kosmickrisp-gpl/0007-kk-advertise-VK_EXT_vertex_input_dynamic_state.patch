@@ -1,0 +1,37 @@
+From a8aae12a0954b88cdce35d0bcef1e54d9a7d396f Mon Sep 17 00:00:00 2001
+From: Nilton Perim Neto <niltonperimneto@gmail.com>
+Date: Fri, 20 Nov 2026 02:12:39 -0300
+Subject: [PATCH 7/8] kk: advertise VK_EXT_vertex_input_dynamic_state
+
+Signed-off-by: Nilton Perim Neto <niltonperimneto@gmail.com>
+Generated-by: LLM
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/kosmickrisp/vulkan/kk_physical_device.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index d0cc2e5..9d26ec1 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -207,6 +207,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
+       .EXT_swapchain_maintenance1 = true,
+ #endif
+       .EXT_vertex_attribute_robustness = true,
++      .EXT_vertex_input_dynamic_state = true,
+ 
+       .GOOGLE_decorate_string = true,
+       .GOOGLE_hlsl_functionality1 = true,
+@@ -522,6 +523,9 @@ kk_get_device_features(
+       /* VK_EXT_vertex_attribute_robustness */
+       .vertexAttributeRobustness = true,
+ 
++      /* VK_EXT_vertex_input_dynamic_state */
++      .vertexInputDynamicState = true,
++
+       /* EXT_ycbcr_2plane_444_formats */
+       .ycbcr2plane444Formats = true,
+    };
+-- 
+2.55.0
+

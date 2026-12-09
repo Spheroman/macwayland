@@ -2,6 +2,8 @@
 // mmap, mprotect and munmap and exits 0. `mm mprotect` and `mm munmap` make
 // an access that must fault; if it doesn't (say, a stale TLB entry), they
 // print BUG and exit 1.
+#define _GNU_SOURCE
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +36,16 @@ static int basics(void) {
 
     // Punch a hole, then map it again: fresh pages read as zero.
     CHECK(munmap(r + (520 << 20), 1 << 20) == 0);
+    // mincore: mapped pages are there (libglvnd and Mesa ask it whether
+    // a pointer can be read); a hole, or a range running into one, is
+    // ENOMEM; a misaligned address EINVAL.
+    unsigned char vec[4] = {0};
+    CHECK(mincore(r + (512 << 20), 4 * 4096, vec) == 0);
+    CHECK(vec[0] & vec[1] & vec[2] & vec[3] & 1);
+    CHECK(mincore(r, 4096, vec) == 0); // PROT_NONE, but mapped
+    CHECK(mincore(r + (520 << 20), 4096, vec) == -1 && errno == ENOMEM);
+    CHECK(mincore(r + (520 << 20) - 4096, 2 * 4096, vec) == -1 && errno == ENOMEM);
+    CHECK(mincore(r + (512 << 20) + 1, 4096, vec) == -1 && errno == EINVAL);
     CHECK(mmap(r + (520 << 20), 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == r + (520 << 20));
     CHECK(r[520 << 20] == 0);
     CHECK(r[(520 << 20) - 1] == 0x5a);

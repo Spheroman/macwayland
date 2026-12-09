@@ -92,6 +92,10 @@ struct Window {
     offset: u64,
     /// Address spaces using it.
     users: u32,
+    /// What it maps, kept so a range of it can be mapped again (`mremap`
+    /// growing or moving a shared mapping). Closed through
+    /// [`SharedWindows::close_kept`].
+    fd: Option<OwnedFd>,
 }
 
 /// A new, nameless POSIX shared memory object of `len` bytes. Unlike a file,
@@ -132,6 +136,9 @@ pub struct SharedWindows {
     /// Whether the VM exists, so windows must be mapped into it as they're
     /// created and unmapped as they're released.
     vm_live: bool,
+    /// Released windows' fds of files with record locks on them, not
+    /// closed yet (see [`SharedWindows::close_kept`]).
+    parked: Vec<OwnedFd>,
 }
 
 // Safety: the pointers are into host mappings the windows own; the VM's
@@ -140,7 +147,7 @@ unsafe impl Send for SharedWindows {}
 
 impl Default for SharedWindows {
     fn default() -> Self {
-        SharedWindows { windows: BTreeMap::new(), by_object: HashMap::new(), free: BTreeMap::from([(IPA_BASE, IPA_LIMIT)]), vm_live: false }
+        SharedWindows { windows: BTreeMap::new(), by_object: HashMap::new(), free: BTreeMap::from([(IPA_BASE, IPA_LIMIT)]), vm_live: false, parked: Vec::new() }
     }
 }
 
@@ -157,20 +164,35 @@ impl SharedWindows {
         let delta = offset - host_off;
         let host_len = (delta + len).next_multiple_of(HOST_PAGE);
         let object = fd.and_then(Object::of);
+        // A read-only mapping of a shared memory object can share a
+        // writable window of it (the guest's page tables say what it may
+        // do), and must if it's to be mapped at all from a read-only fd:
+        // Hypervisor.framework won't map memory the host can never write,
+        // and such an object can't be mapped private as a file is. (An fd
+        // opened read-only here maps through its writable twin,
+        // `OpenFile::writable_twin`; one passed from another process has
+        // none, as Chromium's GPU process gets its shared memory.)
+        let any_access = |o: &Object| !writable && o.0[0] == SHM_OBJECT;
         if let Some(object) = object
-            && let Some(start) = self.showing(object, writable, host_off, host_len)
+            && let Some(start) = self.showing(object, writable, host_off, host_len).or_else(|| any_access(&object).then(|| self.showing(object, true, host_off, host_len)).flatten())
         {
             let w = self.windows.get_mut(&start).expect("an indexed window");
             w.users += 1;
             return Ok((start, start + (offset - w.offset)));
         }
-        // The mapping holds what it maps: the fd isn't needed after.
+        // The mapping holds what it maps; the fd is kept for `mremap`.
         let window = match fd {
             Some(fd) => map_host(fd, host_off, host_len, writable, object.unwrap_or_else(Object::own))?,
-            None => map_host(anonymous_shm(host_len)?.as_raw_fd(), 0, host_len, writable, Object::own())?,
+            None => {
+                let shm = anonymous_shm(host_len)?;
+                let mut w = map_host(shm.as_raw_fd(), 0, host_len, writable, Object::own())?;
+                w.fd = Some(shm);
+                w
+            }
         };
         let Some(ipa) = self.alloc(host_len) else {
             unsafe { libc::munmap(window.host.as_ptr().cast(), host_len as usize) };
+            self.close_kept(window.fd);
             return Err(errno::ENOMEM);
         };
         if self.vm_live
@@ -179,6 +201,7 @@ impl SharedWindows {
             eprintln!("macwl-runtime: {e}");
             unsafe { libc::munmap(window.host.as_ptr().cast(), host_len as usize) };
             self.dealloc(ipa, host_len);
+            self.close_kept(window.fd);
             return Err(errno::ENOMEM);
         }
         self.insert(ipa, window);
@@ -242,6 +265,15 @@ impl SharedWindows {
         Some(unsafe { self.windows[&start].host.as_ptr().add((pa - start) as usize) })
     }
 
+    /// What the window holding `pa` maps, and where `pa` is in it: its fd,
+    /// the offset, and whether it's writable (for mapping more of it, or
+    /// the same range elsewhere).
+    pub fn source(&self, pa: u64) -> Option<(RawFd, u64, bool)> {
+        let (start, _) = self.find(pa)?;
+        let w = &self.windows[&start];
+        Some((w.fd.as_ref()?.as_raw_fd(), w.offset + (pa - start), w.writable))
+    }
+
     /// Whether the window holding `pa` can be mapped writable.
     pub fn writable(&self, pa: u64) -> bool {
         self.find(pa).is_some_and(|(start, _)| self.windows[&start].writable)
@@ -274,6 +306,20 @@ impl SharedWindows {
         }
         unsafe { libc::munmap(w.host.as_ptr().cast(), w.len as usize) };
         self.dealloc(start, w.len);
+        self.close_kept(w.fd);
+    }
+
+    /// Close a window's kept fd, unless its file has record locks on it.
+    /// POSIX drops all of a process's `fcntl` locks on a file when the
+    /// process closes any fd of it, and the guest's locks are this host
+    /// process's own (they're taken on the host): closing the window's dup
+    /// would take a lock from under the guest (SQLite's, as it remaps its
+    /// mapped database). Such an fd is parked until the file has no locks
+    /// (the guest unlocked, or closed an fd of it, which drops them as it
+    /// does on Linux); each close looks at the parked ones again.
+    fn close_kept(&mut self, fd: Option<OwnedFd>) {
+        self.parked.extend(fd);
+        self.parked.retain(|fd| locked(fd.as_raw_fd()));
     }
 
     fn alloc(&mut self, len: u64) -> Option<u64> {
@@ -326,11 +372,20 @@ fn map_host(fd: RawFd, offset: u64, len: u64, writable: bool, object: Object) ->
     if p == libc::MAP_FAILED {
         return Err(errno::from_io(&std::io::Error::last_os_error()));
     }
-    Ok(Window { host: NonNull::new(p.cast()).unwrap(), len, writable, object, offset, users: 1 })
+    let kept = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    let fd = (kept >= 0).then(|| unsafe { OwnedFd::from_raw_fd(kept) });
+    Ok(Window { host: NonNull::new(p.cast()).unwrap(), len, writable, object, offset, users: 1, fd })
 }
 
-impl SharedWindows {
-
+/// Whether `fd`'s file has a record lock on it, this process's included:
+/// an open file description's lock query (`F_OFD_GETLK`) conflicts with
+/// every process's locks, where `F_GETLK` would pass over our own.
+fn locked(fd: RawFd) -> bool {
+    let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+    fl.l_type = libc::F_WRLCK;
+    fl.l_whence = libc::SEEK_SET as i16;
+    let asked = unsafe { libc::fcntl(fd, libc::F_OFD_GETLK, &mut fl) };
+    asked == 0 && fl.l_type != libc::F_UNLCK
 }
 
 fn map_window(ipa: u64, w: &Window) -> Result<(), HvError> {
@@ -373,6 +428,32 @@ mod tests {
         assert_eq!(start, IPA_BASE);
         assert_eq!(pa, IPA_BASE + 3 * 4096);
         assert_eq!(s.find(pa), Some((IPA_BASE, IPA_BASE + HOST_PAGE)));
+    }
+
+    /// Releasing a window of a file keeps this process's record locks on
+    /// it: its fd waits until the lock is gone.
+    #[test]
+    fn releasing_a_window_keeps_record_locks() {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(HOST_PAGE).unwrap();
+        let fd = file.as_raw_fd();
+        let lock = |kind| {
+            let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+            fl.l_type = kind;
+            fl.l_whence = libc::SEEK_SET as i16;
+            fl.l_len = 100;
+            assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETLK, &fl) }, 0);
+        };
+        let mut s = SharedWindows::default();
+        let (start, _) = s.create(Some(fd), 0, 4096, true).unwrap();
+        lock(libc::F_WRLCK);
+        s.release(start);
+        assert!(locked(fd), "the lock outlives the window");
+        assert_eq!(s.parked.len(), 1);
+        lock(libc::F_UNLCK);
+        let (start, _) = s.create(Some(fd), 0, 4096, true).unwrap();
+        s.release(start);
+        assert!(s.parked.is_empty(), "closed once the file has no locks");
     }
 
     #[test]

@@ -4,9 +4,10 @@
 //! subsystem, uevent, vendor, device, ...}`), as a virtio-gpu on PCI
 //! (1af4:1050), which is what Mesa's Venus looks for.
 //!
-//! Only while the GPU is on (`super::enabled`). `/sys` is then this tree
-//! alone: there's no other sysfs on the host's root, and a distribution's
-//! root has an empty directory there.
+//! Only while the GPU is on (`super::enabled`). `/sys` and its `dev`,
+//! `class` and `bus` are then this tree's; anything else below `/sys` is
+//! the root's own (a distribution's root has an empty directory there; a
+//! Steam root, the CPU topology arm64 Wine reads).
 
 /// The render node's device number.
 pub const MAJOR: u32 = 226;
@@ -45,6 +46,17 @@ const CONFIG: [u8; 64] = {
     c
 };
 
+/// A PCI device's `resource`: start, end and flags of its six BARs and
+/// expansion ROM, all empty.
+const RESOURCE: &[u8] = b"0x0000000000000000 0x0000000000000000 0x0000000000000000
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+";
+
 /// The tree, by absolute guest path.
 pub fn lookup(path: &[u8]) -> Option<Node> {
     Some(match path {
@@ -70,6 +82,8 @@ pub fn lookup(path: &[u8]) -> Option<Node> {
             ("revision", DT_REG),
             ("class", DT_REG),
             ("config", DT_REG),
+            ("irq", DT_REG),
+            ("resource", DT_REG),
         ]),
         b"/sys/dev/char/226:128/device/drm" => Node::Dir(&[("renderD128", DT_DIR)]),
         b"/sys/dev/char/226:128/device/drm/renderD128" => Node::Dir(&[("dev", DT_REG), ("uevent", DT_REG)]),
@@ -86,11 +100,19 @@ pub fn lookup(path: &[u8]) -> Option<Node> {
         b"/sys/dev/char/226:128/device/revision" => Node::File(b"0x01\n"),
         b"/sys/dev/char/226:128/device/class" => Node::File(b"0x038000\n"),
         b"/sys/dev/char/226:128/device/config" => Node::File(&CONFIG),
+        // What libpci's sysfs access reads of every device it lists (no
+        // BARs: the guest maps nothing of the device).
+        b"/sys/dev/char/226:128/device/irq" => Node::File(b"0\n"),
+        b"/sys/dev/char/226:128/device/resource" => Node::File(RESOURCE),
         b"/sys/class" => Node::Dir(&[("drm", DT_DIR)]),
         b"/sys/class/drm" => Node::Dir(&[("renderD128", DT_LNK)]),
         b"/sys/class/drm/renderD128" => Node::Link("../../dev/char/226:128"),
         b"/sys/bus" => Node::Dir(&[("pci", DT_DIR)]),
-        b"/sys/bus/pci" => Node::Dir(&[]),
+        // The PCI bus, the GPU alone on it: libpci lists devices here
+        // (Firefox's GPU probe, `gfxtest`, exits if it can't).
+        b"/sys/bus/pci" => Node::Dir(&[("devices", DT_DIR)]),
+        b"/sys/bus/pci/devices" => Node::Dir(&[("0000:00:02.0", DT_LNK)]),
+        b"/sys/bus/pci/devices/0000:00:02.0" => Node::Link("../../../dev/char/226:128/device"),
         _ => return None,
     })
 }
@@ -210,6 +232,7 @@ mod tests {
         assert_eq!(resolve(b"/sys/class/drm/renderD128", false).unwrap(), b"/sys/class/drm/renderD128");
         assert_eq!(resolve(b"/sys/class/drm/renderD128", true).unwrap(), b"/sys/dev/char/226:128");
         assert_eq!(resolve(b"/dev/dri/by-path/pci-0000:00:02.0-render", true).unwrap(), b"/dev/dri/renderD128");
+        assert_eq!(resolve(b"/sys/bus/pci/devices/0000:00:02.0/class", true).unwrap(), b"/sys/dev/char/226:128/device/class");
         assert_eq!(resolve(b"/sys/dev/char/226:128/device/vendor/x", true), Err(crate::errno::ENOTDIR));
         assert_eq!(resolve(b"/sys/nothing", true), Err(crate::errno::ENOENT));
     }

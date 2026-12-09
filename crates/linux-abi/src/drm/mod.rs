@@ -64,18 +64,22 @@ pub fn open(path: &[u8], guest: Vec<u8>) -> Result<FdEntry, i64> {
         }
         vfs::Node::File(contents) => Ok(crate::proc::generated(contents)?.path(guest)),
         vfs::Node::Link(_) => Err(errno::ELOOP),
-        vfs::Node::Render => {
-            // A host fd for the node to stand on (nothing reads it): the
-            // node's state is the entry's kind.
-            let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-            if fd < 0 {
-                return Err(crate::syscall::last_errno());
-            }
-            let mut entry = FdEntry::new(unsafe { OwnedFd::from_raw_fd(fd) }).path(guest);
-            entry.kind = crate::fs::FileKind::Drm(node::Node::new());
-            Ok(entry)
-        }
+        vfs::Node::Render => render_entry(node::Node::new(), guest),
     }
+}
+
+/// An fd of the render node `node`, opened as `guest`.
+pub fn render_entry(node: std::sync::Arc<node::Node>, guest: Vec<u8>) -> Result<FdEntry, i64> {
+    // A host fd for the node to stand on (nothing reads it): the node's
+    // state is the entry's kind. (So one passed over a socket goes as a
+    // marker of its own: `syscall/net.rs`, `render_nodes`.)
+    let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(crate::syscall::last_errno());
+    }
+    let mut entry = FdEntry::new(unsafe { OwnedFd::from_raw_fd(fd) }).path(guest);
+    entry.kind = crate::fs::FileKind::Drm(node);
+    Ok(entry)
 }
 
 pub mod node;

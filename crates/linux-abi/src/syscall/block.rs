@@ -51,6 +51,13 @@ fn called_away(p: &Process, t: &Thread) -> bool {
     p.exiting() || p.signal_ready(t)
 }
 
+/// Whether host fd `fd` is a regular file, directory or block device:
+/// what Linux's `poll` always says is ready.
+fn always_ready(fd: i32) -> bool {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    (unsafe { libc::fstat(fd, &mut st) }) == 0 && matches!(st.st_mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR | libc::S_IFBLK)
+}
+
 /// Park thread `t`'s call (see the module's comment) to wait until
 /// `deadline`, or a wake: PARK.
 fn park(t: &Thread, deadline: Option<Instant>) -> i64 {
@@ -86,7 +93,17 @@ fn wait_for(p: &Process, t: &Thread, fds: &mut Vec<libc::pollfd>, deadline: Opti
         if called_away(p, t) {
             break Err(errno::EINTR);
         }
+        let _sleeping = super::signal::Sleeping::mark();
         if must_yield() {
+            // A regular file (or a directory) is always ready on Linux, at
+            // its end too, where a kqueue would never say so: poll says
+            // what, at once, rather than park for ever.
+            if fds[..real].iter().any(|f| always_ready(f.fd)) {
+                let n = unsafe { libc::poll(fds.as_mut_ptr(), real as libc::nfds_t, 0) };
+                if n > 0 {
+                    break Ok(Ok(n as i64));
+                }
+            }
             let watch: Vec<(i32, i16)> = fds[..real].iter().map(|f| (f.fd, f.events)).collect();
             let Ok(armed) = t.waker.arm(&watch, None) else {
                 // A file kqueue won't take: a worker waits.
@@ -159,6 +176,56 @@ fn wait_for(p: &Process, t: &Thread, fds: &mut Vec<libc::pollfd>, deadline: Opti
     result
 }
 
+/// Whether host fd `fd` has bytes to read (FIONREAD).
+fn readable(fd: i32) -> bool {
+    let mut n: libc::c_int = 0;
+    (unsafe { libc::ioctl(fd, libc::FIONREAD, &mut n) }) == 0 && n > 0
+}
+
+/// How long a blocking read of a pipe or socket, or an epoll wait, looks
+/// for what it waits for before it sleeps (MACWL_FD_SPIN_US, 0 for not at
+/// all).
+fn fd_spin() -> std::time::Duration {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    std::time::Duration::from_micros(*US.get_or_init(|| std::env::var("MACWL_FD_SPIN_US").ok().and_then(|v| v.parse().ok()).unwrap_or(20)))
+}
+
+/// Look whether `ready` a little while ([`fd_spin`], on a CPU no other
+/// task wants), about every microsecond: a request's reply (Wine's from
+/// wineserver: ~140 a frame for one of a game's threads), or the next
+/// request, often comes in a few microseconds, and a wait that sleeps costs
+/// more than that to set up and to wake (the more so when both sides
+/// sleep).
+pub(super) fn spin_until(mut ready: impl FnMut() -> bool) -> bool {
+    let spin = fd_spin();
+    if spin.is_zero() {
+        return false;
+    }
+    let end = Instant::now() + spin;
+    loop {
+        // Not too often: a look takes the file's lock, which the writer
+        // wants too.
+        for _ in 0..256 {
+            std::hint::spin_loop();
+        }
+        if ready() {
+            return true;
+        }
+        if Instant::now() >= end || super::signal::must_yield() {
+            return false;
+        }
+    }
+}
+
+/// [`spin_until`] bytes come to read on pipe or socket `fd`.
+fn spin_readable(fd: i32) -> bool {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 || !matches!(st.st_mode & libc::S_IFMT, libc::S_IFIFO | libc::S_IFSOCK) {
+        return false;
+    }
+    spin_until(|| readable(fd))
+}
+
 /// Sleep until `deadline` (None: for ever) or until thread `t` is called
 /// away (EINTR). Ok once the time is up.
 pub(super) fn sleep(p: &Process, t: &Thread, deadline: Option<Instant>) -> Result<(), i64> {
@@ -173,6 +240,7 @@ fn sleep_until(p: &Process, t: &Thread, deadline: Option<Instant>) -> Result<(),
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Ok(());
         }
+        let _sleeping = super::signal::Sleeping::mark();
         if must_yield() {
             return Err(park(t, deadline));
         }
@@ -192,10 +260,12 @@ pub fn wait_woken(t: &Thread, deadline: Option<Instant>) -> Result<bool, i64> {
     if deadline.is_some_and(|d| Instant::now() >= d) {
         return Ok(false);
     }
+    let sleeping = super::signal::Sleeping::mark();
     if must_yield() {
         return Err(park(t, deadline));
     }
     t.waker.sleep(deadline);
+    drop(sleeping);
     Ok(deadline.is_none_or(|d| Instant::now() < d))
 }
 
@@ -234,17 +304,27 @@ pub(super) fn ready_fd(p: &Process, t: &Thread, host: i32, can_block: bool, even
     if !can_block {
         return Ok(());
     }
-    let mut pf = libc::pollfd { fd: host, events, revents: 0 };
-    // Ready now (or in error, which the call reports). Not an interrupted
-    // look (-1, EINTR): that one may be the wakeup, and the call would then
-    // sleep through it; the wait below looks again.
-    let n = unsafe { libc::poll(&mut pf, 1, 0) };
-    if n > 0 || (n < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)) {
-        return Ok(());
-    }
     // Opened nonblocking: the call says EAGAIN itself.
     if unsafe { libc::fcntl(host, libc::F_GETFL) } & libc::O_NONBLOCK != 0 {
         return Ok(());
+    }
+    if events == libc::POLLIN {
+        // Bytes to read now. (Not `poll` with no timeout, which takes
+        // ~5.6 µs on an empty pipe, a wait's every first look: FIONREAD
+        // takes 0.1 µs. At the end of the file, a listening socket and the
+        // like, the wait below sees it's ready.)
+        if readable(host) || spin_readable(host) {
+            return Ok(());
+        }
+    } else {
+        let mut pf = libc::pollfd { fd: host, events, revents: 0 };
+        // Ready now (or in error, which the call reports). Not an
+        // interrupted look (-1, EINTR): that one may be the wakeup, and
+        // the call would then sleep through it; the wait below looks again.
+        let n = unsafe { libc::poll(&mut pf, 1, 0) };
+        if n > 0 || (n < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)) {
+            return Ok(());
+        }
     }
     // A socket's receive or send timeout (SO_RCVTIMEO, SO_SNDTIMEO) bounds
     // the wait, which then says EAGAIN, as the call would have.

@@ -310,8 +310,186 @@ index 90b6d384..04605965 100644
  };
  VKR_DEFINE_OBJECT_CAST(command_buffer, VK_OBJECT_TYPE_COMMAND_BUFFER, VkCommandBuffer)
  
+diff --git a/src/venus/vkr_common.h b/src/venus/vkr_common.h
+index be9abd3f..cc9003c2 100644
+--- a/src/venus/vkr_common.h
++++ b/src/venus/vkr_common.h
+@@ -238,6 +238,40 @@ vkr_pnext_set_next(void *s, const void *next)
+    memcpy((char *)s + offsetof(VkBaseInStructure, pNext), &next, sizeof(next));
+ }
+ 
++/* Take the struct of type `type` out of the chain after `s` (not `s`
++ * itself); the struct, or NULL. `prev`, if not NULL, is set to the struct
++ * it followed (to put it back where it was: vkr_relink_struct). */
++static inline void *
++vkr_unlink_struct_after(void *s, VkStructureType type, void **prev_out)
++{
++   void *prev = s;
++   for (void *cur = (void *)vkr_pnext_get_next(s); cur; cur = (void *)vkr_pnext_get_next(cur)) {
++      if (vkr_pnext_get_stype(cur) == type) {
++         vkr_pnext_set_next(prev, vkr_pnext_get_next(cur));
++         if (prev_out)
++            *prev_out = prev;
++         return cur;
++      }
++      prev = cur;
++   }
++   return NULL;
++}
++
++static inline void *
++vkr_unlink_struct(void *s, VkStructureType type)
++{
++   return vkr_unlink_struct_after(s, type, NULL);
++}
++
++/* Put `s` back after `prev`, where vkr_unlink_struct_after found it (a
++ * reply's chain is encoded in order, and the guest decodes it so). */
++static inline void
++vkr_relink_struct(void *prev, void *s)
++{
++   vkr_pnext_set_next(s, vkr_pnext_get_next(prev));
++   vkr_pnext_set_next(prev, s);
++}
++
+ static inline void *
+ vkr_find_struct(const void *s, VkStructureType type)
+ {
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index cc82c42d..c6947df3 100644
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -6,6 +6,7 @@
+ #include "vkr_context.h"
+ 
+ #include <sys/mman.h>
++#include <sys/stat.h>
+ #include <sys/types.h>
+ #include <unistd.h>
+ 
+@@ -338,7 +339,7 @@ vkr_context_create_resource_from_device_memory(struct vkr_context *ctx,
+     * - vkGetMemoryFdPropertiesKHR for dma_buf fd properties query
+     */
+    int res_fd = -1;
+-   if (mem->might_export) {
++   if (mem->might_export && blob.type != VIRGL_RESOURCE_FD_SHM) {
+       res_fd = os_dupfd_cloexec(blob.u.fd);
+       if (res_fd < 0) {
+          close(blob.u.fd);
+@@ -346,10 +347,28 @@ vkr_context_create_resource_from_device_memory(struct vkr_context *ctx,
+       }
+    }
+ 
++   /* An shm resource holds its mapping, not an fd (vkr_resource): so this
++    * one too, exported or not (an import of it maps it again,
++    * vkr_dispatch_vkAllocateMemory; and a resource of shm type is taken to
++    * be mapped where it's freed, or made a ring). Only of the memory there
++    * is: blob_size is the guest's. */
++   void *res_ptr = NULL;
++   if (blob.type == VIRGL_RESOURCE_FD_SHM) {
++      struct stat st;
++      if (!blob_size || fstat(blob.u.fd, &st) || (uint64_t)st.st_size < blob_size ||
++          (res_ptr = mmap(NULL, blob_size, PROT_READ | PROT_WRITE, MAP_SHARED, blob.u.fd,
++                          0)) == MAP_FAILED) {
++         close(blob.u.fd);
++         return false;
++      }
++   }
++
+    if (!vkr_context_import_resource_internal(ctx, res_id, blob_size, blob.type, res_fd,
+-                                             NULL)) {
++                                             res_ptr)) {
+       if (res_fd >= 0)
+          close(res_fd);
++      if (res_ptr)
++         munmap(res_ptr, blob_size);
+       close(blob.u.fd);
+       return false;
+    }
+@@ -445,6 +464,25 @@ vkr_context_get_wait_ring_seqno(struct vkr_context *ctx,
+    return wait_ring;
+ }
+ 
++void
++vkr_context_on_device_lost(struct vkr_context *ctx)
++{
++   /* The device is lost (a GPU fault, or a hang the GPU was reset for): its
++    * work is gone, and the driver drops every later submit. Venus learns of
++    * that only from a synchronous call's result, which an application that
++    * renders asynchronously may never make: a game drew into a dead device,
++    * a black screen, for good. With its rings fatal, the guest's driver
++    * aborts at its next submit, and the application ends instead. */
++   if (atomic_exchange(&ctx->device_lost, true))
++      return;
++   vkr_log("device lost: the context's rings are fatal");
++   mtx_lock(&ctx->ring_mutex);
++   list_for_each_entry (struct vkr_ring, ring, &ctx->rings, head)
++      vkr_ring_set_status_bits(ring, VK_RING_STATUS_FATAL_BIT_MESA);
++   mtx_unlock(&ctx->ring_mutex);
++   vkr_context_on_ring_fatal(ctx);
++}
++
+ void
+ vkr_context_on_ring_fatal(struct vkr_context *ctx)
+ {
+@@ -619,13 +657,13 @@ vkr_context_destroy(struct vkr_context *ctx)
+    /* TODO Move the entire teardown process to a separate thread so that the main thread
+     * cannot get blocked by the vkDeviceWaitIdle upon device destruction.
+     */
+-   list_for_each_entry_safe (struct vkr_ring, ring, &ctx->rings, head) {
++   /* The rings stop first, but go only after the instance: its queues' sync
++    * threads, joined as it goes, may yet find the device lost and make the
++    * rings fatal (vkr_context_on_device_lost), under ring_mutex and with
++    * wait_ring's lock. (And the ring monitor goes while the rings are
++    * there, as it marks them under ring_mutex too.) */
++   list_for_each_entry (struct vkr_ring, ring, &ctx->rings, head)
+       vkr_ring_stop(ring);
+-      vkr_ring_destroy(ring);
+-   }
+-   mtx_destroy(&ctx->ring_mutex);
+-
+-   vkr_context_wait_ring_fini(ctx);
+ 
+    if (ctx->ring_monitor.started)
+       vkr_context_ring_monitor_fini(ctx);
+@@ -637,6 +675,12 @@ vkr_context_destroy(struct vkr_context *ctx)
+       vkr_instance_destroy(ctx, ctx->instance, false);
+    }
+ 
++   list_for_each_entry_safe (struct vkr_ring, ring, &ctx->rings, head)
++      vkr_ring_destroy(ring);
++   mtx_destroy(&ctx->ring_mutex);
++
++   vkr_context_wait_ring_fini(ctx);
++
+    _mesa_hash_table_destroy(ctx->resource_table, vkr_context_free_resource);
+    mtx_destroy(&ctx->resource_mutex);
+ 
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+index 3867f138..74837acb 100644
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -56,6 +56,8 @@ struct vkr_context {
+ 
+    mtx_t ring_mutex;
+    struct list_head rings;
++   /* vkr_context_on_device_lost has made the rings fatal */
++   atomic_bool device_lost;
+ 
+    struct {
+       mtx_t mutex;
+@@ -253,6 +255,9 @@ vkr_context_get_wait_ring_seqno(struct vkr_context *ctx,
+ void
+ vkr_context_on_ring_fatal(struct vkr_context *ctx);
+ 
++void
++vkr_context_on_device_lost(struct vkr_context *ctx);
++
+ bool
+ vkr_context_wait_ring_seqno(struct vkr_context *ctx,
+                             struct vkr_ring *ring,
 diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
-index 929254b8..1a473a1f 100644
+index 929254b8..2a300c3f 100644
 --- a/src/venus/vkr_device.c
 +++ b/src/venus/vkr_device.c
 @@ -135,7 +135,10 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
@@ -326,26 +504,146 @@ index 929254b8..1a473a1f 100644
        exts = malloc(sizeof(*exts) * ext_count);
        if (!exts) {
           args->ret = VK_ERROR_OUT_OF_HOST_MEMORY;
-@@ -148,6 +151,10 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+@@ -148,6 +151,14 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
           const char *name = args->pCreateInfo->ppEnabledExtensionNames[i];
           if (!strcmp(name, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME))
              has_external_memory_host = true;
 +         if (physical_dev->use_host_memory_import &&
 +             (!strcmp(name, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) ||
-+              !strcmp(name, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)))
++              !strcmp(name, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) ||
++              (!physical_dev->EXT_queue_family_foreign &&
++               !strcmp(name, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME)) ||
++              (physical_dev->emulate_drm_format_modifier &&
++               !strcmp(name, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME))))
 +            continue;
           exts[ext_count++] = name;
        }
  
 diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
-index fd393c16..8268d82f 100644
+index fd393c16..b35d4afe 100644
 --- a/src/venus/vkr_device_memory.c
 +++ b/src/venus/vkr_device_memory.c
-@@ -376,7 +376,12 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+@@ -312,10 +312,40 @@ vkr_shm_free(struct vkr_shm *shm)
+       return;
+ 
+    munmap(shm->ptr, shm->size);
+-   close(shm->fd);
++   if (shm->fd >= 0)
++      close(shm->fd);
+    free(shm);
+ }
+ 
++#ifdef __APPLE__
++#include <mach/mach.h>
++#include <mach/mach_vm.h>
++
++/* A mapping of an shm resource's memory of its own (the same pages, not a
++ * copy), so device memory imported from it stays valid whatever becomes of
++ * the resource: the guest may close the resource before its vkFreeMemory,
++ * which comes later through the ring, gets here. */
++static struct vkr_shm *
++vkr_shm_alias(void *ptr, size_t size)
++{
++   mach_vm_address_t addr = 0;
++   vm_prot_t cur, max;
++   if (mach_vm_remap(mach_task_self(), &addr, size, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
++                     (mach_vm_address_t)(uintptr_t)ptr, FALSE, &cur, &max,
++                     VM_INHERIT_NONE) != KERN_SUCCESS)
++      return NULL;
++   struct vkr_shm *shm = calloc(1, sizeof(*shm));
++   if (!shm) {
++      mach_vm_deallocate(mach_task_self(), addr, size);
++      return NULL;
++   }
++   shm->fd = -1;
++   shm->ptr = (void *)(uintptr_t)addr;
++   shm->size = size;
++   return shm;
++}
++#endif
++
+ static void
+ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+                               struct vn_command_vkAllocateMemory *args)
+@@ -337,14 +367,22 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    VkImportMemoryResourceInfoMESA *res_info = NULL;
+    void *prev_of_res_info = vkr_find_prev_struct(
+       alloc_info, VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA);
++   /* With host memory import, a resource may be shm (a blob of this context
++    * or another's, by PRIME): imported as host memory too, below. */
++   struct vkr_resource *shm_res = NULL;
+    if (prev_of_res_info) {
+       res_info = (VkImportMemoryResourceInfoMESA *)vkr_pnext_get_next(prev_of_res_info);
+-      if (!vkr_get_fd_info_from_resource_info(ctx, res_info, &local_import_info)) {
+-         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+-         return;
+-      }
++      struct vkr_resource *res = vkr_context_get_resource(ctx, res_info->resourceId);
++      if (res && res->fd_type == VIRGL_RESOURCE_FD_SHM && physical_dev->use_host_memory_import) {
++         shm_res = res;
++      } else {
++         if (!vkr_get_fd_info_from_resource_info(ctx, res_info, &local_import_info)) {
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            return;
++         }
+ 
+-      vkr_pnext_set_next(prev_of_res_info, &local_import_info);
++         vkr_pnext_set_next(prev_of_res_info, &local_import_info);
++      }
+    }
+ 
+    VkExportMemoryAllocateInfo *export_info =
+@@ -376,7 +414,58 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
     VkExportMemoryAllocateInfo local_export_info;
     VkImportMemoryHostPointerInfoEXT local_host_import;
  
 -   if ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !res_info) {
++#ifdef __APPLE__
++   if (shm_res) {
++      shm = vkr_shm_alias(shm_res->u.data, shm_res->size);
++      if (!shm) {
++         args->ret = VK_ERROR_OUT_OF_HOST_MEMORY;
++         return;
++      }
++      VkMemoryHostPointerPropertiesEXT host_props = {
++         .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
++      };
++      args->ret = dev->GetMemoryHostPointerPropertiesEXT(
++         dev->base.handle.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++         shm->ptr, &host_props);
++      if (args->ret == VK_SUCCESS &&
++          !(host_props.memoryTypeBits & (1u << alloc_info->memoryTypeIndex))) {
++         vkr_log("host memory import is unsupported for memory type %u",
++                 alloc_info->memoryTypeIndex);
++         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      }
++      if (args->ret != VK_SUCCESS) {
++         vkr_shm_free(shm);
++         return;
++      }
++      local_host_import = (VkImportMemoryHostPointerInfoEXT){
++         .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
++         .pNext = res_info->pNext,
++         .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++         .pHostPointer = shm->ptr,
++      };
++      vkr_pnext_set_next(prev_of_res_info, &local_host_import);
++      /* Whole host pages, within the resource. */
++      const uint64_t align = MAX2(physical_dev->min_imported_host_pointer_alignment,
++                                  (uint64_t)getpagesize());
++      alloc_info->allocationSize = MIN2(align64(alloc_info->allocationSize, align), shm->size);
++      /* No fd of its own to export (the guest exports an import through
++       * the resource it already has): an export request goes, as import
++       * and export together are invalid, and valid_fd_types says none. */
++      if (export_info) {
++         void *prev_of_export_info =
++            vkr_find_prev_struct(alloc_info, VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO);
++         vkr_pnext_set_next(prev_of_export_info, export_info->pNext);
++         export_info = NULL;
++      }
++   }
++#endif
++
 +   /* With host memory import, memory the guest may export (a dma-buf: WSI's
 +    * prime buffers, its sync-file probe) is host shm too, whatever its type:
 +    * shm is what an export hands out. */
@@ -355,7 +653,7 @@ index fd393c16..8268d82f 100644
        /* An implementation can support dma_buf import along with opaque fd export/import.
         * If the client driver is using external memory and requesting dma_buf, without
         * dma_buf fd export support, we must use gbm bo import path instead of forcing
-@@ -425,7 +430,15 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+@@ -425,7 +514,15 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
              }
           }
        } else if (physical_dev->use_host_memory_import) {
@@ -1323,14 +1621,76 @@ index 00000000..daf023cf
 +
 +#endif /* VKR_DIRECT_H */
 diff --git a/src/venus/vkr_image.c b/src/venus/vkr_image.c
-index e1dee8e0..721ce3b3 100644
+index e1dee8e0..c2aeeb5c 100644
 --- a/src/venus/vkr_image.c
 +++ b/src/venus/vkr_image.c
-@@ -31,7 +31,14 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+@@ -8,6 +8,44 @@
+ #include "vkr_image_gen.h"
+ #include "vkr_physical_device.h"
+ 
++/* The emulated DRM format modifier (emulate_drm_format_modifier, one:
++ * DRM_FORMAT_MOD_LINEAR): an image made with it is a linear image. Takes the
++ * modifier list out of `info`'s chain; false if what it asks for isn't the
++ * linear modifier. An explicit layout (an imported dma-buf's) stays in it:
++ * KosmicKrisp lays a linear image's rows out as far apart as it says
++ * (gpu/kosmickrisp-macwl/0005), where its own pitch can be shorter (a
++ * window not a multiple of 64 pixels wide came out sheared), and fails
++ * vkCreateImage with VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT
++ * for a layout Metal can't have, which goes back to the guest as is. */
++static bool
++vkr_linear_for_modifier(struct vkr_device *dev, VkImageCreateInfo *info)
++{
++   if (!dev || !dev->physical_device->emulate_drm_format_modifier ||
++       info->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
++      return true;
++   VkImageDrmFormatModifierListCreateInfoEXT *list =
++      vkr_unlink_struct(info, VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
++   const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit = vkr_find_struct(
++      info->pNext, VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
++   bool linear = false;
++   if (list) {
++      for (uint32_t i = 0; i < list->drmFormatModifierCount; i++)
++         linear |= list->pDrmFormatModifiers[i] == 0;
++   }
++   if (explicit)
++      linear = explicit->drmFormatModifier == 0;
++   info->tiling = VK_IMAGE_TILING_LINEAR;
++   return linear;
++}
++
++/* A memory plane (the emulated modifier's one) is the image's color. */
++static void
++vkr_plane_to_color(VkImageAspectFlags *aspect)
++{
++   if (*aspect & VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT)
++      *aspect = VK_IMAGE_ASPECT_COLOR_BIT;
++}
++
+ static void
+ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+                            struct vn_command_vkCreateImage *args)
+@@ -31,7 +69,31 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
      * situation because the app does not consider the memory external.
      */
  
 -   vkr_image_create_and_add(dispatch->data, args);
++   /* With host memory import, a dma-buf image is in host shm imported as
++    * host memory (vkr_dispatch_vkGetPhysicalDeviceImageFormatProperties2):
++    * say so to the driver, as vkr_dispatch_vkCreateBuffer does. */
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   if (dev && dev->physical_device->use_host_memory_import) {
++      VkExternalMemoryImageCreateInfo *ext = vkr_find_struct(
++         args->pCreateInfo->pNext, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
++      if (ext && (ext->handleTypes & (VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT |
++                                      VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)))
++         ext->handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
++   }
++
++   if (!vkr_linear_for_modifier(dev, (VkImageCreateInfo *)args->pCreateInfo)) {
++      args->ret = VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
++      return;
++   }
++
 +   VkFormat format = args->pCreateInfo->format;
 +   VkExtent3D extent = args->pCreateInfo->extent;
 +   struct vkr_image *img = vkr_image_create_and_add(dispatch->data, args);
@@ -1342,6 +1702,48 @@ index e1dee8e0..721ce3b3 100644
  }
  
  static void
+@@ -129,6 +191,8 @@ vkr_dispatch_vkGetImageSubresourceLayout(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   if (dev->physical_device->emulate_drm_format_modifier)
++      vkr_plane_to_color(&((VkImageSubresource *)args->pSubresource)->aspectMask);
+    vn_replace_vkGetImageSubresourceLayout_args_handle(args);
+    vk->GetImageSubresourceLayout(args->device, args->image, args->pSubresource,
+                                  args->pLayout);
+@@ -142,6 +206,8 @@ vkr_dispatch_vkGetImageSubresourceLayout2(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   if (dev->physical_device->emulate_drm_format_modifier)
++      vkr_plane_to_color(&((VkImageSubresource2 *)args->pSubresource)->imageSubresource.aspectMask);
+    vn_replace_vkGetImageSubresourceLayout2_args_handle(args);
+    vk->GetImageSubresourceLayout2(args->device, args->image, args->pSubresource,
+                                   args->pLayout);
+@@ -155,6 +221,10 @@ vkr_dispatch_vkGetDeviceImageSubresourceLayout(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   if (dev->physical_device->emulate_drm_format_modifier) {
++      vkr_linear_for_modifier(dev, (VkImageCreateInfo *)args->pInfo->pCreateInfo);
++      vkr_plane_to_color(&((VkImageSubresource2 *)args->pInfo->pSubresource)->imageSubresource.aspectMask);
++   }
+    vn_replace_vkGetDeviceImageSubresourceLayout_args_handle(args);
+    vk->GetDeviceImageSubresourceLayout(args->device, args->pInfo, args->pLayout);
+ }
+@@ -167,6 +237,12 @@ vkr_dispatch_vkGetImageDrmFormatModifierPropertiesEXT(
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vn_device_proc_table *vk = &dev->proc_table;
+ 
++   if (dev->physical_device->emulate_drm_format_modifier) {
++      /* Every image made with a modifier is linear here. */
++      args->pProperties->drmFormatModifier = 0;
++      args->ret = VK_SUCCESS;
++      return;
++   }
+    vn_replace_vkGetImageDrmFormatModifierPropertiesEXT_args_handle(args);
+    args->ret = vk->GetImageDrmFormatModifierPropertiesEXT(args->device, args->image,
+                                                           args->pProperties);
 diff --git a/src/venus/vkr_image.h b/src/venus/vkr_image.h
 index 70a98002..ad68b976 100644
 --- a/src/venus/vkr_image.h
@@ -1358,10 +1760,21 @@ index 70a98002..ad68b976 100644
  VKR_DEFINE_OBJECT_CAST(image, VK_OBJECT_TYPE_IMAGE, VkImage)
  
 diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
-index f6531e1c..c28c8e54 100644
+index f6531e1c..caeb733f 100644
 --- a/src/venus/vkr_physical_device.c
 +++ b/src/venus/vkr_physical_device.c
-@@ -372,14 +372,23 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
+@@ -326,6 +326,10 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
+          physical_dev->EXT_external_memory_host = true;
+       else if (!strcmp(props->extensionName, "VK_KHR_portability_subset"))
+          physical_dev->KHR_portability_subset = true;
++      else if (!strcmp(props->extensionName, "VK_EXT_queue_family_foreign"))
++         physical_dev->EXT_queue_family_foreign = true;
++      else if (!strcmp(props->extensionName, "VK_EXT_image_drm_format_modifier"))
++         physical_dev->EXT_image_drm_format_modifier = true;
+ 
+       if (vkr_heap_memory_percent > 0 &&
+           !strcmp(props->extensionName, "VK_EXT_memory_budget"))
+@@ -372,14 +376,46 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
                                            !physical_dev->KHR_external_memory_fd &&
                                            !physical_dev->EXT_external_memory_dma_buf;
     if (physical_dev->use_host_memory_import) {
@@ -1370,9 +1783,19 @@ index f6531e1c..c28c8e54 100644
 +       * the blob's. That puts the guest's Wayland WSI on its prime path: a
 +       * GPU copy into a linear buffer it presents as a dma-buf, which a
 +       * compositor maps, rather than a CPU copy into wl_shm. */
++      /* And VK_EXT_queue_family_foreign: Zink offers dma-bufs (GBM, EGL
++       * image export) only with it. The driver has one GPU and ignores
++       * queue family indices in barriers, so a transfer to or from the
++       * foreign queue family is a plain barrier (it's taken out of the
++       * device's extensions too, vkr_dispatch_vkCreateDevice). */
++      /* And VK_EXT_image_drm_format_modifier, with one modifier:
++       * DRM_FORMAT_MOD_LINEAR, a linear image. Zink exports an image it
++       * didn't make shareable (Xwayland's glamor pixmaps, for DRI3 and its
++       * Wayland buffers) only through it, and without it warns of
++       * incorrect rendering. */
        VkExtensionProperties *new_exts =
 -         realloc(exts, sizeof(*exts) * (advertised_count + 1));
-+         realloc(exts, sizeof(*exts) * (advertised_count + 2));
++         realloc(exts, sizeof(*exts) * (advertised_count + 4));
        if (new_exts) {
           exts = new_exts;
           strcpy(new_exts[advertised_count].extensionName,
@@ -1383,11 +1806,174 @@ index f6531e1c..c28c8e54 100644
 +                VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
 +         new_exts[advertised_count].specVersion = 1;
 +         advertised_count++;
++         if (!physical_dev->EXT_queue_family_foreign) {
++            strcpy(new_exts[advertised_count].extensionName,
++                   VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
++            new_exts[advertised_count].specVersion = 1;
++            advertised_count++;
++         }
++         if (!physical_dev->EXT_image_drm_format_modifier && !getenv("VKR_NO_DRM_MODIFIER")) {
++            strcpy(new_exts[advertised_count].extensionName,
++                   VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
++            new_exts[advertised_count].specVersion = 2;
++            advertised_count++;
++            physical_dev->emulate_drm_format_modifier = true;
++         }
        } else {
           vkr_log("failed to inject VK_KHR_external_memory_fd");
        }
+@@ -782,9 +818,77 @@ vkr_dispatch_vkGetPhysicalDeviceFormatProperties2(
+       vkr_physical_device_from_handle(args->physicalDevice);
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
++   /* The emulated modifier (see emulate_drm_format_modifier): linear, with
++    * the format's linear tiling features. */
++   VkDrmFormatModifierPropertiesListEXT *list = NULL;
++   VkDrmFormatModifierPropertiesList2EXT *list2 = NULL;
++   void *list_prev = NULL, *list2_prev = NULL;
++   if (physical_dev->emulate_drm_format_modifier) {
++      list = vkr_unlink_struct_after(args->pFormatProperties,
++                                     VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT, &list_prev);
++      list2 = vkr_unlink_struct_after(args->pFormatProperties,
++                                      VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT, &list2_prev);
++   }
++
++   /* The second list's features are 64-bit: VkFormatProperties3's, which
++    * the driver has if the guest asks for that list (both are
++    * VK_KHR_format_feature_flags2's), in the chain if the guest's isn't.
++    * (Its low bits are the 32-bit features.) */
++   VkFormatProperties3 local_props3 = {
++      .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3,
++   };
++   VkFormatProperties3 *props3 = NULL;
++   if (list2) {
++      props3 = vkr_find_struct(args->pFormatProperties->pNext,
++                               VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3);
++      if (!props3) {
++         local_props3.pNext = args->pFormatProperties->pNext;
++         args->pFormatProperties->pNext = &local_props3;
++         props3 = &local_props3;
++      }
++   }
++
+    vn_replace_vkGetPhysicalDeviceFormatProperties2_args_handle(args);
+    vk->GetPhysicalDeviceFormatProperties2(args->physicalDevice, args->format,
+                                           args->pFormatProperties);
++
++   if (props3 == &local_props3)
++      args->pFormatProperties->pNext = local_props3.pNext;
++   const VkFormatFeatureFlags linear = args->pFormatProperties->formatProperties.linearTilingFeatures;
++   const VkFormatFeatureFlags2 linear2 = (props3 ? props3->linearTilingFeatures : 0) | linear;
++   if (list) {
++      if (!linear) {
++         list->drmFormatModifierCount = 0;
++      } else if (!list->pDrmFormatModifierProperties) {
++         list->drmFormatModifierCount = 1;
++      } else if (list->drmFormatModifierCount) {
++         list->pDrmFormatModifierProperties[0] = (VkDrmFormatModifierPropertiesEXT){
++            .drmFormatModifier = 0, /* DRM_FORMAT_MOD_LINEAR */
++            .drmFormatModifierPlaneCount = 1,
++            .drmFormatModifierTilingFeatures = linear,
++         };
++         list->drmFormatModifierCount = 1;
++      }
++   }
++   /* Back where they were, the last taken out first. */
++   if (list2)
++      vkr_relink_struct(list2_prev, list2);
++   if (list)
++      vkr_relink_struct(list_prev, list);
++   if (list2) {
++      if (!linear2) {
++         list2->drmFormatModifierCount = 0;
++      } else if (!list2->pDrmFormatModifierProperties) {
++         list2->drmFormatModifierCount = 1;
++      } else if (list2->drmFormatModifierCount) {
++         list2->pDrmFormatModifierProperties[0] = (VkDrmFormatModifierProperties2EXT){
++            .drmFormatModifier = 0,
++            .drmFormatModifierPlaneCount = 1,
++            .drmFormatModifierTilingFeatures = linear2,
++         };
++         list2->drmFormatModifierCount = 1;
++      }
++   }
+ }
+ 
+ static void
+@@ -796,9 +900,55 @@ vkr_dispatch_vkGetPhysicalDeviceImageFormatProperties2(
+       vkr_physical_device_from_handle(args->physicalDevice);
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
++   /* With host memory import, a dma-buf image is a linear image in host shm
++    * imported as host memory (vkr_dispatch_vkCreateImage,
++    * vkr_dispatch_vkAllocateMemory): ask the driver about that, and tell
++    * the guest it can export and import it as a dma-buf (its fd the
++    * blob's). The driver takes only linear images in host memory. */
++   /* The emulated modifier: linear tiling. */
++   VkPhysicalDeviceImageFormatInfo2 *info = (VkPhysicalDeviceImageFormatInfo2 *)args->pImageFormatInfo;
++   if (physical_dev->emulate_drm_format_modifier &&
++       info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
++      VkPhysicalDeviceImageDrmFormatModifierInfoEXT *mod = vkr_unlink_struct(
++         info, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
++      if (!mod || mod->drmFormatModifier != 0) {
++         args->ret = VK_ERROR_FORMAT_NOT_SUPPORTED;
++         return;
++      }
++      info->tiling = VK_IMAGE_TILING_LINEAR;
++   }
++
++   VkPhysicalDeviceExternalImageFormatInfo *external = NULL;
++   VkExternalMemoryHandleTypeFlagBits guest_type = 0;
++   const VkExternalMemoryHandleTypeFlags shm_types =
++      VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT | VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
++   if (physical_dev->use_host_memory_import) {
++      external = vkr_find_struct(args->pImageFormatInfo->pNext,
++                                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
++      if (external && (external->handleType & shm_types)) {
++         guest_type = external->handleType;
++         external->handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
++      }
++   }
++
+    vn_replace_vkGetPhysicalDeviceImageFormatProperties2_args_handle(args);
+    args->ret = vk->GetPhysicalDeviceImageFormatProperties2(
+       args->physicalDevice, args->pImageFormatInfo, args->pImageFormatProperties);
++
++   if (guest_type) {
++      external->handleType = guest_type;
++      VkExternalImageFormatProperties *props = vkr_find_struct(
++         args->pImageFormatProperties->pNext, VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES);
++      if (args->ret == VK_SUCCESS && props) {
++         VkExternalMemoryProperties *mem = &props->externalMemoryProperties;
++         mem->externalMemoryFeatures = (mem->externalMemoryFeatures &
++                                        VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) |
++                                       VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
++                                       VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
++         mem->exportFromImportedHandleTypes = shm_types;
++         mem->compatibleHandleTypes = shm_types;
++      }
++   }
+ }
+ 
+ static void
+diff --git a/src/venus/vkr_physical_device.h b/src/venus/vkr_physical_device.h
+index 1da0a554..ac9d03b6 100644
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -29,6 +29,11 @@ struct vkr_physical_device {
+    bool KHR_external_semaphore_fd;
+ 
+    bool EXT_external_memory_host;
++   bool EXT_queue_family_foreign;
++   bool EXT_image_drm_format_modifier;
++   /* VK_EXT_image_drm_format_modifier for the guest, the driver without it:
++    * one modifier, DRM_FORMAT_MOD_LINEAR, a linear image (vkr_image.c). */
++   bool emulate_drm_format_modifier;
+ 
+    /* the host cannot export memory as an fd, so memory the guest may map is
+     * POSIX shm imported as host memory
 diff --git a/src/venus/vkr_queue.c b/src/venus/vkr_queue.c
-index d75a2294..b25624e3 100644
+index d75a2294..57e9139c 100644
 --- a/src/venus/vkr_queue.c
 +++ b/src/venus/vkr_queue.c
 @@ -4,6 +4,7 @@
@@ -1398,7 +1984,17 @@ index d75a2294..b25624e3 100644
  
  #include "vn_protocol_renderer_queue.h"
  
-@@ -364,6 +365,21 @@ vkr_dispatch_vkGetDeviceQueue(struct vn_dispatch_context *dispatch,
+@@ -182,6 +183,9 @@ vkr_queue_thread(void *arg)
+                                     ns_per_sec * 3);
+       }
+ 
++      if (result == VK_ERROR_DEVICE_LOST)
++         vkr_context_on_device_lost(ctx);
++
+       mtx_lock(&queue->sync_thread.mutex);
+ 
+       if (result == VK_TIMEOUT)
+@@ -364,6 +368,21 @@ vkr_dispatch_vkGetDeviceQueue(struct vn_dispatch_context *dispatch,
     return;
  }
  
@@ -1420,7 +2016,7 @@ index d75a2294..b25624e3 100644
  static void
  vkr_dispatch_vkQueueSubmit(UNUSED struct vn_dispatch_context *dispatch,
                             struct vn_command_vkQueueSubmit *args)
-@@ -372,11 +388,81 @@ vkr_dispatch_vkQueueSubmit(UNUSED struct vn_dispatch_context *dispatch,
+@@ -372,12 +391,84 @@ vkr_dispatch_vkQueueSubmit(UNUSED struct vn_dispatch_context *dispatch,
     struct vkr_queue *queue = vkr_queue_from_handle(args->queue);
     struct vn_device_proc_table *vk = &queue->device->proc_table;
  
@@ -1502,9 +2098,12 @@ index d75a2294..b25624e3 100644
 +         vk->QueueSubmit(args->queue, args->submitCount, args->pSubmits, args->fence);
 +   }
     mtx_unlock(&queue->vk_mutex);
++   if (args->ret == VK_ERROR_DEVICE_LOST)
++      vkr_context_on_device_lost(queue->context);
  }
  
-@@ -413,11 +499,55 @@ vkr_dispatch_vkQueueSubmit2(UNUSED struct vn_dispatch_context *dispatch,
+ static void
+@@ -413,12 +504,58 @@ vkr_dispatch_vkQueueSubmit2(UNUSED struct vn_dispatch_context *dispatch,
     struct vkr_queue *queue = vkr_queue_from_handle(args->queue);
     struct vn_device_proc_table *vk = &queue->device->proc_table;
  
@@ -1560,8 +2159,11 @@ index d75a2294..b25624e3 100644
 +         vk->QueueSubmit2(args->queue, args->submitCount, args->pSubmits, args->fence);
 +   }
     mtx_unlock(&queue->vk_mutex);
++   if (args->ret == VK_ERROR_DEVICE_LOST)
++      vkr_context_on_device_lost(queue->context);
  }
  
+ static void
 diff --git a/src/virgl_util.c b/src/virgl_util.c
 index b770a0a9..a2242039 100644
 --- a/src/virgl_util.c

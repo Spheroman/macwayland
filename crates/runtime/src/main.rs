@@ -200,6 +200,11 @@ fn environment() -> Vec<Vec<u8>> {
     // (docs/gpu.md, "Implicit fencing"; ~0.6 ms of a key's latency).
     if linux_abi::drm::enabled() {
         env.push(b"venus_implicit_fencing=true".to_vec());
+        // GL and GLES through Zink: Mesa's loader picks the virgl driver
+        // for a virtio-gpu node, which finds no virgl context on it (Venus
+        // only) and falls back to llvmpipe without a word (EGL, GLX and
+        // GBM alike; docs/gpu.md, "Real apps").
+        env.push(b"MESA_LOADER_DRIVER_OVERRIDE=zink".to_vec());
     }
     // MACWL_ENV_<NAME>=value sets <NAME> for the guest (replacing the above):
     // without --root, say, PATH=Linux tools, since the Mac's /bin holds Mac

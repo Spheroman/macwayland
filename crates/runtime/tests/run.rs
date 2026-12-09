@@ -278,6 +278,43 @@ fn guest_filesystem() {
     assert_eq!(exit, Exit::Code(0));
 }
 
+/// Bytes this process has written to disk (the kernel's count; writeback of
+/// mapped files isn't charged to it, but `write` and `fsync` are).
+fn disk_written() -> u64 {
+    let mut ri: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+    let r = unsafe { libc::proc_pid_rusage(std::process::id() as i32, libc::RUSAGE_INFO_V2, (&mut ri as *mut libc::rusage_info_v2).cast()) };
+    assert_eq!(r, 0);
+    ri.ri_diskio_byteswritten
+}
+
+/// A whole file copied with `copy_file_range` into a new one, as Proton
+/// copies its DLLs into a prefix at each launch, is an APFS clone: the copy
+/// (fsynced) writes next to nothing, where writing the source took all of it.
+#[test]
+#[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
+fn whole_file_copy_is_a_clone() {
+    use std::io::Write;
+    const LEN: usize = 8 << 20;
+    let dir = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(dir.path()).unwrap();
+    let (src, dst) = (dir.join("d3d11.dll"), dir.join("pfx-d3d11.dll"));
+    let before = disk_written();
+    let mut f = std::fs::File::create(&src).unwrap();
+    f.write_all(&(0..LEN).map(|i| (i * 31 % 253) as u8).collect::<Vec<_>>()).unwrap();
+    f.sync_all().unwrap();
+    drop(f);
+    let made = disk_written() - before;
+
+    let before = disk_written();
+    let (exit, out) = run_with(&guest("copyrange"), &[b"copyrange", src.as_os_str().as_encoded_bytes(), dst.as_os_str().as_encoded_bytes()], Process::new("/"));
+    let copied = disk_written() - before;
+    assert_eq!(String::from_utf8_lossy(&out), format!("copyrange ok, {LEN} bytes in 1 calls\n"));
+    assert_eq!(exit, Exit::Code(0));
+    println!("disk writes: making the source {} KiB, copying it {} KiB", made >> 10, copied >> 10);
+    assert!(made >= LEN as u64, "the counter sees writes: {made}");
+    assert!(copied < LEN as u64 / 8, "{copied} bytes written for the copy");
+}
+
 /// The Wayland data path under the hypervisor: the guest sends a memfd over a
 /// host Unix socket; the host maps it, sees the guest's frame, and writes into
 /// the same memory, which the guest then sees.
@@ -357,6 +394,64 @@ fn gpu_setup() -> impl Fn() -> std::process::Command {
         cmd.env("MACWL_ENV_VK_ICD_FILENAMES", mesa.join("share/vulkan/icd.d/virtio_icd.aarch64.json"));
         cmd
     }
+}
+
+/// With the GPU on, its sysfs (`/sys/dev`, `/sys/class`, `/sys/bus`) leaves
+/// the rest of the root's `/sys` alone: a Steam root has the CPU topology
+/// in `/sys/devices/system/cpu`, which arm64 Wine builds the registry's
+/// processor keys from (FEX's ARM64EC layer stops without them).
+#[test]
+#[ignore = "needs nix and gpu/build.sh (virglrenderer, KosmicKrisp)"]
+fn the_gpus_sysfs_leaves_the_roots_own() {
+    let gpu = gpu_setup();
+    let cat = std::path::PathBuf::from(linux_package("coreutils")).join("bin/cat");
+    let root = tempfile::tempdir().unwrap();
+    let cpu = root.path().join("sys/devices/system/cpu");
+    std::fs::create_dir_all(&cpu).unwrap();
+    std::fs::write(cpu.join("online"), "0-3\n").unwrap();
+    let out = gpu()
+        .arg("--root")
+        .arg(root.path())
+        .args(["--bind", "/nix:/nix"])
+        .arg(&cat)
+        .args(["/sys/devices/system/cpu/online", "/sys/dev/char/226:128/device/vendor", "/sys/bus/pci/devices/0000:00:02.0/device"])
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout, "0-3\n0x1af4\n0x1050\n", "stderr: {stderr}");
+}
+
+/// VK_EXT_image_drm_format_modifier, which KosmicKrisp lacks, as
+/// virglrenderer offers it: one modifier, DRM_FORMAT_MOD_LINEAR, a linear
+/// image (gpu/modifiers.c). Zink exports an image it didn't make
+/// shareable, as Xwayland's glamor pixmaps are for DRI3, only through it.
+/// Its format query also checks the reply's chain keeps the guest's order
+/// (Venus's decoder faulted when it didn't).
+#[test]
+#[ignore = "needs nix and gpu/build.sh (virglrenderer, KosmicKrisp)"]
+fn drm_format_modifiers_are_linear() {
+    let gpu = gpu_setup();
+    let out = gpu().arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/gpu/modifiers-linux")).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.starts_with("modifiers ok"), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// Images and timeline semaphores shared between two devices of a process,
+/// as Wine shares a D3D11 texture and its keyed mutex's fence with another
+/// device (gpu/shareimage.c), through the shared-images layer
+/// (gpu/sharedimages.c): without it Venus shares neither an optimal image
+/// nor a timeline semaphore.
+#[test]
+#[ignore = "needs nix and gpu/build.sh (virglrenderer, KosmicKrisp)"]
+fn images_and_semaphores_are_shared_between_devices() {
+    let gpu = gpu_setup();
+    let out = gpu()
+        .env("MACWL_ENV_VK_ADD_IMPLICIT_LAYER_PATH", concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/gpu/layer"))
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/gpu/shareimage-linux"))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.ends_with("shareimage ok\n"), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
 }
 
 /// A GPU context's worker dying (Metal aborts a process on misuse: why it's
@@ -495,6 +590,171 @@ fn venus_through_the_render_node() {
     let passed = text.lines().find(|l| l.trim_start().starts_with("Passed:")).unwrap_or_else(|| panic!("no totals: {text}"));
     assert!(text.lines().any(|l| l.trim_start().starts_with("Failed:") && l.contains(" 0/")), "{passed}\n{}", text.lines().filter(|l| l.contains("Fail")).collect::<Vec<_>>().join("\n"));
     assert!(!passed.contains(" 0/"), "{passed}");
+}
+
+/// macwl-compositor, headless, in `dir` (its frames dumped there as
+/// `frame-N.ppm`, its log in `compositor.log`), for GPU clients.
+fn headless_compositor(dir: &std::path::Path) -> std::process::Child {
+    use std::time::{Duration, Instant};
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let built = std::process::Command::new("cargo").args(["build", "-q", "-p", "macwl-compositor"]).current_dir(root).status().unwrap();
+    assert!(built.success());
+    let log = std::fs::File::create(dir.join("compositor.log")).unwrap();
+    let compositor = std::process::Command::new(format!("{root}/target/debug/macwl-compositor"))
+        .current_dir(dir)
+        .env("XDG_RUNTIME_DIR", dir)
+        .env("RUST_LOG", "info")
+        .stderr(std::process::Stdio::null())
+        .stdout(log)
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !dir.join("wayland-mac").exists() {
+        assert!(start.elapsed() < Duration::from_secs(10), "no compositor");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    compositor
+}
+
+/// A package's other output (`dev`, say), as [`linux_package`].
+fn linux_package_output(name: &str, output: &str) -> std::path::PathBuf {
+    let out = std::process::Command::new("nix")
+        .args(["build", &format!("nixpkgs#legacyPackages.aarch64-linux.{name}.{output}"), "--max-jobs", "0", "--no-link", "--print-out-paths"])
+        .output()
+        .expect("nix");
+    assert!(out.status.success(), "nix build {name}.{output}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap().trim().into()
+}
+
+/// GL through the GPU as real apps find it (docs/gpu.md, "Real apps"):
+/// Firefox's GPU probe (`gfxtest glx -w`, what it decides WebRender's
+/// hardware path by) gets EGL on Wayland with Zink on Venus, not llvmpipe
+/// (macwl-run picks Zink for Mesa's loader: Mesa's choice for a virtio-gpu
+/// node, virgl, finds no virgl context), the GPU as a PCI device
+/// (`/sys/bus/pci`: libpci exits without it), and the render node.
+/// `eglGetDisplay` on a `wl_display` works only with `mincore`, which
+/// libglvnd and Mesa use to tell platforms apart.
+#[test]
+#[ignore = "needs nix and gpu/build.sh (virglrenderer, KosmicKrisp)"]
+fn firefoxs_gpu_probe_finds_zink_on_venus() {
+    let gpu = gpu_setup();
+    let dir = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(dir.path()).unwrap();
+    let mut compositor = headless_compositor(&dir);
+    let firefox = std::path::PathBuf::from(linux_package("firefox-unwrapped"));
+    let mesa = std::path::PathBuf::from(linux_package("mesa"));
+    let libs = ["libglvnd", "pciutils"].map(|p| std::path::PathBuf::from(linux_package(p)).join("lib").display().to_string()).join(":");
+    let out = gpu()
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env("WAYLAND_DISPLAY", "wayland-mac")
+        // What nixpkgs' wrapper (or NixOS's /run/opengl-driver) would give it.
+        .env("MACWL_ENV_LD_LIBRARY_PATH", libs)
+        .env("MACWL_ENV___EGL_VENDOR_LIBRARY_FILENAMES", mesa.join("share/glvnd/egl_vendor.d/50_mesa.json"))
+        .arg(firefox.join("lib/firefox/gfxtest"))
+        .args(["glx", "-w"])
+        .output()
+        .unwrap();
+    let _ = compositor.kill();
+    let _ = compositor.wait();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let report = format!("{text}\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{report}");
+    assert!(text.contains("PCI_VENDOR_ID\n0x1af4\nPCI_DEVICE_ID\n0x1050"), "{report}");
+    assert!(text.contains("DRI_DRIVER\nzink"), "{report}");
+    assert!(text.lines().any(|l| l.starts_with("zink Vulkan") && l.contains("Virtio-GPU Venus")), "{report}");
+    assert!(text.contains("DRM_RENDERDEVICE\n/dev/dri/renderD128"), "{report}");
+    assert!(!text.contains("ERROR"), "{report}");
+}
+
+/// GBM's dma-bufs between processes (docs/gpu.md, "Real apps"), as Firefox
+/// shares its WebGL frames: `gpu/gbmshare.c` makes two linear buffers
+/// (`GBM_BO_USE_LINEAR`; Zink makes them only with VK_EXT_queue_family_foreign,
+/// which virglrenderer offers, and KosmicKrisp renders to linear images
+/// only with our patch), writes a pattern of each one's own into it, and
+/// sends their fds to a child with a render node it closes at once (as
+/// Xwayland answers DRI3Open). The child makes its GBM device on that node
+/// (an fd with no GPU context: PRIME imports there too; the node itself,
+/// device 226:128, not the `/dev/null` its host fd is), imports both (the
+/// blobs another context made: host memory over the same pages) and reads
+/// each one's pattern back: each import its own blob, though macOS gives
+/// every shm object the same device and inode.
+#[test]
+#[ignore = "needs nix and gpu/build.sh (virglrenderer, KosmicKrisp)"]
+fn gbm_dma_bufs_between_processes() {
+    let gpu = gpu_setup();
+    let mesa = std::path::PathBuf::from(linux_package("mesa"));
+    let out = gpu()
+        .env("MACWL_ENV_GBM_BACKENDS_PATH", mesa.join("lib/gbm"))
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/gpu/gbmshare-linux"))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.starts_with("gbmshare ok"), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// GTK 4 on the GPU (docs/gpu.md, "Real apps"): nixpkgs' widget factory
+/// draws its window with GSK's GL renderer (EGL, Zink on Venus) and with its
+/// Vulkan renderer (Venus), each frame a GPU blob shared with the
+/// compositor (a dma-buf: whole 16 KiB pages), and the frame has the
+/// widgets in it (not one colour).
+#[test]
+#[ignore = "needs nix and gpu/build.sh (virglrenderer, KosmicKrisp)"]
+fn gtk4_draws_with_gl_and_vulkan() {
+    use std::time::{Duration, Instant};
+    let gpu = gpu_setup();
+    let bash = std::path::PathBuf::from(linux_package("bash"));
+    let factory = linux_package_output("gtk4", "dev").join("bin/gtk4-widget-factory");
+    let mesa = std::path::PathBuf::from(linux_package("mesa"));
+    // What GTK apps expect NixOS to have set (as scripts/session.sh).
+    let data = ["adwaita-icon-theme", "hicolor-icon-theme"].map(|p| std::path::PathBuf::from(linux_package(p)).join("share").display().to_string()).join(":");
+    let pixbuf = std::path::PathBuf::from(linux_package("librsvg")).join("lib/gdk-pixbuf-2.0/2.10.0/loaders.cache");
+    let gst = std::path::PathBuf::from(linux_package("gst_all_1.gst-plugins-base")).join("lib/gstreamer-1.0");
+    for (renderer, name) in [("gl", "GskGLRenderer"), ("vulkan", "GskVulkanRenderer")] {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(dir.path()).unwrap();
+        let mut compositor = headless_compositor(&dir);
+        let mut app = gpu()
+            .env("XDG_RUNTIME_DIR", &dir)
+            .env("WAYLAND_DISPLAY", "wayland-mac")
+            .env("MACWL_ENV___EGL_VENDOR_LIBRARY_FILENAMES", mesa.join("share/glvnd/egl_vendor.d/50_mesa.json"))
+            .env("MACWL_ENV_XDG_DATA_DIRS", &data)
+            .env("MACWL_ENV_GDK_PIXBUF_MODULE_FILE", &pixbuf)
+            .env("MACWL_ENV_GST_PLUGIN_SYSTEM_PATH_1_0", &gst)
+            .env("MACWL_ENV_GSK_RENDERER", renderer)
+            .env("MACWL_ENV_GSK_DEBUG", "renderer")
+            .arg(bash.join("bin/bash"))
+            .arg(&factory)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(dir.join("app.err")).unwrap())
+            .spawn()
+            .unwrap();
+        // Until it has drawn a few frames (or 60 s).
+        let start = Instant::now();
+        while !dir.join("frame-2.ppm").exists() && start.elapsed() < Duration::from_secs(60) && app.try_wait().unwrap().is_none() {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        unsafe { libc::kill(app.id() as i32, libc::SIGTERM) };
+        let start = Instant::now();
+        while app.try_wait().unwrap().is_none() {
+            if start.elapsed() > Duration::from_secs(10) {
+                let _ = app.kill();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = compositor.kill();
+        let _ = compositor.wait();
+        let err = std::fs::read_to_string(dir.join("app.err")).unwrap();
+        let log = std::fs::read_to_string(dir.join("compositor.log")).unwrap();
+        assert!(err.contains(&format!("Using renderer '{name}'")), "{renderer}: {err}");
+        let frame = std::fs::read(dir.join("frame-2.ppm")).unwrap_or_else(|e| panic!("{renderer}: no frames: {e}\n{err}"));
+        // PPM: three header lines, then RGB.
+        let px = frame.splitn(4, |&b| b == b'\n').nth(3).unwrap();
+        let colours: std::collections::HashSet<&[u8]> = px.chunks(3).collect();
+        assert!(colours.len() > 100, "{renderer}: {} colours", colours.len());
+        let lens: Vec<usize> = log.lines().filter_map(|l| l.split("pool_len=").nth(1)?.trim().parse().ok()).collect();
+        assert!(!lens.is_empty() && lens.iter().all(|l| l % 16384 == 0), "{renderer}: {lens:?}");
+    }
 }
 
 /// B2: the unmodified Rust Wayland client, built for Linux, opens a window on
@@ -665,6 +925,18 @@ fn private_file_mapping_sees_changes() {
     assert!(out.status.success());
 }
 
+/// Reads and writes of a regular file move all they're asked to, however
+/// long, as Wine's loader needs of pread: see guest/bigio.c.
+#[test]
+#[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
+fn long_file_reads_are_whole() {
+    let path = format!("{}/../../target/guest/bigio", env!("CARGO_MANIFEST_DIR"));
+    let path = std::fs::canonicalize(path).expect("run scripts/build-guest.sh first");
+    let out = macwl_run().arg(&path).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "bigio ok\n", "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success());
+}
+
 /// Threads: mutexes and condition variables (futex), joins (CLEARTID), TLS,
 /// thread ids, a signal to one thread blocked in read(), 48 threads at once,
 /// fork and exec from a threaded process, exit() from a thread: see
@@ -676,6 +948,185 @@ fn threads() {
     let path = std::fs::canonicalize(path).expect("run scripts/build-guest.sh first");
     let out = macwl_run().arg(&path).arg(&path).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), "threads ok\n", "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success());
+}
+
+/// x86's memory model (TSO) for a thread that asks (Asahi's
+/// `PR_SET_MEM_MODEL`, linux_abi::mem_model), by `ACTLR_EL1.EnTSO`: a
+/// message-passing litmus test (guest/tso.c) sees stores out of order
+/// without it and never with it; an exec goes back to the default;
+/// `MACWL_TSO=1` gives every thread TSO, `MACWL_TSO=0` none.
+#[test]
+#[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
+fn tso_memory_model() {
+    let path = format!("{}/../../target/guest/tso", env!("CARGO_MANIFEST_DIR"));
+    let path = std::fs::canonicalize(path).expect("run scripts/build-guest.sh first");
+    let run = |arg: Option<&str>, env: Option<&str>| {
+        let mut cmd = macwl_run();
+        cmd.env_remove("MACWL_TSO");
+        if let Some(v) = env {
+            cmd.env("MACWL_TSO", v);
+        }
+        cmd.arg(&path).args(arg);
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let fields: Vec<String> = stdout.split_whitespace().map(String::from).collect();
+        (out.status.code(), fields, String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let (code, f, err) = run(None, None);
+    assert_eq!((code, f[0].as_str()), (Some(0), "default"), "stderr: {err}");
+    assert!(f[1].parse::<u64>().unwrap() > 0, "Arm's model reorders: {f:?}");
+    for (arg, env) in [(Some("tso"), None), (None, Some("1"))] {
+        let (code, f, err) = run(arg, env);
+        assert_eq!((code, f[0].as_str(), f[1].as_str()), (Some(0), "tso", "0"), "{arg:?} MACWL_TSO={env:?}: stderr: {err}");
+    }
+    let (code, f, err) = run(Some("exec"), None);
+    assert_eq!((code, f[0].as_str()), (Some(0), "default"), "after exec: stderr: {err}");
+    let (code, _, err) = run(Some("tso"), Some("0"));
+    assert_eq!(code, Some(2), "MACWL_TSO=0: no TSO to ask for: {err}");
+}
+
+/// User namespaces, as an unprivileged process makes them: util-linux's
+/// `unshare -U -r` maps the user to root (it writes `/proc/self/uid_map`,
+/// `setgroups` and `gid_map`, then execs `id`, which keeps root's
+/// capabilities), `--map-current-user` to the user's own ids, and a bare
+/// `-U` leaves the overflow id; namespaces nest; a mount namespace needs
+/// privilege, which the user namespace gives (`--propagation unchanged`:
+/// no `mount`).
+#[test]
+#[ignore = "needs nix"]
+fn user_namespaces() {
+    let unshare = linux_package_output("util-linux", "bin").join("bin/unshare");
+    let cu = std::path::PathBuf::from(linux_package("coreutils")).join("bin");
+    let run = |args: &[&str]| {
+        let out = macwl_run().arg(&unshare).args(args).output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let id = cu.join("id");
+    let id = id.to_str().unwrap();
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    let (code, out, err) = run(&["-U", "-r", id, "-u"]);
+    assert_eq!((code, out.as_str()), (Some(0), "0\n"), "{err}");
+    let (_, out, _) = run(&["-U", "-r", id, "-g"]);
+    assert_eq!(out, "0\n");
+    let (_, out, err) = run(&["--user", "--map-current-user", id, "-u"]);
+    assert_eq!(out, format!("{uid}\n"), "{err}");
+    let (_, out, _) = run(&["--user", "--map-current-user", id, "-g"]);
+    assert_eq!(out, format!("{gid}\n"));
+    let (_, out, _) = run(&["-U", id, "-u"]);
+    assert_eq!(out, "65534\n");
+    let cat = cu.join("cat");
+    let (_, out, err) = run(&["-U", "-r", unshare.to_str().unwrap(), "-U", "-r", cat.to_str().unwrap(), "/proc/self/uid_map"]);
+    assert_eq!(out, "         0          0          1\n", "{err}");
+    let readlink = cu.join("readlink");
+    let (code, out, err) = run(&["-U", "-r", "-m", "-i", "-u", "--propagation", "unchanged", readlink.to_str().unwrap(), "/proc/self/ns/mnt"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.starts_with("mnt:[") && out != "mnt:[4026531841]\n", "a mount namespace of its own: {out}");
+    let (code, _, err) = run(&["-m", "--propagation", "unchanged", id]);
+    assert_eq!(code, Some(1), "unprivileged: {err}");
+    assert!(err.contains("Operation not permitted"), "{err}");
+}
+
+/// bubblewrap (as Steam's pressure-vessel runs it) builds a container in a
+/// guest root: a user namespace, its tmpfs root and the two pivots, binds
+/// of directories and a file, read-only ones (EROFS), `--dev`, `--proc` and
+/// a `--tmpfs`, and its mountinfo; the root outside is left as it was.
+#[test]
+#[ignore = "needs nix"]
+fn bubblewrap_builds_a_container() {
+    let bwrap = std::path::PathBuf::from(linux_package("bubblewrap")).join("bin/bwrap");
+    let cu = std::path::PathBuf::from(linux_package("coreutils")).join("bin");
+    let sh = std::path::PathBuf::from(linux_package("bash")).join("bin/bash");
+    let root = tempfile::tempdir().unwrap();
+    let r = root.path();
+    for dir in ["tmp", "etc", "nix", "usr/lib"] {
+        std::fs::create_dir_all(r.join(dir)).unwrap();
+    }
+    std::fs::write(r.join("usr/lib/f"), "in usr\n").unwrap();
+    std::fs::write(r.join("etc/resolv.conf"), "nameserver 1.1.1.1\n").unwrap();
+    std::fs::write(r.join("etc/secret"), "").unwrap();
+    let script = format!(
+        "export PATH={}; pwd; cat lib/f /etc/resolv.conf; ls /etc; echo x > /usr/lib/g || echo erofs; echo y > /tmp/y && cat /tmp/y; echo z > /dev/null && echo null; ls /dev/pts >/dev/null && echo pts; readlink /proc/self/root; cut -d' ' -f5 /proc/self/mountinfo | tr '\\n' ' '",
+        cu.display()
+    );
+    let out = macwl_run()
+        .arg("--root")
+        .arg(r)
+        .args(["--bind", "/nix:/nix"])
+        .arg(&bwrap)
+        .args(["--unshare-user", "--ro-bind", "/usr", "/usr", "--ro-bind", "/nix", "/nix", "--bind", "/etc/resolv.conf", "/etc/resolv.conf"])
+        .args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--chdir", "/usr"])
+        .arg(&sh)
+        .args(["-c", &script])
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    let want = "/usr\nin usr\nnameserver 1.1.1.1\nresolv.conf\nerofs\ny\nnull\npts\n/\n/ /usr /nix /etc/resolv.conf /dev /dev/null /dev/zero /dev/full /dev/random /dev/urandom /dev/tty /dev/pts /proc /tmp ";
+    assert_eq!(stdout, want, "stderr: {stderr}");
+    assert!(stderr.contains("Read-only file system"), "{stderr}");
+    assert!(!r.join("tmp/y").exists() && !r.join("usr/lib/g").exists());
+}
+
+/// User reads of the ID registers, emulated as Linux does (HWCAP_CPUID):
+/// FEX asks the CPU what it has so. See guest/cpuid.c.
+#[test]
+#[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
+fn id_registers_read_from_user_mode() {
+    let path = format!("{}/../../target/guest/cpuid", env!("CARGO_MANIFEST_DIR"));
+    let path = std::fs::canonicalize(path).expect("run scripts/build-guest.sh first");
+    let out = macwl_run().arg(&path).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "cpuid ok\n", "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success());
+}
+
+/// MACWL_SAMPLE=1 reports where a thread spinning in the guest is, though
+/// it makes no system call. See guest/spin.c.
+#[test]
+#[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
+fn sample_reports_a_spinning_thread() {
+    let path = format!("{}/../../target/guest/spin", env!("CARGO_MANIFEST_DIR"));
+    let path = std::fs::canonicalize(path).expect("run scripts/build-guest.sh first");
+    let out = macwl_run().arg(&path).env("MACWL_SAMPLE", "1").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "spun\n");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("macwl-run: sample pid ") && err.contains(": pc 0x"), "stderr: {err}");
+    assert!(out.status.success());
+}
+
+/// poll on a regular file at its end returns at once, as on Linux, also
+/// when the wait would park (busy threads, two CPUs). See guest/pollfile.c.
+#[test]
+#[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
+fn poll_on_a_regular_file_at_its_end() {
+    let path = format!("{}/../../target/guest/pollfile", env!("CARGO_MANIFEST_DIR"));
+    let path = std::fs::canonicalize(path).expect("run scripts/build-guest.sh first");
+    let out = macwl_run().arg(&path).arg("4").env("MACWL_CPUS", "2").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "pollfile ok\n", "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success());
+}
+
+/// libc lists the network through netlink (if_nameindex, getifaddrs) and
+/// the SIOCGIF ioctls (if_nametoindex). See guest/netlink.c.
+#[test]
+#[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
+fn netlink_lists_the_network() {
+    let path = format!("{}/../../target/guest/netlink", env!("CARGO_MANIFEST_DIR"));
+    let path = std::fs::canonicalize(path).expect("run scripts/build-guest.sh first");
+    let out = macwl_run().arg(&path).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "netlink ok\n", "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success());
+}
+
+/// Cache maintenance on code pages not yet touched, or made read-execute,
+/// isn't a write fault. See guest/icache.c.
+#[test]
+#[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
+fn cache_maintenance_is_no_write() {
+    let path = format!("{}/../../target/guest/icache", env!("CARGO_MANIFEST_DIR"));
+    let path = std::fs::canonicalize(path).expect("run scripts/build-guest.sh first");
+    let out = macwl_run().arg(&path).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "icache ok\n", "stderr: {}", String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success());
 }
 
@@ -2321,4 +2772,136 @@ fn one_window_for_a_library_in_many_processes() {
     let one = mappings(1);
     assert!(one >= 1, "the file is mapped in the host");
     assert_eq!(mappings(30), one, "30 processes, as many host mappings as for one");
+}
+
+/// mremap of private and shared memory (guest/mremap.c).
+#[test]
+#[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
+fn mremap_grows_moves_and_shares() {
+    let path = format!("{}/../../target/guest/mremap", env!("CARGO_MANIFEST_DIR"));
+    let path = std::fs::canonicalize(path).expect("run scripts/build-guest.sh first");
+    let out = macwl_run().arg(&path).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout.trim(), "ok", "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// Threads that wake each other through futexes, more than there are CPUs
+/// (guest/jobbench.c, as a game engine's job threads): waits park and
+/// wakes queue the woken tasks, and that keeps up with the same work on
+/// fewer threads than CPUs. (A waker once evicted CPUs, its own among
+/// them, with signals sent under the run queue's lock, and every task
+/// queued woke every idle CPU: 2% of the rate.) And it ends on time: the
+/// pairs, woken in turn without end, once kept the main thread (preempted
+/// while it made them) off the CPUs for minutes.
+#[test]
+#[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
+fn more_threads_than_cpus_keep_up() {
+    let path = format!("{}/../../target/guest/jobbench", env!("CARGO_MANIFEST_DIR"));
+    let path = std::fs::canonicalize(path).expect("run scripts/build-guest.sh first");
+    let rate = |pairs: &str| {
+        let started = std::time::Instant::now();
+        let out = macwl_run().arg(&path).args([pairs, "2", "3"]).output().unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(15), "{pairs} pairs for 3 s took {:?}", started.elapsed());
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        let n: f64 = text.split(": ").nth(1).and_then(|r| r.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{text}"));
+        n
+    };
+    let (few, many) = (rate("4"), rate("32"));
+    assert!(many >= few / 4.0, "32 pairs: {many:.0} round trips/s, 4 pairs: {few:.0}");
+}
+
+/// Unix stream sockets have Linux's buffers (212992 bytes), not macOS's
+/// 8 KiB (guest/unixbw.c): an X client's image went through 8 KiB at a
+/// time, the client and the server each woken for every piece (a 9 MB
+/// software-rendered frame: ~3,900 times).
+#[test]
+#[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
+fn unix_stream_sockets_have_linuxs_buffers() {
+    let path = format!("{}/../../target/guest/unixbw", env!("CARGO_MANIFEST_DIR"));
+    let path = std::fs::canonicalize(path).expect("run scripts/build-guest.sh first");
+    let out = macwl_run().arg(&path).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.starts_with("sndbuf 212992 rcvbuf 212992:"), "{text}{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// Epoll waits that park, ended by their timeout or an event about as
+/// often, keep their epoll set working (guest/epollpark.c): closing a parked
+/// wait's dup of the set's kqueue while a waiter thread took its event once
+/// broke the kqueue for good (EBADF from every later epoll_wait).
+#[test]
+#[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
+fn epoll_waits_that_park_keep_their_set() {
+    let path = format!("{}/../../target/guest/epollpark", env!("CARGO_MANIFEST_DIR"));
+    let path = std::fs::canonicalize(path).expect("run scripts/build-guest.sh first");
+    let out = macwl_run().arg(&path).args(["128", "32", "30"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.trim_end().ends_with(", errors 0"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// poll reports hang-ups as Linux does: POLLHUP whatever was asked,
+/// POLLRDHUP when asked (guest/pollhup.c; FEXServer waits so).
+#[test]
+#[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
+fn poll_reports_hangups() {
+    let path = format!("{}/../../target/guest/pollhup", env!("CARGO_MANIFEST_DIR"));
+    let path = std::fs::canonicalize(path).expect("run scripts/build-guest.sh first");
+    let out = macwl_run().arg(&path).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "pipe-open n=0 revents=0\npipe-pri-rdhup n=1 revents=0x2010\npipe-in n=1 revents=0x11\nsock-pri-rdhup n=1 revents=0x2010\n"
+    );
+}
+
+/// The vDSO (src/vdso.rs) answers clock_gettime without a system call, from
+/// the counter EL0 reads, which agrees with the system call's
+/// CLOCK_MONOTONIC on every CPU (guest/clocks.c; musl, linked statically,
+/// finds the vDSO through AT_SYSINFO_EHDR). As a system call it took ~1 µs.
+#[test]
+#[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
+fn the_vdso_tells_the_time() {
+    let path = format!("{}/../../target/guest/clocks", env!("CARGO_MANIFEST_DIR"));
+    let path = std::fs::canonicalize(path).expect("run scripts/build-guest.sh first");
+    let out = macwl_run().arg(&path).arg("8").output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let num = |after: &str| -> f64 {
+        let rest = text.split(after).nth(1).unwrap_or_else(|| panic!("{text}"));
+        rest.trim_start().split(' ').next().and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{text}"))
+    };
+    let (each, lo, hi) = (num("clock_gettime"), num("min"), num("max"));
+    assert!(each < 400.0, "{text}");
+    assert!(lo > -1e6 && hi < 1e6, "{text}");
+    let out = macwl_run().env("MACWL_VDSO", "0").arg(&path).arg("2").output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("counter - monotonic"), "without the vDSO: {}", String::from_utf8_lossy(&out.stdout));
+}
+
+/// madvise(MADV_DONTNEED) over the vDSO leaves its image (it once read as
+/// zeros, and the next clock_gettime crashed), and its data page, which the
+/// host writes for every process, can't be made writable; the same after an
+/// execve, which maps them into a VM that runs already (guest/vdso.c).
+#[test]
+#[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
+fn the_vdso_survives_dontneed_and_its_data_stays_read_only() {
+    let path = format!("{}/../../target/guest/vdso", env!("CARGO_MANIFEST_DIR"));
+    let path = std::fs::canonicalize(path).expect("run scripts/build-guest.sh first");
+    let out = macwl_run().arg(&path).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout.trim(), "ok", "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// A task woken from a wait goes ahead of busy ones (src/sched.rs,
+/// `WAKE_SLICE`): with more spinning threads than CPUs, a futex round trip
+/// (guest/wakebench.c) takes about a short slice, not a turn behind each
+/// spinner's 10 ms slice (it took ~20 ms with 24 spinners on 18 CPUs).
+#[test]
+#[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
+fn woken_tasks_go_ahead_of_busy_ones() {
+    let path = format!("{}/../../target/guest/wakebench", env!("CARGO_MANIFEST_DIR"));
+    let path = std::fs::canonicalize(path).expect("run scripts/build-guest.sh first");
+    for mode in ["futex", "pipe-proc"] {
+        let out = macwl_run().env("MACWL_CPUS", "2").arg(&path).args([mode, "200", "4"]).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        // "MODE p50 p99 mean", in µs.
+        let p50: f64 = text.split_whitespace().nth(1).and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{text}{}", String::from_utf8_lossy(&out.stderr)));
+        assert!(p50 < 5000.0, "{mode} with 4 spinners on 2 CPUs: {text}");
+    }
 }

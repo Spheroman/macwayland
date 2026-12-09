@@ -1,0 +1,16 @@
+{
+    "file_format_version": "1.2.0",
+    "layer": {
+        "name": "VK_LAYER_MACWL_shared_images",
+        "type": "GLOBAL",
+        "library_path": "./libVkLayer_MACWL_shared_images.so",
+        "api_version": "1.4.0",
+        "implementation_version": "1",
+        "description": "Shared optimal images as linear ones, as Venus shares them (macwl)",
+        "functions": {
+            "vkGetInstanceProcAddr": "macwl_shared_images_GetInstanceProcAddr",
+            "vkGetDeviceProcAddr": "macwl_shared_images_GetDeviceProcAddr"
+        },
+        "disable_environment": { "DISABLE_MACWL_SHARED_IMAGES": "1" }
+    }
+}

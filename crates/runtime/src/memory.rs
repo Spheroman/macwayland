@@ -354,6 +354,15 @@ pub struct AddressSpace {
     tlb_stale: bool,
     /// Pages shared copy on write that it has made its own, so far.
     cow_breaks: u64,
+    /// Private pages whose contents came from a file or from us rather than
+    /// starting as zeros (the loaded program's and dynamic linker's
+    /// segments, the signal trampoline), as sorted, disjoint `[start, end)`
+    /// ranges. `madvise(DONTNEED)` leaves them be: on Linux these pages are
+    /// a file's, and dropping them reads the file again, where here they'd
+    /// read as zeros. FEX drops the page after a reservation that ends where
+    /// its program begins, and lost its ELF header and the start of its
+    /// symbol table ("undefined symbol: , version GLIBCXX_3.4.11").
+    filled: Vec<(u64, u64)>,
 }
 
 impl AddressSpace {
@@ -375,12 +384,14 @@ impl AddressSpace {
             brk: MIN_ADDR,
             tlb_stale: false,
             cow_breaks: 0,
+            filled: Vec::new(),
         };
         // Where signal handlers without their own return path return to.
         let tramp = crate::signal::TRAMPOLINE_VA;
         space.vmas.insert(tramp, tramp + PAGE_SIZE, prot::READ | prot::EXEC, Backing::Private);
         let code: Vec<u8> = crate::signal::TRAMPOLINE.iter().flat_map(|i| i.to_le_bytes()).collect();
         space.poke(tramp, &code).map_err(|_| oom(OutOfMemory))?;
+        space.mark_filled(tramp, tramp + PAGE_SIZE);
         Ok(space)
     }
 
@@ -433,6 +444,7 @@ impl AddressSpace {
             brk: self.brk,
             tlb_stale: false,
             cow_breaks: 0,
+            filled: self.filled.clone(),
         };
         self.tlb_stale = true;
         self.user.fork_into(&mut self.phys, &child.user, &mut child.phys)?;
@@ -485,6 +497,9 @@ impl AddressSpace {
             let bits = if (vcpu.sys_reg(ID_AA64MMFR0_EL1)? >> 4) & 0xf == 0b0010 { 16 } else { 8 };
             ASID_BITS.store(bits, Ordering::Relaxed);
         }
+        if !linux_abi::mem_model::probed() {
+            linux_abi::mem_model::set_supported(vcpu.probe_tso());
+        }
         assert!(self.asid < 1 << ASID_BITS.load(Ordering::Relaxed), "ASID {} too big for this CPU", self.asid);
         // Attr0: normal memory, write-back read/write-allocate.
         vcpu.set_sys_reg(MAIR_EL1, 0xff)?;
@@ -516,6 +531,8 @@ impl AddressSpace {
             | (1 << 12)  // I: instruction cacheable
             | (1 << 14)  // DZE: EL0 may use DC ZVA
             | (1 << 15)  // UCT: EL0 may read CTR_EL0
+            | (1 << 16)  // nTWI: EL0's WFI doesn't trap, as on Linux
+            | (1 << 18)  // nTWE: nor WFE (FEX waits with it in spin loops)
             | (1 << 26); // UCI: EL0 cache maintenance
         vcpu.set_sys_reg(SCTLR_EL1, sctlr)?;
         self.ran = true;
@@ -585,6 +602,40 @@ impl AddressSpace {
     pub fn set_brk_start(&mut self, addr: u64) {
         self.brk_start = page_up(addr).unwrap();
         self.brk = self.brk_start;
+    }
+
+    /// Say the pages of `[start, end)` hold contents that aren't zeros
+    /// (see `filled`): the loader's segments, from their files.
+    pub fn mark_filled(&mut self, start: u64, end: u64) {
+        let (start, end) = (page_down(start), page_up(end).unwrap_or(USER_TOP));
+        if start >= end {
+            return;
+        }
+        self.unmark_filled(start, end);
+        let at = self.filled.partition_point(|&(s, _)| s < start);
+        self.filled.insert(at, (start, end));
+    }
+
+    /// The pages of `[start, end)` hold contents of their own no more (unmapped,
+    /// or mapped over).
+    fn unmark_filled(&mut self, start: u64, end: u64) {
+        if !self.filled.iter().any(|&(s, e)| s < end && start < e) {
+            return;
+        }
+        let mut kept = Vec::with_capacity(self.filled.len() + 1);
+        for &(s, e) in &self.filled {
+            if e <= start || end <= s {
+                kept.push((s, e));
+                continue;
+            }
+            if s < start {
+                kept.push((s, start));
+            }
+            if end < e {
+                kept.push((end, e));
+            }
+        }
+        self.filled = kept;
     }
 
     /// Copy `data` into mapped memory regardless of its protection (for the
@@ -708,7 +759,16 @@ impl AddressSpace {
             .map(|(s, v)| (s.max(addr), v.end.min(end)))
             .collect();
         for (s, e) in private {
-            if self.user.unmap_range(&mut self.phys, s, e) {
+            // Less the pages filled from a file (see `filled`), which keep
+            // what they hold.
+            let mut at = s;
+            for &(fs, fe) in self.filled.iter().filter(|&&(fs, fe)| fs < e && s < fe) {
+                if at < fs && self.user.unmap_range(&mut self.phys, at, fs) {
+                    self.tlb_stale = true;
+                }
+                at = at.max(fe);
+            }
+            if at < e && self.user.unmap_range(&mut self.phys, at, e) {
                 self.tlb_stale = true;
             }
         }
@@ -720,6 +780,7 @@ impl AddressSpace {
     fn unmap(&mut self, start: u64, end: u64) {
         let shown = self.windows_shown(start, end);
         self.vmas.remove(start, end);
+        self.unmark_filled(start, end);
         if self.user.unmap_range(&mut self.phys, start, end) {
             self.tlb_stale = true;
         }
@@ -878,6 +939,21 @@ impl AddressSpace {
         if p & prot::WRITE != 0 && !writable {
             return -errno::EACCES;
         }
+        self.mmap_window(hint, len, p, flags, host_fd, offset, writable)
+    }
+
+    /// A shared mapping that can never be made writable, whatever `host_fd`
+    /// allows: the vDSO's data page, which the host writes for every process
+    /// (`mprotect` of Linux's vvar to writable is EACCES too).
+    pub fn mmap_shared_read_only(&mut self, hint: u64, len: u64, flags: u64, host_fd: RawFd, offset: u64) -> i64 {
+        let Some(len) = page_up(len).filter(|&l| l > 0 && l <= USER_TOP) else { return -errno::ENOMEM };
+        self.mmap_window(hint, len, prot::READ, flags, Some(host_fd), offset, false)
+    }
+
+    /// Map `len` bytes of a window of `host_fd` (or of new shared anonymous
+    /// memory), `writable` or not.
+    #[allow(clippy::too_many_arguments)]
+    fn mmap_window(&mut self, hint: u64, len: u64, p: u64, flags: u64, host_fd: Option<RawFd>, offset: u64, writable: bool) -> i64 {
         // Placed first: making room (MAP_FIXED) releases unused windows.
         let addr = match self.place(hint, len, flags) {
             Ok(addr) => addr,
@@ -973,6 +1049,152 @@ impl AddressSpace {
                 Err(now) => old = now,
             }
         }
+    }
+
+    /// `mremap`: shrink a mapping, grow it where it is, or (MREMAP_MAYMOVE,
+    /// MREMAP_FIXED) move it. The old range must lie in one region. Private
+    /// memory that moves is copied; a shared or file mapping is mapped again
+    /// from what its window maps, so it stays the same memory (wineserver
+    /// grows its session's shared memory so).
+    pub fn mremap(&mut self, old: u64, old_len: u64, new_len: u64, flags: u64, new_addr: u64) -> i64 {
+        const MAYMOVE: u64 = 1;
+        const FIXED: u64 = 2;
+        const DONTUNMAP: u64 = 4;
+        if flags & !(MAYMOVE | FIXED | DONTUNMAP) != 0 || !old.is_multiple_of(PAGE_SIZE) {
+            return -errno::EINVAL;
+        }
+        if flags & (FIXED | DONTUNMAP) != 0 && flags & MAYMOVE == 0 {
+            return -errno::EINVAL;
+        }
+        let (Some(old_len), Some(new_len)) = (page_up(old_len), page_up(new_len)) else { return -errno::EINVAL };
+        if old_len == 0 || new_len == 0 || new_len > USER_TOP {
+            return -errno::EINVAL;
+        }
+        let Some((start, vma)) = self.vmas.find(old) else { return -errno::EFAULT };
+        if old.checked_add(old_len).is_none_or(|end| end > vma.end) {
+            return -errno::EFAULT;
+        }
+        // Where the region's page at `va` comes from, for mapping more of it.
+        let source = |me: &Self, va: u64| vma.shared_pa(start, va).and_then(|pa| me.machine.windows().source(pa));
+        if flags & FIXED == 0 {
+            if new_len <= old_len {
+                if new_len < old_len {
+                    self.unmap(old + new_len, old + old_len);
+                }
+                return old as i64;
+            }
+            // Grown where it is, if what follows is free.
+            let (tail, tail_end) = (old + old_len, old + new_len);
+            if tail_end <= USER_TOP && self.vmas.is_free(tail, tail_end) {
+                match vma.backing {
+                    Backing::Private => {
+                        self.vmas.insert(tail, tail_end, vma.prot, Backing::Private);
+                        return old as i64;
+                    }
+                    Backing::Shared { .. } | Backing::File { .. } => {
+                        // The whole of it is mapped again, from one window:
+                        // a tail in a window of its own would be a region
+                        // of its own, and the next mremap of the whole
+                        // (wineserver grows its session's memory again and
+                        // again) would find the old range in two.
+                        if let Some((fd, off, writable)) = source(self, old) {
+                            let shared = matches!(vma.backing, Backing::Shared { .. });
+                            let made = self.machine.windows().create(Some(fd), off, new_len, writable && shared);
+                            if let Ok((window, ipa)) = made {
+                                self.use_window(window);
+                                if vma.shared_pa(start, old) != Some(ipa) {
+                                    let shown = self.windows_shown(old, old + old_len);
+                                    self.vmas.remove(old, old + old_len);
+                                    if self.user.unmap_range(&mut self.phys, old, old + old_len) {
+                                        self.tlb_stale = true;
+                                    }
+                                    let backing = if shared { Backing::Shared { ipa } } else { Backing::File { ipa } };
+                                    self.vmas.insert(old, tail_end, vma.prot, backing);
+                                    self.release_unused_windows(shown);
+                                } else {
+                                    // The window shows the tail already.
+                                    let backing = if shared { Backing::Shared { ipa: ipa + old_len } } else { Backing::File { ipa: ipa + old_len } };
+                                    self.vmas.insert(tail, tail_end, vma.prot, backing);
+                                }
+                                return old as i64;
+                            }
+                        }
+                    }
+                }
+            }
+            if flags & MAYMOVE == 0 {
+                return -errno::ENOMEM;
+            }
+        }
+        let target = if flags & FIXED != 0 {
+            if !new_addr.is_multiple_of(PAGE_SIZE) || (new_addr < old + old_len && old < new_addr + new_len) {
+                return -errno::EINVAL;
+            }
+            match self.place(new_addr, new_len, mm::MAP_FIXED) {
+                Ok(a) => a,
+                Err(e) => return e,
+            }
+        } else {
+            match self.vmas.find_free_top_down(new_len, MIN_ADDR, MMAP_BASE) {
+                Some(a) => a,
+                None => return -errno::ENOMEM,
+            }
+        };
+        let kept = old_len.min(new_len);
+        match vma.backing {
+            Backing::Shared { .. } | Backing::File { .. } if let Some((fd, off, writable)) = source(self, old) => {
+                let shared = matches!(vma.backing, Backing::Shared { .. });
+                let made = self.machine.windows().create(Some(fd), off, new_len, writable && shared);
+                let (window, ipa) = match made {
+                    Ok(w) => w,
+                    Err(e) => return -e,
+                };
+                self.use_window(window);
+                let backing = if shared { Backing::Shared { ipa } } else { Backing::File { ipa } };
+                self.vmas.insert(target, target + new_len, vma.prot, backing);
+            }
+            _ => {
+                // Private memory (or a window with nothing to map again):
+                // a copy, a page at a time, of the pages that hold
+                // something (a private page never touched reads as zeros
+                // where it goes too).
+                self.vmas.insert(target, target + new_len, vma.prot, Backing::Private);
+                let mut page = [0u8; PAGE_SIZE as usize];
+                for at in (0..kept).step_by(PAGE_SIZE as usize) {
+                    if vma.backing == Backing::Private && self.user.lookup(&self.phys, old + at).is_none() {
+                        continue;
+                    }
+                    if self.peek(old + at, &mut page).is_err() || self.copy_in(target + at, &page, None).is_err() {
+                        self.unmap(target, target + new_len);
+                        return -errno::ENOMEM;
+                    }
+                }
+            }
+        }
+        self.unmap(old, old + old_len);
+        if flags & DONTUNMAP != 0 {
+            // The old range stays mapped, empty.
+            self.vmas.insert(old, old + old_len, vma.prot, Backing::Private);
+        }
+        target as i64
+    }
+
+    /// Read mapped memory whatever its protection.
+    fn peek(&self, addr: u64, buf: &mut [u8]) -> Result<(), Fault> {
+        let mut done = 0;
+        while done < buf.len() {
+            let va = addr + done as u64;
+            let (start, vma) = self.vmas.find(va).ok_or(Fault { addr: va })?;
+            let page = page_down(va);
+            let off = va - page;
+            let n = ((PAGE_SIZE - off) as usize).min(buf.len() - done);
+            match vma.shared_pa(start, page).or_else(|| self.user.lookup(&self.phys, page)) {
+                Some(pa) => unsafe { std::ptr::copy_nonoverlapping(self.ptr(pa + off), buf[done..].as_mut_ptr(), n) },
+                None => buf[done..done + n].fill(0),
+            }
+            done += n;
+        }
+        Ok(())
     }
 
     pub fn munmap(&mut self, addr: u64, len: u64) -> i64 {
@@ -1085,6 +1307,9 @@ impl GuestMemory for Space {
     }
     fn munmap(&self, addr: u64, len: u64) -> i64 {
         self.lock().munmap(addr, len)
+    }
+    fn mremap(&self, old: u64, old_len: u64, new_len: u64, flags: u64, new_addr: u64) -> i64 {
+        self.lock().mremap(old, old_len, new_len, flags, new_addr)
     }
     fn mprotect(&self, addr: u64, len: u64, p: u64) -> i64 {
         self.lock().mprotect(addr, len, p)
@@ -1245,6 +1470,34 @@ mod tests {
         assert_eq!(read_byte(&s, a + 0x1000).unwrap(), 0, "reads as zero, still mapped");
         assert_eq!(read_byte(&s, a).unwrap(), 7);
         assert_eq!(s.discard(a + 0x10_0000, 0x1000), -errno::ENOMEM, "unmapped");
+    }
+
+    #[test]
+    fn discard_keeps_a_loaded_segment_until_it_is_mapped_over() {
+        let mut s = space();
+        let a = 0x40_0000;
+        s.map_segment(a, a + 0x2000, prot::READ).unwrap();
+        s.poke(a, &[9; 0x2000]).unwrap();
+        s.mark_filled(a, a + 0x2000);
+        let free = mmap(&mut s, 0x1000, RW);
+        s.write(free, &[7; 0x1000]).unwrap();
+        // A reservation that ends where the program begins, dropped a page
+        // too far (FEX does).
+        assert_eq!(s.mmap_anonymous(a - 0x3000, 0x3000, 0, mm::MAP_PRIVATE | mm::MAP_ANONYMOUS | mm::MAP_FIXED_NOREPLACE), (a - 0x3000) as i64);
+        assert_eq!(s.discard(a - 0x3000, 0x4000), 0);
+        s.flushed();
+        assert_eq!(read_byte(&s, a).unwrap(), 9, "the program's first page as loaded");
+        assert_eq!(read_byte(&s, a + 0x1000).unwrap(), 9);
+        assert_eq!(s.discard(free, 0x1000), 0);
+        s.flushed();
+        assert_eq!(read_byte(&s, free).unwrap(), 0, "anonymous memory still goes");
+        // Mapped over, it's anonymous memory like any other.
+        assert_eq!(s.mmap_anonymous(a, 0x1000, RW, mm::MAP_PRIVATE | mm::MAP_ANONYMOUS | mm::MAP_FIXED), a as i64);
+        s.write(a, &[5; 0x1000]).unwrap();
+        assert_eq!(s.discard(a, 0x2000), 0);
+        s.flushed();
+        assert_eq!(read_byte(&s, a).unwrap(), 0);
+        assert_eq!(read_byte(&s, a + 0x1000).unwrap(), 9);
     }
 
     #[test]
@@ -1595,5 +1848,48 @@ mod tests {
             s.write(a + 0x2fff, &[9]).unwrap();
             assert_eq!(read_byte(&s, a + 0x2fff).unwrap(), 9);
         }
+
+        /// A shared mapping grown where it is, again and again (wineserver's
+        /// session memory): one region each time, so the next mremap finds
+        /// the old range whole.
+        #[test]
+        fn shared_mappings_grow_in_place_again_and_again() {
+            let f = pages(16);
+            let file = f.reopen().unwrap();
+            let mut s = space();
+            let a = s.mmap_anonymous(0, 0x10000, 0, mm::MAP_PRIVATE | mm::MAP_ANONYMOUS) as u64;
+            assert_eq!(s.munmap(a + 0x1000, 0xf000), 0);
+            let fixed = SHARED | mm::MAP_FIXED;
+            assert_eq!(s.mmap_shared(a, 0x1000, RW, fixed, Some(file.as_raw_fd()), 0), a as i64);
+            s.write(a + 1, b"x").unwrap();
+            for pages in 2..=16 {
+                assert_eq!(s.mremap(a, (pages - 1) * 0x1000, pages * 0x1000, 1, 0), a as i64, "{pages} pages");
+                assert_eq!(read_byte(&s, a + (pages - 1) * 0x1000).unwrap(), b'a' + pages as u8 - 1);
+            }
+            assert_eq!(read_byte(&s, a + 1).unwrap(), b'x');
+            assert_eq!(s.regions().iter().filter(|r| r.shared).count(), 1);
+            assert_eq!(s.window_ranges().len(), 1, "the smaller windows went");
+        }
+    }
+
+    /// Private memory that moves keeps what it holds, and pages never
+    /// touched stay unpopulated.
+    #[test]
+    fn mremap_moves_only_pages_that_hold_something() {
+        let mut s = space();
+        let a = mmap(&mut s, 0x100000, RW);
+        s.write(a + 0x5000, b"kept").unwrap();
+        let flags = mm::MAP_PRIVATE | mm::MAP_ANONYMOUS | mm::MAP_FIXED_NOREPLACE;
+        assert_eq!(s.mmap_anonymous(a + 0x100000, 0x1000, 0, flags), (a + 0x100000) as i64, "in the way");
+        let used = s.frames_in_use();
+        let b = s.mremap(a, 0x100000, 0x200000, 1, 0);
+        assert!(b > 0 && b as u64 != a, "{b:#x}");
+        let b = b as u64;
+        let mut buf = [0; 4];
+        s.read(b + 0x5000, &mut buf).unwrap();
+        assert_eq!(&buf, b"kept");
+        assert_eq!(read_byte(&s, b + 0x80000).unwrap(), 0);
+        s.flushed();
+        assert!(s.frames_in_use() <= used + 3, "{} frames, from {used}", s.frames_in_use());
     }
 }

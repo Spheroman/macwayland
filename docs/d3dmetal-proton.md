@@ -1,6 +1,7 @@
 # Windows games: Proton with D3DMetal for graphics
 
-Status: design (2026-11-01). Steps 0–2 done: D3DMetal runs in a plain Mac
+Status (2026-11-25): steps 0–3 done; step 3 on the Mac host so far (see
+**Step 3**). Steps 0–2 (2026-11-01): D3DMetal runs in a plain Mac
 process through d3dmetal-native, its frames reach macwl-compositor as
 ordinary `wl_shm` buffers, and a Linux program under macwl-run drives it
 through a command ring in shared memory (below). Depends on FEX running under
@@ -240,9 +241,9 @@ macwl-run doesn't have); libraries come from the guest root.
    textures; see **Presenting**.
 2. **The tunnel, without Wine** (done, 2026-11-01): the broker, the ring,
    and a D3D12 heap over a guest memfd; see **Step 2** below.
-3. **Proxy DLLs, D3D11.** Under arm64 Wine with Windows-on-ARM test
-   programs: a triangle, then a D3D11 sample suite. Present through
-   Wine's Wayland driver.
+3. **Proxy DLLs, D3D11** (done on the Mac host, 2026-11-25): x86-64 PE
+   DLLs, since Steam's Proton is x86-64; see **Step 3**. Next for it:
+   the same DLLs in Proton under FEX in macwl.
 4. **FEX** (its own track): x86-64 Linux programs, then arm64 Wine with
    FEX for x86 Windows code.
 5. **Proton-D3DMetal.** The Proton fork; a DRM-free DX11 game through umu.
@@ -277,6 +278,112 @@ command needed a KICK (533 for 2531 commands). A game submits continuously
 and would keep it awake; tuning the spin (or spinning only while frames
 are in flight) is for when there's real traffic to measure.
 
+## Step 3, 2026-11-25
+
+What Steam does on arm64 changed the plan: it installs the **x86-64** Proton
+and runs all of it, Wine included, under FEX (docs/steam.md). So the proxy
+DLLs are **x86-64 PE**, built with mingw, and talk to the helper from pure
+PE code, with no Wine unixlib and no Wine source tree. They load into the
+Proton Steam installs as they are; their serialization runs emulated, which
+an ARM64EC build in an arm64 Proton would avoid later.
+
+Code: `experiments/d3d-proxy` (not in the repo, like steps 1–2): a
+generator reads mingw-w64's d3d11/dxgi IDL (90 interfaces, 383 methods;
+258 forwarded as generated, 154 hand-written, 81 stubs that log once),
+`mwd_d3d.dll` with `d3d11.dll` and `dxgi.dll` forwarding to it, and the
+helper `mwd-helper` (x86_64, d3dmetal-native, D3DMetal 4.0b3 from GPTK 4.0
+beta 3).
+
+- **Transport**: Wine has no Winsock AF_UNIX (WSAEAFNOSUPPORT; upstream
+  neither), so the proxy reaches the broker over TCP on 127.0.0.1 with a
+  token the broker writes next to its socket (`$MWD_SOCKET.tcp`, 0600).
+  The ring is a file under `/tmp` (`Z:\tmp\…`), mapped by the game with
+  CreateFileMapping (Wine maps writable shared views `MAP_SHARED`) and by
+  the helper, which unlinks it.
+- **Presenting**: the swap chain lives in the guest; the helper opens
+  textures over slots of a second shared file (d3dmetal-native's shared
+  texture import, with our fd), so D3DMetal renders into the guest's
+  pages, and the guest copies the frame to the window with
+  `StretchDIBits`. Zero-copy Wayland comes later.
+- **Results**, in Whisky's x86_64 Wine under Rosetta on the M5 Pro: a
+  ping through the ring takes 0.5 µs awake, 90 µs when the helper must be
+  woken (a Winsock `send`, a wineserver round trip); a triangle shows in
+  its window; an 8-test D3D11 suite passes (textures, every Map mode,
+  queries, deferred contexts, compute, swap chain resize and fullscreen).
+- **Throughput**, 10k draws a frame at 1280×720, offscreen:
+
+  | Per draw | Whisky's D3DMetal (in process) | Proxy |
+  |---|---|---|
+  | Map a constant buffer + Draw | 676–776 fps | 566–619 fps |
+  | UpdateSubresource + Draw | 655–729 | 545–610 |
+  | + 4 redundant state sets | 626–629 | 567–585 |
+  | Draw only | 1373–1377 | 1061–1302 |
+
+  The game's thread spends no more time submitting than in process; the
+  limit is the helper's one thread (about 90 ns a command, against 40 ns
+  for D3DMetal called directly). Filtering redundant state in the guest
+  and publishing the ring in batches got it there.
+- **D3DMetal 4.0b3**: `d3d12-atomic64` still fails as with 3.0 (64-bit
+  atomics give 0). No timestamp or pipeline-statistics queries.
+
+**In macwl** (2026-11-25): the same DLLs, unchanged, in Steam's x86-64 Proton
+under FEX in `macwl-run`, inside the Steam Linux Runtime container, with the
+broker on the host (`mwd-helper --broker /tmp/mwd-macwl/sock`;
+`MWD_SOCKET` and `WINEDLLOVERRIDES=d3d11,dxgi=n,b` in the game's
+environment). TCP to 127.0.0.1 and the shared files in `/tmp` work as they
+are. The triangle renders (read back through GDI), and at 1280×720:
+
+| | Whisky's D3DMetal (in process, Mac) | Proxy, Mac host | Proxy, macwl (Proton + FEX) |
+|---|---|---|---|
+| 10k draws, Map + Draw, offscreen | 676–776 fps | 566–619 | 480–502 |
+| 10k draws, Draw only, offscreen | 1373–1377 | 1061–1302 | 1019 |
+| 1k draws, Map + Draw, offscreen | 4330 | 3278 | 2992 |
+| 10k draws, Map + Draw, presented | 120 (display-paced) | 516–544 | 421 |
+| 10 draws, presented | 120 (display-paced) | 2300–4000 (640×480) | 1444 |
+
+So FEX's emulation of the game's side costs 10–20% here; presenting
+through GDI, winex11 and Xwayland (MIT-SHM) costs about 0.2 ms a frame.
+"Presented" in macwl is to the headless compositor. One trap on the way:
+System V shared memory belongs to one `macwl-run` (its processes share
+it, another `macwl-run`'s don't), so an X client started in a second
+`macwl-run` against the first one's Xwayland can't use MIT-SHM, and Wine
+then waits ~250 ms a frame for the image. Games started by Steam are in
+Steam's `macwl-run`.
+
+**A game: Blue Prince** (2026-11-25; Unity, Direct3D 11, x86-64 Windows
+build), through Steam's x86-64 Proton under FEX, with the three DLLs in its
+directory and `-force-d3d11`. It loads (about three minutes with a release
+`macwl-run`) and draws its main menu, the 3D scene and all, as the Mac
+build does. On the way: Wine reads PE sections whole, and UnityPlayer's
+`.text` past 16 MiB came out zeroed until `read` and `pread` of regular
+files did too (in the runtime); the proxy took a NULL blend factor in
+`OMSetBlendState` ({1,1,1,1}, as D3D11 says) and kept a blob across the
+ring's wrap (PAD) for the command that uses it.
+
+At the menu, 1920×1200 (the Xwayland screen), on the M5 Pro:
+
+| | fps | per frame |
+|---|---|---|
+| Proxy in macwl, sync interval 1 (paced to 60 by the proxy) | 60 | helper 0.2 ms, GDI 0.2–0.6 ms |
+| Proxy in macwl, `MWD_NOVSYNC=1` (sync interval ignored) | 210–256 | the same |
+| Mac build (Unity on Metal), its own window, 1800×1130 | 120 (the display's) | GPU 4.83 ms (Metal HUD, median; p95 4.89) |
+
+The Mac build's GPU time puts it at about 200 fps unpaced, so the Windows
+build through D3DMetal, Proton, FEX and the proxy draws the menu about as
+fast, at a slightly larger size. Not the same measure (presents per
+second, against GPU time at the display's pace), and the menu is light:
+play is untried (headless runs have no input). CPU at 60 fps: `macwl-run`
+(the game's threads under FEX) 1.0–1.15 cores, the helper 0.14, the
+compositor 0.22–0.25; the Mac build at 120 fps, 0.43.
+
+Running unpaced found a runtime bug: after one to five minutes every
+`epoll_wait` of wineserver's said EBADF, and no client's request was
+answered again (fixed: parked waits' dups; docs/steam.md, Deadlock, which
+stopped the same way). Unpaced for 15 minutes since, it doesn't stop.
+`MWD_NOVSYNC=1` (the proxy's) ignores the sync interval; `MWD_DEBUG=1`
+logs the frame rate every 60 presents (`OutputDebugString`, in Proton's
+log).
+
 ## Tests
 
 - The helper replays recorded command streams (a test program's capture)
@@ -292,11 +399,25 @@ are in flight) is for when there's real traffic to measure.
 
 ## Open questions
 
-- **TSO.** FEX needs x86's memory ordering. Apple's cores have a hardware
-  mode for it (Rosetta uses it); can a Hypervisor.framework guest turn it
-  on? Without it FEX orders memory in software, which is much slower for
-  multithreaded games. Decides whether this is fast or a curiosity; worth
-  testing early, though it's FEX's problem more than this design's.
+- **TSO.** Answered (2026-11-24): yes. FEX needs x86's memory ordering,
+  and Apple's cores have a hardware mode for it (`ACTLR_EL1.EnTSO`, bit
+  1; Rosetta uses it). Hypervisor.framework exposes that bit and nothing
+  else of the register: `HV_SYS_REG_ACTLR_EL1` (0xc081, macOS 15+,
+  documented in the SDK's `hv_vcpu_types.h`). On the M5 Pro it sticks
+  when read back, and it works: a message-passing litmus test
+  (`crates/runtime/guest/tso.c`: one thread stores data then flag, the
+  other loads flag then data) sees the data older than the flag in
+  ~40% of 400M reads without it and in none with it. macwl-run gives it
+  to a thread that asks with Asahi Linux's prctl, which FEX already
+  uses there: `PR_SET_MEM_MODEL` (0x4d4d444c) with
+  `PR_SET_MEM_MODEL_TSO`, `PR_GET_MEM_MODEL` (0x6d4d444c); per thread,
+  inherited by `clone` and `fork`, the default again after `execve`
+  (`linux_abi::mem_model`; the core sets the vCPU's bit whenever the
+  thread it runs wants another model). Opt-in only: a program that
+  doesn't ask runs as before. `MACWL_TSO=1` gives every thread TSO,
+  `MACWL_TSO=0` takes the prctl away. Test `tso_memory_model`. So FEX
+  under macwl-run can run x86 code without a barrier at each access,
+  as on Asahi.
 - Pacing for real games: the waitable object and `Present`'s sync
   interval against the compositor's frame callbacks.
 - 64-bit atomics (step 0): a D3DMetal bug or an M5 one, and whether a

@@ -106,6 +106,13 @@ pub fn open_named(name: &[u8], flags: i32, mode: u32) -> Result<OwnedFd, i64> {
     Ok(fd)
 }
 
+/// For `open_named` read-only: the same object open for writing, if this
+/// user may (see `OpenFile::writable_twin`).
+pub fn writable_twin(name: &[u8]) -> Option<OwnedFd> {
+    let fd = unsafe { libc::shm_open(host_name(name).as_ptr(), libc::O_RDWR, 0) };
+    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
 pub fn unlink_named(name: &[u8]) -> Result<(), i64> {
     let name = host_name(name);
     if unsafe { libc::shm_unlink(name.as_ptr()) } < 0 { Err(last_errno()) } else { Ok(()) }

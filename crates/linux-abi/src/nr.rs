@@ -19,6 +19,7 @@ pub const INOTIFY_ADD_WATCH: u64 = 27;
 pub const INOTIFY_RM_WATCH: u64 = 28;
 pub const IOCTL: u64 = 29;
 pub const FLOCK: u64 = 32;
+pub const MKNODAT: u64 = 33;
 pub const MKDIRAT: u64 = 34;
 pub const UNLINKAT: u64 = 35;
 pub const FACCESSAT: u64 = 48;
@@ -49,6 +50,11 @@ pub const CLOCK_GETRES: u64 = 114;
 pub const SCHED_GETSCHEDULER: u64 = 120;
 pub const SCHED_GETPARAM: u64 = 121;
 pub const SCHED_GETAFFINITY: u64 = 123;
+pub const PERSONALITY: u64 = 92;
+pub const GETCPU: u64 = 168;
+pub const OPENAT2: u64 = 437;
+pub const MOUNT_SETATTR: u64 = 442;
+pub const EXECVEAT: u64 = 281;
 pub const SCHED_GET_PRIORITY_MAX: u64 = 125;
 pub const SCHED_GET_PRIORITY_MIN: u64 = 126;
 pub const SETPRIORITY: u64 = 140;
@@ -93,6 +99,14 @@ pub const GETEUID: u64 = 175;
 pub const GETGID: u64 = 176;
 pub const GETEGID: u64 = 177;
 pub const GETTID: u64 = 178;
+pub const SEMGET: u64 = 190;
+pub const SEMCTL: u64 = 191;
+pub const SEMTIMEDOP: u64 = 192;
+pub const SEMOP: u64 = 193;
+pub const SHMGET: u64 = 194;
+pub const SHMCTL: u64 = 195;
+pub const SHMAT: u64 = 196;
+pub const SHMDT: u64 = 197;
 pub const SOCKET: u64 = 198;
 pub const CONNECT: u64 = 203;
 pub const SENDMSG: u64 = 211;
@@ -101,6 +115,7 @@ pub const RECVMMSG: u64 = 243;
 pub const SENDMMSG: u64 = 269;
 pub const BRK: u64 = 214;
 pub const MUNMAP: u64 = 215;
+pub const MREMAP: u64 = 216;
 pub const MMAP: u64 = 222;
 pub const MPROTECT: u64 = 226;
 pub const PRLIMIT64: u64 = 261;
@@ -121,16 +136,23 @@ pub const FUTEX_REQUEUE: u64 = 456;
 pub const FADVISE64: u64 = 223;
 pub const STATX: u64 = 291;
 pub const RSEQ: u64 = 293;
+pub const UNSHARE: u64 = 97;
+pub const SETNS: u64 = 268;
+pub const SETGROUPS: u64 = 159;
 
 pub const SYMLINKAT: u64 = 36;
 pub const LINKAT: u64 = 37;
 pub const RENAMEAT: u64 = 38;
+pub const UMOUNT2: u64 = 39;
+pub const MOUNT: u64 = 40;
+pub const PIVOT_ROOT: u64 = 41;
 pub const STATFS: u64 = 43;
 pub const FSTATFS: u64 = 44;
 pub const TRUNCATE: u64 = 45;
 pub const FTRUNCATE: u64 = 46;
 pub const FALLOCATE: u64 = 47;
 pub const FCHDIR: u64 = 50;
+pub const CHROOT: u64 = 51;
 pub const FCHMOD: u64 = 52;
 pub const FCHMODAT: u64 = 53;
 pub const FCHOWNAT: u64 = 54;
@@ -168,6 +190,7 @@ pub const SIGALTSTACK: u64 = 132;
 pub const GETTIMEOFDAY: u64 = 169;
 pub const SYSINFO: u64 = 179;
 pub const MADVISE: u64 = 233;
+pub const MINCORE: u64 = 232;
 pub const CLOCK_NANOSLEEP: u64 = 115;
 pub const CAPGET: u64 = 90;
 pub const TIMES: u64 = 153;
@@ -272,6 +295,24 @@ mod tests {
             (INOTIFY_ADD_WATCH, "inotify_add_watch"),
             (INOTIFY_RM_WATCH, "inotify_rm_watch"),
             (IOCTL, "ioctl"),
+            (MKNODAT, "mknodat"),
+            (SEMGET, "semget"),
+            (SEMCTL, "semctl"),
+            (SEMTIMEDOP, "semtimedop"),
+            (SEMOP, "semop"),
+            (PERSONALITY, "personality"),
+            (GETCPU, "getcpu"),
+            (OPENAT2, "openat2"),
+            (UMOUNT2, "umount2"),
+            (MOUNT, "mount"),
+            (PIVOT_ROOT, "pivot_root"),
+            (CHROOT, "chroot"),
+            (MOUNT_SETATTR, "mount_setattr"),
+            (EXECVEAT, "execveat"),
+            (SHMGET, "shmget"),
+            (SHMCTL, "shmctl"),
+            (SHMAT, "shmat"),
+            (SHMDT, "shmdt"),
             (FLOCK, "flock"),
             (MKDIRAT, "mkdirat"),
             (UNLINKAT, "unlinkat"),
@@ -348,6 +389,7 @@ mod tests {
             (RECVMSG, "recvmsg"),
             (BRK, "brk"),
             (MUNMAP, "munmap"),
+            (MREMAP, "mremap"),
             (MMAP, "mmap"),
             (MPROTECT, "mprotect"),
             (PRLIMIT64, "prlimit64"),

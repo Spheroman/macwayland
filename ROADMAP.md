@@ -165,7 +165,9 @@ from a static Linux binary.
    reach the bound home directory, and `..`/`*at()` tricks reach any host
    file. For untrusted binaries, run `macwl-run` under a macOS sandbox
    profile (not done yet).
-   Not yet: a vDSO (glibc falls back on system calls), the user's own
+   A vDSO (`crates/runtime/src/vdso.rs`): `clock_gettime` and
+   `gettimeofday` read the counter in the guest, ~70 ns instead of a
+   ~1 µs system call. Not yet: the user's own
    entry in the root's `/etc/passwd`, `/proc/self/mounts` (`df` warns).
    `MACWL_STRACE=1` logs every system call, for finding what a program needs
    (`MACWL_STRACE=PATH`: to `PATH.PID`, a file per process).
@@ -395,7 +397,8 @@ from a static Linux binary.
     commits at once, the shell's GPU waits for the client's fence, told by
     macwl-run over a socket) ~0.5 ms (key → GPU done p50; docs/gpu.md);
     for a full-screen client, ~0.4 ms with its frames drawn by the GPU
-    worker straight into the shell's drawable (~1.1 composited).
+    worker straight into the shell's drawable (~1.1 composited). Step 5
+    under way (2026-11-24): GTK 4 and Firefox on the GPU (item 12).
 12. **Real apps.** In progress. Done: `epoll` (on kqueue; a fork child gets
     its own kqueue watching the same fds), `eventfd` and `timerfd` (kqueue
     based, so epoll can watch them), pseudo-terminals (`/dev/ptmx` with
@@ -466,15 +469,50 @@ from a static Linux binary.
     - fontconfig had no `Sans` (GTK's default), so "Sans" was Hiragino;
     - `flock`, `readahead`, `getpriority` and the `sched_get*` queries.
     Still unimplemented, not in the way yet: `quotactl`, `ioprio_get`,
-    `pidfd_open`, `capget`, `prctl(PR_SET_TIMERSLACK)`. One process
-    ends with "unexpected VM exit: reason 3" when the run is killed (not
-    looked at yet). Its sandbox
+    `pidfd_open`, `capget`, `prctl(PR_SET_TIMERSLACK)`. "Unexpected VM
+    exit: reason 3" (Hypervisor.framework's unknown exit) killed it at
+    startup in most early runs on 2026-11-24, at ordinary instructions in
+    libxul right after a page fault there; running the vCPU again carries
+    on, so macwl-run does (docs/gpu.md, "Real apps"; the cause is still
+    unknown). Its sandbox
     needs seccomp-bpf (the dispatcher can enforce filters itself, SIGSYS
     included); namespaces and `chroot` it can do without.
     Diagnostics added for it: `MACWL_FAULTS=1` (each fault that becomes a
     signal: pc, address, and the files and offsets of the frame-pointer
     chain), `/proc/self/maps` names mapped files, and a thread that gets no
     vCPU says so.
+    **On the GPU** (2026-11-24, docs/gpu.md "Real apps"): GTK 4's widget
+    factory draws with GSK's GL renderer (`GSK_RENDERER=gl`, and by
+    default: EGL, Zink on Venus) and its Vulkan renderer
+    (`GSK_RENDERER=vulkan`), and Firefox 160 with WebRender on the GPU
+    (`gfx.webrender.software=false`, hardware WebRender forced by pref;
+    `about:support`: Compositing
+    WebRender, GPU zink on Venus, WebGL 1 and 2 on it), in macwl-shell.
+    The runtime needed: Zink picked for Mesa's loader when the GPU is on
+    (`MESA_LOADER_DRIVER_OVERRIDE=zink`: Mesa took the virgl driver for a
+    virtio-gpu node, which found no virgl context and fell back to llvmpipe
+    without a word), `mincore` (libglvnd and Mesa tell a `wl_display` from
+    other displays with it), and the GPU on `/sys/bus/pci/devices` (libpci,
+    Firefox's GPU probe). `gpu/run.sh` gives guests nixpkgs Mesa's EGL
+    vendor file and GBM backends; unwrapped Firefox needs libglvnd, libgbm
+    and pciutils on `LD_LIBRARY_PATH` (as nixpkgs' wrapper sets).
+    Tests `gtk4_draws_with_gl_and_vulkan`,
+    `firefoxs_gpu_probe_finds_zink_on_venus`. Its `about:support` hung on
+    audio: an eventfd written twice woke an edge-triggered epoll once
+    (mio's waker, in Firefox's audio IPC server); fixed, each write is an
+    edge. **GBM dma-bufs** (2026-11-24): Firefox's WebGL frames are
+    dma-bufs it allocates with GBM, and every allocation failed. Now
+    linear ones allocate, export and import, between processes too (test
+    `gbm_dma_bufs_between_processes`, `gpu/gbmshare.c`): virglrenderer
+    offers `VK_EXT_queue_family_foreign` (Zink's condition for dma-bufs),
+    takes dma-buf images as host allocations, and imports shm blobs (this
+    context's or another's) as host memory; KosmicKrisp renders to linear
+    images (our patch); the node keeps PRIME handles on an fd without a
+    context (a GBM device's); the compositor offers the implicit modifier
+    alone, so Firefox asks GBM for linear buffers (with LINEAR offered,
+    Zink ignored it and made a buffer it couldn't export). Non-linear
+    GBM buffers still can't be exported (Zink wants DRM format modifiers,
+    which would change the guest WSI's presenting path).
 13. **Mach-O passthrough.** Let Linux programs run native Mac binaries, as
     WSL runs Windows ones, so a shell in foot can run macOS tools (`open`,
     `pbcopy`, `git`, Xcode's) next to Linux ones. **Works** (tested
@@ -668,6 +706,39 @@ step 4 lands. Real apps (foot, waybar, browsers) arrive with Track B. Until
 then Hayashi on macOS is mainly useful for developing its window-management
 logic on the Mac.
 
+## Target: Steam
+
+Valve's native arm64 Linux Steam client (docs/steam.md). Done (2026-11-25):
+it updates itself from Valve's CDN, starts its web UI (CEF, no sandbox, no
+container) and shows its login window in macwl-shell (and signs in), under rootful
+Xwayland, in a guest root built from the Steam Runtime it ships (with
+nixpkgs' glibc and Mesa, as pressure-vessel brings a newer host's).
+`scripts/steam/setup.sh`, `scripts/steam/run.sh`. The runtime needed
+System V semaphores and shared memory, SCM_CREDENTIALS, `/proc/net/tcp`
+and socket identities (the client checks connections with lsof), read-only
+shared memory mapped through a writable twin, and fixes to epoll (a lost
+edge, closed files) and abstract sockets. The library, store and downloads
+work too, and Xwayland fills the shell at its scale. Valve's FEX (installed by Steam)
+runs x86-64 programs, with hardware TSO (ID register reads, `openat2`
+RESOLVE_IN_ROOT, `execveat`). Games (2026-11-25): Steam's own launch of a
+Windows game runs end to end into Wine: user and mount namespaces (a mount
+table per process; bubblewrap and pressure-vessel build the Steam Linux
+Runtime 4.0 container), FEX (x86-64 Proton, the install-script evaluator,
+the Wine prefix), and Wine's first window on screen through Xwayland
+(docs/steam.md "Starting a Windows game": `mremap`, live private views of
+memfds, WFE not trapping, Linux's POLLHUP, O_PATH and `/proc/self/fd/N/…`
+paths). Balatro runs (OpenGL under llvmpipe); Blue Prince through the
+D3DMetal proxy DLLs ("Target: Windows games"); Deadlock, in the arm64
+Proton, reaches its first menu dialog (DXVK on lavapipe; netlink, CPU
+topology in sysfs, AFP in MMFR1). Long runs needed parked epoll waits'
+dups closed only while no waiter takes events (else wineserver's epoll
+set refused `kevent` for good after some minutes). On the GPU
+(`STEAM_GPU=1`), DXVK runs on Venus and Deadlock's title screen draws
+there, at about 53 frames a second, presenting through DRI3 to Xwayland
+on glamor (3 before Unix stream sockets got Linux's buffers and the run
+queue stopped signalling under its lock; 37 through Mesa's software
+present path). Next: DXVK's start-up timeout, input in headless runs.
+
 ## Target: Windows games (Proton with D3DMetal)
 
 Steam in the session with a **Proton-D3DMetal** compatibility tool: Valve's
@@ -680,10 +751,16 @@ d3dmetal-native (51 of 55 of its tests pass). Step 1 done: a D3D11
 triangle reaches macwl-compositor as `wl_shm` buffers over D3D shared
 textures (shm fds), so no new protocol is needed. Step 2 done: a Linux
 client under macwl-run drives the helper through a command ring in shared
-memory (6.4 µs round trips), and D3D12 heaps over guest memory work. Next,
-proxy DLLs under arm64 Wine. Needs FEX under
-macwl-run for real games, but the graphics side can be built and tested
-with arm64 Wine and Windows-on-ARM test programs first.
+memory (6.4 µs round trips), and D3D12 heaps over guest memory work. Step
+3 done on the Mac host (2026-11-25): x86-64 PE proxy d3d11/dxgi DLLs (Steam
+runs the x86-64 Proton under FEX on arm64, so that's what they load into),
+generated from the IDL, drive D3DMetal 4.0b3 in the helper at 73–90% of
+in-process D3DMetal's frame rate with 10k draws a frame; in Proton under
+FEX in macwl, the same DLLs at 80–90% of that. A DX11 game, Blue Prince
+(Unity), draws its main menu at 60 fps paced, 210–256 unpaced at
+1920×1200, about the Mac build's 4.8 ms of GPU time a frame. Next:
+presenting without GDI (the helper's frames straight to the compositor),
+the DLLs built for ARM64EC in the arm64 Proton, and play past menus.
 
 ## Target: ROS 2 and Gazebo
 
@@ -718,8 +795,8 @@ gets used. Audited against the runtime 2026-10-28; in the order they'd be hit:
    (shm object, offset), and robust lists are walked as threads end, so a
    node dying holding such a lock gives the next EOWNERDEAD. Not tried with
    Fast DDS itself: nixpkgs' `fastdds` is marked broken (not cached).
-6. **vDSO.** DDS and executors call `clock_gettime` constantly; each is a
-   trap today. Throughput, not correctness.
+6. **vDSO.** Done (`crates/runtime/src/vdso.rs`): DDS and executors call
+   `clock_gettime` constantly; it no longer leaves the VM.
 7. **Gazebo.** Ogre2 wants OpenGL 3.3+. With item 11's Vulkan driver, GL
    comes from Mesa's Zink on top, which asks a lot of Vulkan (more than a
    swapchain), plus a WSI handing out IOSurface-backed buffers through

@@ -28,7 +28,7 @@ use smithay::{
     input::{
         Seat, SeatHandler, SeatState,
         keyboard::{FilterResult, XkbConfig},
-        pointer::{AxisFrame, ButtonEvent, CursorImageStatus, CursorImageSurfaceData, Focus, MotionEvent},
+        pointer::{AxisFrame, ButtonEvent, CursorImageStatus, CursorImageSurfaceData, Focus, MotionEvent, PointerHandle, RelativeMotionEvent},
     },
     reexports::{
         wayland_protocols::xdg::{decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode, shell::server::xdg_toplevel},
@@ -53,12 +53,15 @@ use smithay::{
     wayland::{
         buffer::BufferHandler,
         cursor_shape::CursorShapeManagerState,
+        pointer_constraints::{PointerConstraint, PointerConstraintsHandler, PointerConstraintsState, with_pointer_constraint},
+        relative_pointer::RelativePointerManagerState,
+        viewporter::{ViewportCachedState, ViewporterState, ensure_viewport_valid},
         seat::CURSOR_IMAGE_ROLE,
         tablet_manager::TabletSeatHandler,
-        output::OutputHandler,
+        output::{OutputHandler, OutputManagerState},
         compositor::{
-            BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, Damage, SUBSURFACE_ROLE,
-            SubsurfaceCachedState, SurfaceAttributes, SurfaceData, TraversalAction, get_parent, get_role, is_sync_subsurface,
+            BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, Damage, RectangleKind, RegionAttributes,
+            SUBSURFACE_ROLE, SubsurfaceCachedState, SurfaceAttributes, SurfaceData, TraversalAction, get_parent, get_role, is_sync_subsurface,
             with_states, with_surface_tree_downward, with_surface_tree_upward,
         },
         selection::{
@@ -104,8 +107,10 @@ pub enum InputEvent {
     /// A key went down or up: its evdev code ([`keymap::evdev_from_mac`]).
     Key { code: u32, pressed: bool, time_ms: u32 },
     /// The pointer moved to (`x`, `y`) on the screen, in pixels from its top
-    /// left corner.
-    PointerMotion { x: f64, y: f64, time_ms: u32 },
+    /// left corner, by (`dx`, `dy`) pixels of the mouse's motion: which
+    /// goes on at the screen's edges and while the pointer is locked
+    /// ([`Host::pointer_lock`]), where the position doesn't.
+    PointerMotion { x: f64, y: f64, dx: f64, dy: f64, time_ms: u32 },
     /// A button went down or up: its evdev code (`BTN_LEFT`, ...).
     PointerButton { button: u32, pressed: bool, time_ms: u32 },
     /// Scrolling, in screen pixels (positive: down and right, as Wayland has
@@ -240,6 +245,11 @@ pub trait Host: Send {
     fn copied(&mut self, _text: &str) {}
     /// What the pointer should look like now.
     fn cursor(&mut self, _cursor: Cursor) {}
+    /// A client locked the pointer (`zwp_pointer_constraints_v1`: a game
+    /// looking around) or let it go: while locked the pointer stays where
+    /// it is and only the mouse's motion goes on, so a host holds its own
+    /// cursor still.
+    fn pointer_lock(&mut self, _locked: bool) {}
 }
 
 /// A committed buffer a host is reading: dropping this gives it back to the
@@ -281,12 +291,18 @@ pub enum Cursor {
     Image { pixels: Vec<u8>, width: i32, height: i32, scale: i32, hotspot: (i32, i32) },
 }
 
-/// A surface on screen: its buffer's top left corner, in screen pixels.
+/// A surface on screen: its top left corner and size there, in screen
+/// pixels, and the part of its buffer shown there (`src`: x, y, width,
+/// height in the buffer's pixels), stretched to fit when a client scales
+/// it (`wp_viewporter`: rootful Xwayland full screen, at a game's mode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Layer {
     pub id: u32,
     pub x: i32,
     pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub src: (i32, i32, i32, i32),
 }
 
 /// Receives each buffer a window commits, as [`Host::frame`] (for hosts
@@ -302,8 +318,12 @@ impl Host for FrameSink {
 }
 
 /// How often clients are told to draw their next frame, without refresh
-/// ticks from the host.
-const FRAME_INTERVAL: Duration = Duration::from_millis(8);
+/// ticks from the host (`MACWL_FRAME_INTERVAL_US` for another pace: a
+/// benchmark's, to see a game's rate above ~110 a second).
+fn frame_interval() -> Duration {
+    let us = std::env::var("MACWL_FRAME_INTERVAL_US").ok().and_then(|v| v.parse().ok()).filter(|&us: &u64| us > 0);
+    us.map_or(Duration::from_millis(8), Duration::from_micros)
+}
 /// With them: how often to check for clients left waiting (the ticks stop
 /// while the display sleeps).
 const FALLBACK_INTERVAL: Duration = Duration::from_millis(16);
@@ -324,6 +344,14 @@ struct App {
     data_device_state: DataDeviceState,
     _decoration_state: XdgDecorationState,
     _cursor_shape_state: Option<CursorShapeManagerState>,
+    _relative_pointer_state: RelativePointerManagerState,
+    _pointer_constraints_state: PointerConstraintsState,
+    _viewporter_state: ViewporterState,
+    /// `zxdg_output_v1`: the output's size in points (rootful Xwayland
+    /// sizes its viewport by it; by `wl_output`'s mode, in pixels, without).
+    _output_manager_state: OutputManagerState,
+    /// Whether the host was last told the pointer is locked.
+    pointer_locked: bool,
     /// The surface the client under the pointer has as its cursor, if it
     /// gave one (whose next buffers change the cursor).
     cursor_surface: Option<WlSurface>,
@@ -336,6 +364,10 @@ struct App {
     screen: Size<i32, smithay::utils::Logical>,
     /// The screen in pixels.
     screen_px: (i32, i32),
+    /// The screen's output: every window is on it (`wl_surface.enter`),
+    /// which is how a client that sizes itself to its output knows its
+    /// scale (rootful Xwayland with -hidpi).
+    output: Output,
     /// Windows, bottom to top: the order they were (last) mapped in. What's
     /// shown is the top window that fills the screen, and the dialogs
     /// (windows with a parent) above it.
@@ -416,6 +448,7 @@ impl App {
     /// Take the buffer `surface` committed, if any: a window's, a popup's or
     /// a subsurface's goes to the host, a cursor's becomes the cursor.
     fn take_buffer(&mut self, surface: &WlSurface) {
+        let output_scale = (self.screen_px.0 / self.screen.w.max(1)).max(1);
         let (assignment, damage, scale) = with_states(surface, |states| {
             let mut attrs = states.cached_state.get::<SurfaceAttributes>();
             let current = attrs.current();
@@ -458,14 +491,14 @@ impl App {
                             let rects = buffer_damage(&damage, scale, data.width, data.height);
                             let declined = host.frame_shared(id, pool, &data, &rects, release);
                             if declined.is_none() {
-                                set_mapped(surface, Some(Mapped { size: (data.width, data.height), scale }));
+                                set_mapped(surface, Some(Mapped::of(surface, (data.width, data.height), scale, output_scale)));
                             }
                             declined
                         }
                         (_, Some(dmabuf)) => {
                             let data = dmabuf_data(&dmabuf);
                             let rects = buffer_damage(&damage, scale, data.width, data.height);
-                            set_mapped(surface, Some(Mapped { size: (data.width, data.height), scale }));
+                            set_mapped(surface, Some(Mapped::of(surface, (data.width, data.height), scale, output_scale)));
                             let ready = {
                                 use std::os::fd::AsRawFd;
                                 let fd = dmabuf.handles().next().map(|fd| fd.as_raw_fd());
@@ -490,7 +523,7 @@ impl App {
                         let result = with_buffer_contents(&buffer, |ptr, len, data| {
                             let pixels = unsafe { std::slice::from_raw_parts(ptr, len) };
                             host.frame(id, pixels, &data, &buffer_damage(&damage, scale, data.width, data.height));
-                            set_mapped(surface, Some(Mapped { size: (data.width, data.height), scale }));
+                            set_mapped(surface, Some(Mapped::of(surface, (data.width, data.height), scale, output_scale)));
                         });
                         if let Err(e) = result {
                             warn!("not an shm buffer: {e:?}");
@@ -516,7 +549,12 @@ impl App {
                     self.focus_top();
                 }
             }
-            None => {}
+            // The same buffer, maybe a new viewport.
+            None => {
+                if let Some(m) = mapped(surface) {
+                    set_mapped(surface, Some(Mapped::of(surface, m.buffer, m.buffer_scale, output_scale)));
+                }
+            }
         }
     }
 }
@@ -566,12 +604,40 @@ fn set_cursor_image(surface: &WlSurface, image: Option<CursorBuffer>) {
     })
 }
 
-/// A surface's current buffer: its size in pixels and scale (pixels per
-/// surface unit).
+/// A surface's current buffer: its size on screen in pixels (the buffer's,
+/// or its viewport's), its scale (screen pixels per surface unit), the
+/// buffer's own size and scale, and the part of it shown ([`Layer::src`]).
 #[derive(Debug, Clone, Copy)]
 struct Mapped {
     size: (i32, i32),
     scale: i32,
+    buffer: (i32, i32),
+    buffer_scale: i32,
+    src: (i32, i32, i32, i32),
+}
+
+impl Mapped {
+    /// `surface` with a `buffer` pixels big at `scale`: as big on screen,
+    /// unless its viewport crops or scales it, to a size in the output's
+    /// units (`output_scale` pixels each, whatever the buffer's scale:
+    /// rootful Xwayland at scale 1 stretched over a 2x screen).
+    fn of(surface: &WlSurface, buffer: (i32, i32), scale: i32, output_scale: i32) -> Mapped {
+        let whole = Mapped { size: buffer, scale, buffer, buffer_scale: scale, src: (0, 0, buffer.0, buffer.1) };
+        with_states(surface, |states| {
+            if !ensure_viewport_valid(states, (buffer.0 / scale, buffer.1 / scale).into()) {
+                return whole;
+            }
+            let viewport = *states.cached_state.get::<ViewportCachedState>().current();
+            let src = viewport.src.map_or(whole.src, |r| {
+                let f = scale as f64;
+                ((r.loc.x * f).round() as i32, (r.loc.y * f).round() as i32, (r.size.w * f).round() as i32, (r.size.h * f).round() as i32)
+            });
+            match viewport.size() {
+                Some(d) => Mapped { size: (d.w * output_scale, d.h * output_scale), scale: output_scale, src, ..whole },
+                None => Mapped { src, ..whole },
+            }
+        })
+    }
 }
 
 fn set_mapped(surface: &WlSurface, mapped: Option<Mapped>) {
@@ -736,6 +802,7 @@ impl XdgShellHandler for App {
     /// dialog; it goes on top when it maps.
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         info!("new toplevel");
+        self.output.enter(surface.wl_surface());
         self.windows.push(surface);
     }
 
@@ -985,7 +1052,7 @@ impl App {
     /// Tell the host what's on screen, if that changed.
     fn relayout(&mut self) {
         let layers: Vec<Layer> =
-            self.placed().iter().map(|p| Layer { id: surface_id(&p.surface), x: p.origin.0, y: p.origin.1 }).collect();
+            self.placed().iter().map(|p| Layer { id: surface_id(&p.surface), x: p.origin.0, y: p.origin.1, w: p.mapped.size.0, h: p.mapped.size.1, src: p.mapped.src }).collect();
         if layers != self.layout {
             self.host.layout(&layers);
             self.layout = layers;
@@ -1044,27 +1111,40 @@ impl App {
                     eprintln!("compositor: key sent to client {:.1}", ts.tv_sec as f64 * 1e6 + ts.tv_nsec as f64 / 1e3);
                 }
             }
-            InputEvent::PointerMotion { x, y, time_ms } => {
+            InputEvent::PointerMotion { x, y, dx, dy, time_ms } => {
                 let Some(pointer) = self.seat.get_pointer() else { return };
+                // A client's constraint on the surface with the pointer
+                // holds from the pointer's next move there; a lock keeps it
+                // where it is.
+                let placed = self.placed();
+                let constrained = self.constrain(&pointer, &placed);
+                // The mouse's own motion (`zwp_relative_pointer_v1`:
+                // Xwayland's raw motion, which a game turns by), in the
+                // window's units.
+                let scale = base_scale(&placed);
+                let delta: Point<f64, Logical> = (dx / scale, dy / scale).into();
+                if let Some(Constrained::Locked) = constrained {
+                    let focus = pointer.current_focus().map(|f| (f, Point::from((0.0, 0.0))));
+                    pointer.relative_motion(self, focus, &RelativeMotionEvent { delta, delta_unaccel: delta, utime: time_ms as u64 * 1000 });
+                    pointer.frame(self);
+                    return;
+                }
                 // In the window's surface coordinates, where each surface is
                 // placed: while a button is held, the surface under it keeps
                 // the pointer (Smithay's implicit grab) wherever it goes.
-                // Locations are in the bottom window's units, from its corner.
-                let placed = self.placed();
-                let (focus, location) = match placed.iter().find(|p| get_parent(&p.surface).is_none()) {
-                    Some(base) => {
-                        let scale = base.mapped.scale as f64;
-                        let local = |x: f64, y: f64| ((x - base.origin.0 as f64) / scale, (y - base.origin.1 as f64) / scale);
-                        let under = placed.iter().rev().find(|p| p.contains(x, y)).map(|p| {
-                            let origin = local(p.origin.0 as f64, p.origin.1 as f64);
-                            (p.surface.clone(), origin.into())
-                        });
-                        (under, local(x, y).into())
-                    }
-                    None => (None, (x, y).into()),
-                };
+                let (mut focus, mut location) = pointer_target(&placed, x, y);
+                // Confined, the surface keeps it too, at the nearest point
+                // in its region. The Mac's cursor itself goes on (macOS
+                // can hold it still, not keep it in a rectangle).
+                if let Some(Constrained::Confined { surface, origin, size, region, input }) = constrained {
+                    location = origin + confine(location - origin, size, region.as_ref(), input.as_ref());
+                    focus = Some((surface, origin));
+                }
                 let before = pointer.current_focus();
                 pointer.motion(self, focus.clone(), &MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time: time_ms });
+                if delta != Point::from((0.0, 0.0)) {
+                    pointer.relative_motion(self, focus.clone(), &RelativeMotionEvent { delta, delta_unaccel: delta, utime: time_ms as u64 * 1000 });
+                }
                 // A menu's grab that has ended (an item chosen) swallows the
                 // motion that finds out, re-entering where the pointer was:
                 // send it again.
@@ -1241,6 +1321,173 @@ delegate_shm!(App);
 smithay::delegate_dmabuf!(App);
 delegate_xdg_shell!(App);
 delegate_cursor_shape!(App);
+smithay::delegate_relative_pointer!(App);
+smithay::delegate_pointer_constraints!(App);
+smithay::delegate_viewporter!(App);
+
+/// A client may lock or confine the pointer to its surface while the
+/// pointer is over it, in the constraint's region ([`App::constrain`]
+/// activates it; Smithay lifts it when the surface loses the pointer).
+impl PointerConstraintsHandler for App {
+    fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
+        if pointer.current_focus().as_ref() == Some(surface) {
+            let placed = self.placed();
+            self.constrain(pointer, &placed);
+        }
+    }
+
+    fn cursor_position_hint(&mut self, _surface: &WlSurface, _pointer: &PointerHandle<Self>, _location: Point<f64, Logical>) {}
+}
+
+/// A client's constraint on the pointer, while it holds.
+enum Constrained {
+    /// Only the mouse's motion goes on, to the surface.
+    Locked,
+    /// The pointer stays on `surface` (its corner at `origin`, `size` big,
+    /// in the bottom window's units), in `region` of it if it gave one and
+    /// in its input region (`input`) if it has one.
+    Confined {
+        surface: WlSurface,
+        origin: Point<f64, Logical>,
+        size: (f64, f64),
+        region: Option<RegionAttributes>,
+        input: Option<RegionAttributes>,
+    },
+}
+
+impl App {
+    /// The constraint on the surface with the pointer, activated if it
+    /// isn't and the pointer is in its region; the host is told whether
+    /// the pointer is locked. One whose surface is no longer under where
+    /// the pointer is (unmapped, covered, its client gone) ends: the
+    /// pointer goes to what's there, and the surface losing it lifts it.
+    fn constrain(&mut self, pointer: &PointerHandle<Self>, placed: &[Placed]) -> Option<Constrained> {
+        let at = pointer.current_location();
+        let (x, y) = screen_point(placed, at);
+        let (under, _) = pointer_target(placed, x, y);
+        let mut lost = false;
+        let constrained = pointer.current_focus().and_then(|surface| {
+            let here = under.as_ref().filter(|(s, _)| *s == surface).map(|&(_, origin)| origin);
+            // (Its size and input region, found first: the constraint holds
+            // the surface's state locked.)
+            let scale = base_scale(placed);
+            let size = placed.iter().find(|p| p.surface == surface).map(|p| (p.mapped.size.0 as f64 / scale, p.mapped.size.1 as f64 / scale));
+            let input = here.and_then(|_| {
+                with_states(&surface, |states| states.cached_state.get::<SurfaceAttributes>().current().input_region.clone())
+            });
+            with_pointer_constraint(&surface, pointer, |c| {
+                let c = c?;
+                let Some(origin) = here else {
+                    lost = c.is_active();
+                    return None;
+                };
+                if !c.is_active() {
+                    let local = at - origin;
+                    if !c.region().is_none_or(|r| r.contains((local.x.floor() as i32, local.y.floor() as i32))) {
+                        return None;
+                    }
+                    c.activate();
+                }
+                Some(match &*c {
+                    PointerConstraint::Locked(_) => Constrained::Locked,
+                    PointerConstraint::Confined(_) => {
+                        Constrained::Confined { surface: surface.clone(), origin, size: size?, region: c.region().cloned(), input }
+                    }
+                })
+            })
+        });
+        if lost {
+            pointer.motion(self, under, &MotionEvent { location: at, serial: SERIAL_COUNTER.next_serial(), time: uptime_ms() });
+            pointer.frame(self);
+        }
+        let locked = matches!(constrained, Some(Constrained::Locked));
+        if locked != self.pointer_locked {
+            self.pointer_locked = locked;
+            self.host.pointer_lock(locked);
+        }
+        constrained
+    }
+}
+
+/// The scale of the bottom window, whose units pointer locations are in.
+fn base_scale(placed: &[Placed]) -> f64 {
+    placed.iter().find(|p| get_parent(&p.surface).is_none()).map_or(1.0, |b| b.mapped.scale as f64)
+}
+
+/// A surface with the pointer, and its corner in the bottom window's units.
+type PointerFocus = (WlSurface, Point<f64, Logical>);
+
+/// Where the pointer at (`x`, `y`) on screen (in pixels) is, in the bottom
+/// window's units from its corner, and the surface under it.
+fn pointer_target(placed: &[Placed], x: f64, y: f64) -> (Option<PointerFocus>, Point<f64, Logical>) {
+    let Some(base) = placed.iter().find(|p| get_parent(&p.surface).is_none()) else { return (None, (x, y).into()) };
+    let scale = base.mapped.scale as f64;
+    let local = |x: f64, y: f64| ((x - base.origin.0 as f64) / scale, (y - base.origin.1 as f64) / scale);
+    let under = placed.iter().rev().find(|p| p.contains(x, y)).map(|p| (p.surface.clone(), local(p.origin.0 as f64, p.origin.1 as f64).into()));
+    (under, local(x, y).into())
+}
+
+/// A pointer location on screen, in pixels ([`pointer_target`]'s inverse).
+fn screen_point(placed: &[Placed], location: Point<f64, Logical>) -> (f64, f64) {
+    let Some(base) = placed.iter().find(|p| get_parent(&p.surface).is_none()) else { return (location.x, location.y) };
+    let scale = base.mapped.scale as f64;
+    (location.x * scale + base.origin.0 as f64, location.y * scale + base.origin.1 as f64)
+}
+
+/// The point nearest `p` (in a surface's units, from its corner) on the
+/// surface, `size` big, in `region` of it and in its `input` region (the
+/// protocol's region is their intersection): `p` if it's there, else the
+/// nearest point of the regions' rectangles' intersections (on the
+/// surface; any taken away aren't kept out of), else of the surface.
+fn confine(
+    p: Point<f64, Logical>,
+    size: (f64, f64),
+    region: Option<&RegionAttributes>,
+    input: Option<&RegionAttributes>,
+) -> Point<f64, Logical> {
+    let on_surface = (0.0..size.0).contains(&p.x) && (0.0..size.1).contains(&p.y);
+    let at = (p.x.floor() as i32, p.y.floor() as i32);
+    if on_surface && region.is_none_or(|r| r.contains(at)) && input.is_none_or(|r| r.contains(at)) {
+        return p;
+    }
+    // Rectangles as (x0, y0, x1, y1), on the surface: a region's added ones,
+    // or the whole surface without one.
+    let whole = (0.0, 0.0, size.0, size.1);
+    let cut = |a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)| (a.0.max(b.0), a.1.max(b.1), a.2.min(b.2), a.3.min(b.3));
+    let added = |region: Option<&RegionAttributes>| -> Vec<(f64, f64, f64, f64)> {
+        let Some(region) = region else { return vec![whole] };
+        region
+            .rects
+            .iter()
+            .filter(|(kind, _)| matches!(kind, RectangleKind::Add))
+            .map(|(_, r)| (r.loc.x as f64, r.loc.y as f64, r.loc.x as f64 + r.size.w as f64, r.loc.y as f64 + r.size.h as f64))
+            .collect()
+    };
+    let inputs = added(input);
+    let mut rects: Vec<(f64, f64, f64, f64)> = added(region)
+        .into_iter()
+        .flat_map(|a| inputs.iter().map(move |&b| cut(cut(a, b), whole)))
+        .filter(|&(x0, y0, x1, y1)| x1 > x0 && y1 > y0)
+        .collect();
+    if rects.is_empty() {
+        rects.push(whole);
+    }
+    // In a rectangle is short of its far edges, by wl_fixed's 1/256.
+    let clamp = |(x0, y0, x1, y1): (f64, f64, f64, f64)| -> Point<f64, Logical> {
+        let edge = 1.0 / 256.0;
+        (p.x.clamp(x0, (x1 - edge).max(x0)), p.y.clamp(y0, (y1 - edge).max(y0))).into()
+    };
+    let distance = |q: Point<f64, Logical>| (q.x - p.x).powi(2) + (q.y - p.y).powi(2);
+    rects.into_iter().map(clamp).min_by(|a, b| distance(*a).total_cmp(&distance(*b))).unwrap_or(p)
+}
+
+/// Now on the host's uptime clock, in milliseconds, as input events' times
+/// are.
+fn uptime_ms() -> u32 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut ts) };
+    (ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000) as u32
+}
 
 /// Needed for cursor shapes (which tablet tools can have too; there are
 /// no tablets here).
@@ -1275,7 +1522,15 @@ pub fn run_with(host: Box<dyn Host>, options: Options) -> Result<(), Box<dyn std
     let refresh = if options.refresh_mhz > 0 { options.refresh_mhz } else { 60_000 };
     let output = Output::new(
         "macwl-0".into(),
-        PhysicalProperties { size: (0, 0).into(), subpixel: Subpixel::Unknown, make: "Apple".into(), model: "Mac display".into() },
+        // A physical size of 96 dpi per point (192 at scale 2): what X
+        // clients (through Xwayland's RandR) scale their UI from; Steam's
+        // stayed at 1 with no size given.
+        PhysicalProperties {
+            size: ((w * 254 / (960 * scale)).max(1), (h * 254 / (960 * scale)).max(1)).into(),
+            subpixel: Subpixel::Unknown,
+            make: "Apple".into(),
+            model: "Mac display".into(),
+        },
     );
     let _output_global = output.create_global::<App>(&dh);
     let mode = Mode { size: (w, h).into(), refresh };
@@ -1283,11 +1538,17 @@ pub fn run_with(host: Box<dyn Host>, options: Options) -> Result<(), Box<dyn std
     output.set_preferred(mode);
     let (copies, copied) = channel::channel::<String>();
     let (releases, released) = channel::channel::<wl_buffer::WlBuffer>();
-    // linux-dmabuf: linear XRGB and ARGB, rendered on the guests' node.
+    // linux-dmabuf: XRGB and ARGB, rendered on the guests' node, with the
+    // implicit modifier (INVALID) alone: the GPU's buffers are linear
+    // whatever they say, and its GBM (Zink without modifiers) ignores an
+    // explicit LINEAR, making a buffer it can't export. Offered LINEAR,
+    // Firefox asked for it, got that, and gave up on dma-bufs; offered
+    // INVALID alone, it asks for GBM_BO_USE_LINEAR (docs/gpu.md, "Real
+    // apps"). Mesa's prime buffers say INVALID.
     let mut dmabuf_state = DmabufState::new();
     let formats: Vec<DrmFormat> = [Fourcc::Xrgb8888, Fourcc::Argb8888]
         .into_iter()
-        .flat_map(|code| [Modifier::Linear, Modifier::Invalid].map(|modifier| DrmFormat { code, modifier }))
+        .map(|code| DrmFormat { code, modifier: Modifier::Invalid })
         .collect();
     let feedback = DmabufFeedbackBuilder::new(RENDER_NODE as libc::dev_t, formats).build()?;
     let dmabuf_global = dmabuf_state.create_global_with_default_feedback::<App>(&dh, &feedback);
@@ -1307,11 +1568,17 @@ pub fn run_with(host: Box<dyn Host>, options: Options) -> Result<(), Box<dyn std
         // test aid for that path).
         _cursor_shape_state: (std::env::var("MACWL_CURSOR_SHAPE").as_deref() != Ok("0"))
             .then(|| CursorShapeManagerState::new::<App>(&dh)),
+        _relative_pointer_state: RelativePointerManagerState::new::<App>(&dh),
+        _pointer_constraints_state: PointerConstraintsState::new::<App>(&dh),
+        _viewporter_state: ViewporterState::new::<App>(&dh),
+        _output_manager_state: OutputManagerState::new_with_xdg_output::<App>(&dh),
+        pointer_locked: false,
         cursor_surface: None,
         cursor: None,
         cursor_shown: None,
         screen: (w / scale, h / scale).into(),
         screen_px: (w, h),
+        output: output.clone(),
         windows: Vec::new(),
         popups: PopupManager::default(),
         layout: Vec::new(),
@@ -1388,7 +1655,7 @@ pub fn run_with(host: Box<dyn Host>, options: Options) -> Result<(), Box<dyn std
             })?;
             FALLBACK_INTERVAL
         }
-        None => FRAME_INTERVAL,
+        None => frame_interval(),
     };
     let fallback_only = interval == FALLBACK_INTERVAL;
     handle.insert_source(Timer::from_duration(interval), move |_, _, state| {
@@ -1400,6 +1667,15 @@ pub fn run_with(host: Box<dyn Host>, options: Options) -> Result<(), Box<dyn std
     loop {
         event_loop.dispatch(None, &mut state)?;
         state.relayout();
+        // A lock whose surface went (unmapped, covered, its client gone)
+        // ends now, not at the mouse's next move: the host lets its cursor
+        // go.
+        if state.pointer_locked
+            && let Some(pointer) = state.seat.get_pointer()
+        {
+            let placed = state.placed();
+            state.constrain(&pointer, &placed);
+        }
         state.read_copy();
         state.show_cursor();
         state.dh.flush_clients()?;
@@ -1429,5 +1705,28 @@ mod tests {
             Damage::Surface(Rectangle::new((0, 0).into(), (i32::MAX, i32::MAX).into())),
         ];
         assert_eq!(buffer_damage(&damage, 2, 100, 50), [r(20, 10, 8, 6), r(90, 40, 10, 10), r(0, 0, 100, 50)]);
+    }
+
+    #[test]
+    fn confined_to_the_nearest_point() {
+        let p = |x: f64, y: f64| Point::<f64, Logical>::from((x, y));
+        let edge = 1.0 / 256.0;
+        // On the surface, short of its far edges.
+        assert_eq!(confine(p(5.0, 5.0), (100.0, 50.0), None, None), p(5.0, 5.0));
+        assert_eq!(confine(p(-3.0, 70.0), (100.0, 50.0), None, None), p(0.0, 50.0 - edge));
+        // In a region of two rectangles: the nearer one, cut to the surface.
+        let rect = |x, y, w, h| (RectangleKind::Add, Rectangle::<i32, Logical>::new((x, y).into(), (w, h).into()));
+        let region = RegionAttributes { rects: vec![rect(10, 10, 20, 10), rect(60, 0, 100, 10)] };
+        assert_eq!(confine(p(15.0, 15.0), (100.0, 50.0), Some(&region), None), p(15.0, 15.0));
+        assert_eq!(confine(p(0.0, 40.0), (100.0, 50.0), Some(&region), None), p(10.0, 20.0 - edge));
+        assert_eq!(confine(p(200.0, 5.0), (100.0, 50.0), Some(&region), None), p(100.0 - edge, 5.0));
+        // Off the surface, none: the surface.
+        let off = RegionAttributes { rects: vec![rect(200, 200, 5, 5)] };
+        assert_eq!(confine(p(150.0, 5.0), (100.0, 50.0), Some(&off), None), p(100.0 - edge, 5.0));
+        // In the surface's input region too (a window's shadow outside it).
+        let input = RegionAttributes { rects: vec![rect(5, 5, 90, 40)] };
+        assert_eq!(confine(p(-3.0, 70.0), (100.0, 50.0), None, Some(&input)), p(5.0, 45.0 - edge));
+        assert_eq!(confine(p(2.0, 40.0), (100.0, 50.0), Some(&region), Some(&input)), p(10.0, 20.0 - edge));
+        assert_eq!(confine(p(200.0, 5.0), (100.0, 50.0), Some(&region), Some(&input)), p(95.0 - edge, 5.0));
     }
 }

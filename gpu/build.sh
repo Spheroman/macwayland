@@ -7,6 +7,9 @@
 #   VK_ICD_FILENAMES             KosmicKrisp, for the render server
 #   MACWL_GPU_DYLD_LIBRARY_PATH  the Vulkan loader, for the render server
 #   MESA_KK_EXPERIMENTAL         custom border colours (Zink wants them)
+# MESA_KK_D3D_FLOAT=1 gives shaders D3D's float rules (faster; ours,
+# gpu/kosmickrisp-macwl/0004); scripts/steam/run.sh sets it, as it's right
+# for D3D games only, not for every client of the render server.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 out=$here/../target/gpu
@@ -43,7 +46,7 @@ root() {
 }
 # KosmicKrisp again only when its recipe or patches change.
 kkstamp=$out/roots/.kk-main
-if [ ! -e "$out/roots/kk-main" ] || [ ! -e "$kkstamp" ] || [ -n "$(find "$here/kosmickrisp-main.nix" "$here/kosmickrisp-transform-feedback" "$here/kosmickrisp-macwl" -newer "$kkstamp" | head -1)" ]; then
+if [ ! -e "$out/roots/kk-main" ] || [ ! -e "$kkstamp" ] || [ -n "$(find "$here/kosmickrisp-main.nix" "$here/kosmickrisp-transform-feedback" "$here/kosmickrisp-macwl" "$here/kosmickrisp-gpl" -newer "$kkstamp" | head -1)" ]; then
     nix build --out-link "$out/roots/kk-main" --impure -f "$here/kosmickrisp-main.nix" >&2
     touch "$kkstamp"
 fi
@@ -102,6 +105,59 @@ if [ ! -x "$out/fencebench-linux" ] || [ "$here/fencebench.c" -nt "$out/fenceben
     clang -O2 -I "$(readlink "$out/roots/vulkan-headers")/include" -I "$out" "$here/drawbench.c" \
         -L "$(readlink "$out/roots/vulkan-loader")/lib" -lvulkan -Wl,-rpath,"$(readlink "$out/roots/vulkan-loader")/lib" \
         -o "$out/drawbench-mac"
+fi
+# gbmshare (docs/gpu.md, "Real apps"): a GBM dma-buf between two processes.
+if [ ! -x "$out/gbmshare-linux" ] || [ "$here/gbmshare.c" -nt "$out/gbmshare-linux" ]; then
+    root linux-glibc --max-jobs 0 "nixpkgs#legacyPackages.aarch64-linux.glibc^out,dev"
+    root linux-libgbm --max-jobs 0 "nixpkgs#legacyPackages.aarch64-linux.libgbm^out"
+    root lld nixpkgs#llvmPackages.lld
+    gl=$(readlink "$out/roots/linux-glibc")
+    gbm=$(readlink "$out/roots/linux-libgbm")
+    clang --target=aarch64-unknown-linux-gnu -O2 -nostdinc -isystem "$(readlink "$out/roots/linux-glibc-dev")/include" \
+        -isystem "$(clang -print-resource-dir)/include" -c "$here/gbmshare.c" -o "$out/gbmshare.o"
+    "$(readlink "$out/roots/lld")/bin/ld.lld" -o "$out/gbmshare-linux" --dynamic-linker="$gl/lib/ld-linux-aarch64.so.1" \
+        -rpath "$gl/lib" -rpath "$gbm/lib" "$gl/lib/crt1.o" "$gl/lib/crti.o" "$out/gbmshare.o" -L"$gl/lib" -L"$gbm/lib" \
+        -lgbm -lc "$gl/lib/crtn.o"
+fi
+# modifiers (Linux): VK_EXT_image_drm_format_modifier as the GPU offers it.
+if [ ! -x "$out/modifiers-linux" ] || [ "$here/modifiers.c" -nt "$out/modifiers-linux" ]; then
+    root linux-glibc --max-jobs 0 "nixpkgs#legacyPackages.aarch64-linux.glibc^out,dev"
+    root linux-vulkan-loader --max-jobs 0 "nixpkgs#legacyPackages.aarch64-linux.vulkan-loader^out"
+    root vulkan-headers nixpkgs#vulkan-headers
+    root lld nixpkgs#llvmPackages.lld
+    gl=$(readlink "$out/roots/linux-glibc")
+    clang --target=aarch64-unknown-linux-gnu -O2 -nostdinc -isystem "$(readlink "$out/roots/linux-glibc-dev")/include" \
+        -isystem "$(clang -print-resource-dir)/include" -I "$(readlink "$out/roots/vulkan-headers")/include" \
+        -c "$here/modifiers.c" -o "$out/modifiers.o"
+    "$(readlink "$out/roots/lld")/bin/ld.lld" -o "$out/modifiers-linux" --dynamic-linker="$gl/lib/ld-linux-aarch64.so.1" \
+        -rpath "$gl/lib" -rpath "$(readlink "$out/roots/linux-vulkan-loader")/lib" \
+        "$gl/lib/crt1.o" "$gl/lib/crti.o" "$out/modifiers.o" -L"$gl/lib" -L"$(readlink "$out/roots/linux-vulkan-loader")/lib" \
+        -lvulkan -lc "$gl/lib/crtn.o"
+fi
+# shareimage (Linux), and the shared-images layer it runs with
+# (gpu/sharedimages.c): images and timeline semaphores shared between two
+# devices of a process, as Wine shares D3D11 and D3D12 textures.
+if [ ! -x "$out/shareimage-linux" ] || [ "$here/shareimage.c" -nt "$out/shareimage-linux" ] ||
+    [ "$here/sharedimages.c" -nt "$out/layer/libVkLayer_MACWL_shared_images.so" ] ||
+    [ "$here/sharedimages.json" -nt "$out/layer/macwl_shared_images.json" ]; then
+    root linux-glibc --max-jobs 0 "nixpkgs#legacyPackages.aarch64-linux.glibc^out,dev"
+    root linux-vulkan-loader --max-jobs 0 "nixpkgs#legacyPackages.aarch64-linux.vulkan-loader^out"
+    root vulkan-headers nixpkgs#vulkan-headers
+    root lld nixpkgs#llvmPackages.lld
+    gl=$(readlink "$out/roots/linux-glibc")
+    vl=$(readlink "$out/roots/linux-vulkan-loader")
+    lld=$(readlink "$out/roots/lld")/bin/ld.lld
+    for f in shareimage sharedimages; do
+        clang --target=aarch64-unknown-linux-gnu -O2 -fPIC -fvisibility=hidden -nostdinc \
+            -isystem "$(readlink "$out/roots/linux-glibc-dev")/include" -isystem "$(clang -print-resource-dir)/include" \
+            -I "$(readlink "$out/roots/vulkan-headers")/include" -c "$here/$f.c" -o "$out/$f.o"
+    done
+    "$lld" -o "$out/shareimage-linux" --dynamic-linker="$gl/lib/ld-linux-aarch64.so.1" -rpath "$gl/lib" -rpath "$vl/lib" \
+        "$gl/lib/crt1.o" "$gl/lib/crti.o" "$out/shareimage.o" -L"$gl/lib" -L"$vl/lib" -lvulkan -lc "$gl/lib/crtn.o"
+    mkdir -p "$out/layer"
+    "$lld" -shared -soname libVkLayer_MACWL_shared_images.so -o "$out/layer/libVkLayer_MACWL_shared_images.so" \
+        "$out/sharedimages.o" -L"$gl/lib" -lc
+    cp "$here/sharedimages.json" "$out/layer/macwl_shared_images.json"
 fi
 kk=$(readlink "$out/roots/kk-main")
 loader=$(readlink "$out/roots/vulkan-loader")

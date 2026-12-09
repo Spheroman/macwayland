@@ -152,6 +152,43 @@ static KICK: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
 /// (`futex`) should give up with EINTR, for the core to make it again.
 static MUST_YIELD: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
 
+/// How the core is told that the calling host thread's call is about to
+/// sleep (true) or is done sleeping (false): a CPU taken by a sleeping call
+/// is one to take back when a task wants it (see [`Sleeping`]).
+static SLEEP_MARK: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Set the function [`Sleeping`] tells.
+pub fn set_sleep_mark(mark: fn(bool)) {
+    SLEEP_MARK.store(mark as *mut (), Ordering::Release);
+}
+
+fn sleep_mark(on: bool) {
+    let mark = SLEEP_MARK.load(Ordering::Acquire);
+    if !mark.is_null() {
+        let mark: fn(bool) = unsafe { std::mem::transmute(mark) };
+        mark(on);
+    }
+}
+
+/// A call about to sleep in the host, until dropped: made before its last
+/// look at [`must_yield`], so that a task wanting the CPU after that look
+/// sees the mark and takes the CPU back (interrupting the sleep), and one
+/// wanting it before is seen by the look.
+pub(super) struct Sleeping(());
+
+impl Sleeping {
+    pub(super) fn mark() -> Sleeping {
+        sleep_mark(true);
+        Sleeping(())
+    }
+}
+
+impl Drop for Sleeping {
+    fn drop(&mut self) {
+        sleep_mark(false);
+    }
+}
+
 /// Set the function blocking calls ask whether to give up (see
 /// [`must_yield`]).
 pub fn set_yield_check(check: fn() -> bool) {
@@ -179,6 +216,7 @@ extern "C" fn host_handler(sig: libc::c_int) {
     // lives as long as that (or longer, held by a timer).
     let Some(inbox) = (unsafe { HOST_TARGET.load(Ordering::Acquire).as_ref() }) else { return };
     inbox.host_pending.fetch_or(bit(from_darwin(sig)), Ordering::AcqRel);
+    signal_queued();
     super::signalfd::notify(inbox);
     let kick = KICK.load(Ordering::Acquire);
     if !kick.is_null() {
@@ -291,8 +329,20 @@ pub struct Pending {
     info: BTreeMap<u64, std::collections::VecDeque<SigInfo>>,
 }
 
+/// Bumped each time a signal is made pending anywhere (a pending set, a
+/// process's inbox, a host signal), after it can be seen: a thread that
+/// found nothing to act on at one count, with one mask, has nothing to act
+/// on while both stay ([`ThreadSignals::quiet`]), and needn't take the
+/// process's signals (a lock all its threads take, at every call's end).
+static SIGNAL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn signal_queued() {
+    SIGNAL_SEQ.fetch_add(1, Ordering::AcqRel);
+}
+
 impl Pending {
     fn add(&mut self, info: SigInfo) {
+        signal_queued();
         let sig = info.signo;
         self.bits |= bit(sig);
         let queued = self.info.entry(sig).or_default();
@@ -392,9 +442,20 @@ pub struct ThreadSignals {
     /// The job-control signals last blocked on the host thread (see
     /// [`Thread::sync_host_mask`]).
     host_blocked: u64,
+    /// [`SIGNAL_SEQ`] and the mask when the thread last found nothing to
+    /// act on (see [`ThreadSignals::quiet`]).
+    quiet_at: Option<(u64, u64)>,
 }
 
 impl ThreadSignals {
+    /// Nothing to act on, for certain, without the process's signals: none
+    /// made pending anywhere since the thread last looked and found none it
+    /// would act on, and its mask the same. (A pending signal it blocked
+    /// becomes one only as the mask changes.)
+    fn quiet(&self) -> bool {
+        self.suspend_saved.is_none() && self.quiet_at == Some((SIGNAL_SEQ.load(Ordering::Acquire), self.blocked))
+    }
+
     /// A wait with a mask of its own (`rt_sigsuspend`, `ppoll`...) parks
     /// rather than end: the thread's own mask is back until it's made again.
     pub(super) fn end_wait_mask(&mut self) {
@@ -509,6 +570,7 @@ impl Signals {
 /// share a host: kicking every vCPU and interrupting every host thread, as a
 /// host signal's handler does, would interrupt them all).
 pub(super) fn alert(inbox: &Inbox) {
+    signal_queued();
     super::signalfd::notify(inbox);
     inbox.wake_threads();
 }
@@ -529,6 +591,7 @@ impl Process {
     /// A signal was made pending for the process: its signalfds' readers
     /// look.
     pub(super) fn signal_added(&self) {
+        signal_queued();
         super::signalfd::notify(&self.inbox);
     }
 
@@ -663,6 +726,11 @@ impl Process {
     /// the process), not blocked, not ignored. For a handler, the thread's
     /// mask is updated as the handler runs with it.
     pub fn next_delivery(&self, t: &mut Thread) -> Option<Delivery> {
+        if t.signals.quiet() {
+            return None;
+        }
+        // (Read first: one made pending while this looks counts as new.)
+        let seq = SIGNAL_SEQ.load(Ordering::Acquire);
         let mut s = self.signals();
         self.take_external(&mut s, &t.signals, t.tid);
         let ts = &mut t.signals;
@@ -671,8 +739,9 @@ impl Process {
             // The thread's own signals first, then the process's (as Linux).
             let next = ts.pending.lock().unwrap_or_else(|e| e.into_inner()).take(ready).or_else(|| s.pending.take(ready));
             let Some(info) = next else {
-                if let Some(mask) = ts.suspend_saved.take() {
-                    ts.blocked = mask;
+                match ts.suspend_saved.take() {
+                    Some(mask) => ts.blocked = mask,
+                    None => ts.quiet_at = Some((seq, ts.blocked)),
                 }
                 return None;
             };
@@ -705,6 +774,9 @@ impl Process {
     /// Whether a signal is waiting that thread `t` would act on now (so a
     /// blocking wait should give up with EINTR).
     pub fn signal_ready(&self, t: &Thread) -> bool {
+        if t.signals.quiet() {
+            return false;
+        }
         // One hold of the signals: every blocking call asks, several times.
         let mut s = self.signals();
         self.take_external(&mut s, &t.signals, t.tid);

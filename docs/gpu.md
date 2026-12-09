@@ -3,7 +3,8 @@
 Status: steps 1 to 4 done (2026-11-14, below; step 4's latency within
 its target, to confirm on an idle machine): Linux Vulkan and GLES
 programs under macwl-run draw on the Mac's GPU through the runtime's own
-render node. ROADMAP item 11. Costs below are still estimates from measured ones (`docs/processes.md`,
+render node. Step 5 under way (2026-11-24, "Real apps"): GTK 4 (GL and
+Vulkan renderers) and Firefox (WebRender, WebGL) draw on the GPU. ROADMAP item 11. Costs below are still estimates from measured ones (`docs/processes.md`,
 `docs/mn-threads.md`, `docs/d3dmetal-proton.md`). Worked out with a
 second model as design partner, against Mesa main (`c9ce420e`,
 2026-11-14) and upstream virglrenderer (`01637fc`, 2026-11-11).
@@ -363,7 +364,8 @@ ms per pipeline the first time, ~1 ms from Metal's cache.
    Fail: IOSurfaces over a Mach-port channel to the shell, and
    `MTLSharedEvent` ordering.
 5. **Apps**: GTK 4's GL renderer, Firefox with WebRender on GL, Gazebo
-   (GL, then `--render-engine-api-backend vulkan`), DXVK.
+   (GL, then `--render-engine-api-backend vulkan`), DXVK. GTK 4 and
+   Firefox done (2026-11-24, "Real apps").
 
 ## Step 1, 2026-11-14
 
@@ -554,8 +556,9 @@ to an optimal image, then copies it on the GPU into a linear buffer
 exported as a dma-buf, which it presents with `zwp_linux_dmabuf_v1`. Here
 that buffer is a GPU blob, shared memory, which the shell maps and draws
 from as it does a `wl_shm` pool (`Host::frame_dmabuf`); other hosts get a
-copy. (Linear *images* on host memory, the other way, KosmicKrisp can't
-do; buffers it can.) Fable traced what selects the path in Mesa's WSI and
+copy. (Rendering to linear *images* on host memory, the other way,
+KosmicKrisp couldn't do then: it took them only as textures. Our patch
+allows it since 2026-11-24, "Real apps".) Fable traced what selects the path in Mesa's WSI and
 what virglrenderer needed:
 
 - virglrenderer (`gpu/virglrenderer-macos.patch`): advertises
@@ -841,6 +844,240 @@ three drawables fixed 11.78 / 12.86, composited 14.50 / 13.45, native
 11.31; at 1× (never direct) direct on and off alike (11.33 / 13.02). To
 measure again on mains power.
 
+## Real apps, 2026-11-24
+
+GTK 4 and Firefox draw on the GPU, in the headless compositor and in
+macwl-shell, each confirmed by its own renderer report. Nothing in Venus,
+Zink or virglrenderer needed changing; the runtime did:
+
+- **Mesa picked llvmpipe for GL.** Its loader maps the `virtio_gpu`
+  kernel driver to the virgl Gallium driver, which finds no virgl context
+  on our node (Venus only: "No virgl contexts available on host") and
+  falls back to software without a word, for EGL, GLX and GBM alike.
+  `MESA_LOADER_DRIVER_OVERRIDE=zink` picks Zink; macwl-run now sets it
+  for guests when the GPU is on (`MACWL_ENV_MESA_LOADER_DRIVER_OVERRIDE`
+  overrides). GTK 4 got by without it (it refuses GL on llvmpipe, "Not
+  using GL: renderer is llvmpipe", and takes Vulkan); Firefox doesn't.
+- **`mincore`**, unimplemented, is how libglvnd and Mesa tell what
+  `eglGetDisplay` was given (`_eglPointerIsDereferenceable`: can the
+  pointer be read, so is it a `wl_display`?). ENOSYS meant no: the wrong
+  platform, and Firefox's probe reported "libEGL no display". Now every
+  mapped page is resident, a hole is ENOMEM (`linux-abi` `syscall/mem.rs`;
+  `guest/mm.c`).
+- **`/sys/bus/pci/devices`**: libpci (Firefox's probe asks it for the
+  GPU's PCI ids) exits on "Cannot open /sys/bus/pci/devices". The node's
+  sysfs (`drm/vfs.rs`) now lists the GPU there (`0000:00:02.0`, a link to
+  its device directory, with the `irq` and `resource` files libpci reads).
+- `gpu/run.sh` now gives the guest nixpkgs Mesa's EGL vendor file
+  (`__EGL_VENDOR_LIBRARY_FILENAMES`, for libglvnd) and GBM backends
+  (`GBM_BACKENDS_PATH`), which NixOS keeps in `/run/opengl-driver`.
+
+**GTK 4** (nixpkgs' 4.24 `gtk4-widget-factory`, under bash: it's a
+wrapper script; the session's env: icon themes, the SVG pixbuf loader,
+GStreamer's plugins): with `GSK_DEBUG=renderer`, `GSK_RENDERER=gl` says
+"Using renderer 'GskGLRenderer'" (GLES 3.1 through EGL on Wayland, Zink
+on Venus: `eglinfo -B -p wayland` names `zink Vulkan 1.4(Virtio-GPU Venus
+(Apple M5 Pro) (MESA_KOSMICKRISP))`), `GSK_RENDERER=vulkan` "Using renderer
+'GskVulkanRenderer'" (Venus is the guest's only Vulkan device), and
+without `GSK_RENDERER` it takes GL. (`ngl` is now `gl`.) Each frame is a
+GPU blob shared with the compositor (a dma-buf: whole 16 KiB pages), and
+the window draws right in both (checked by eye in macwl-shell, and in the
+headless dumps). GDK's Vulkan "dmabuf" feature (importing dma-bufs) is off:
+it wants `VK_EXT_image_drm_format_modifier`, which virglrenderer hides
+(step 4). Test `gtk4_draws_with_gl_and_vulkan`.
+
+**Firefox** (nixpkgs' 160, `firefox-unwrapped`, sandboxes off with the
+`MOZ_DISABLE_*_SANDBOX` variables as before; in its profile
+`gfx.webrender.software=false`, and hardware WebRender forced with
+`gfx.webrender.all` and `layers.acceleration.force-enabled`, though its
+decision log says both were "available" by default anyway: untried
+without). The unwrapped binary `dlopen`s `libEGL.so.1`, `libgbm.so.1`
+and `libpci.so.3` by name, which nixpkgs' wrapper puts on its
+`LD_LIBRARY_PATH`: libglvnd, libgbm (a package of its own) and pciutils
+here. Its GPU probe (`gfxtest glx -w`, a child process that decides
+whether WebRender may use the GPU) then says vendor 1af4, device 1050,
+`DRI_DRIVER zink`, renderer Zink on Venus, render device
+`/dev/dri/renderD128` (test `firefoxs_gpu_probe_finds_zink_on_venus`), and
+`about:support` (dumped with Marionette, `--marionette` and
+`MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1`, in macwl-shell):
+
+| | |
+|---|---|
+| Compositing | WebRender (not "WebRender (Software)") |
+| GPU #1 | zink Vulkan 1.4(Virtio-GPU Venus (Apple M5 Pro) (MESA_KOSMICKRISP)), 0x1af4 / 0x1050, mesa/zink 26.3.0 |
+| WebGL 1 and 2 Driver Renderer | Mesa -- zink Vulkan 1.4(Virtio-GPU Venus ...), OpenGL ES 3.1 |
+| Window Protocol | wayland |
+| WEBRENDER_COMPOSITOR | blocklisted by Firefox itself (FEATURE_FAILURE_WEBRENDER_COMPOSITOR_DISABLED) |
+| DMABUF | available (with libgbm; without it FEATURE_FAILURE_NO_LIBGBM), and used: WebGL frames are GBM dma-bufs |
+
+A test page (gradients, rounded translucent boxes with shadows, a spinning
+conic gradient, a WebGL 2 canvas) draws right; its window's frames are
+GPU blobs.
+
+**Dma-bufs from GBM.** Firefox shares WebGL and canvas frames as
+dma-bufs it allocates with GBM (`DMABufSurfaceRGBA::CreateGBM`), and at
+first every GBM allocation failed on our node, so Firefox logged
+"SurfaceFactory_DMABUF::Create() failed, fallback to SW buffers" and
+copied frames through shared memory. Five things stood in the way, found
+one after the other with a small GBM program, Mesa's source and the
+LunarG `api_dump` layer in the guest:
+
+1. **Zink offers dma-bufs only with `VK_EXT_queue_family_foreign`**
+   (with `external_memory_fd` and `external_memory_dma_buf`:
+   `caps.dmabuf`, `zink_screen.c`); without it GBM falls back on dumb
+   buffers, which a render node has none of. KosmicKrisp lacks it, so
+   Venus didn't pass it on. virglrenderer now offers it (and takes it out
+   of the device it makes): KosmicKrisp has one GPU and ignores queue
+   family indices in barriers, so an ownership transfer is a plain
+   barrier.
+2. **A dma-buf image is a linear image in host memory**, which
+   KosmicKrisp can make (a linear `MTLTexture` over the memory's
+   `MTLBuffer`; step 4's "linear images on host memory" was wrong: optimal
+   ones are what it can't) but wouldn't let be a **color attachment**, as
+   input attachments are made 2D arrays and Metal has no linear arrays.
+   Our KosmicKrisp patch (`gpu/kosmickrisp-macwl/0002`) allows linear
+   color attachments; a linear image keeps a plain 2D texture and has no
+   input attachment view (read as one, it's a null image). Zink asks for
+   input attachment usage on images it imports.
+3. **virglrenderer translates the handle type**: an image format query or
+   `vkCreateImage` with a dma-buf (or opaque fd) handle type asks the
+   driver about a host allocation instead, and the guest is told it can
+   export and import it (its fd the blob's), as buffers already were.
+4. **Imports of shm blobs**: Venus imports a dma-buf by its resource id,
+   and virglrenderer could import only dma-buf and opaque fds. An shm
+   resource (a blob of this context or, by PRIME, another's) is now
+   imported as host memory too, through a mapping of its own of the same
+   pages (`mach_vm_remap`), so it outlives the resource if the guest
+   closes that before its `vkFreeMemory` reaches the worker. (A resource
+   made from exportable memory held an fd where every other shm resource
+   holds its mapping; it's mapped now too.)
+5. **PRIME on an fd with no context**: Zink turns each dma-buf it exports
+   into a GEM handle on the GBM device's fd, which never has a Venus
+   context; the node kept handles only in the context and said EINVAL.
+   An fd now has handles of its own until it makes a context, which takes
+   them (`drm/node.rs`, `drm/virgl.rs`).
+
+And one in the compositor: it offered XRGB/ARGB with the LINEAR modifier
+as well as INVALID. Firefox asks GBM for the compositor's modifiers
+first; without `VK_EXT_image_drm_format_modifier` Zink ignores an
+explicit LINEAR and makes an optimal image it can't export, and Firefox
+gave up (it falls back only if the allocation itself fails). The
+compositor now offers INVALID alone (the implicit layout, which here is
+always linear), so Mesa refuses the modifier allocation and Firefox takes
+its fallback, `GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR`, which works.
+Mesa's prime buffers say INVALID, so presenting is as before. (Offering
+`VK_EXT_image_drm_format_modifier` instead would also work for Firefox
+but moves the guest WSI from its prime blit to rendering into linear
+images, which the drawable path, "Drawing into the drawable", hooks
+into; not done.)
+
+Now Firefox's WebGL frames are dma-bufs: `CreateGBM`, `Serialize`,
+`ImportSurfaceDescriptor` and `CreateTexture` in its `Dmabuf` log, no
+fallback, the test page's WebGL 2 triangle right. Firefox 160 without a
+GPU process runs WebGL in the main process (remote canvas), so these
+cross between two of its GL contexts, not processes; between processes
+is test `gbm_dma_bufs_between_processes` (`gpu/gbmshare.c`: a linear
+buffer written in one process, imported and read in another). GBM
+allocations without `GBM_BO_USE_LINEAR` still make images that can't be
+exported (Zink needs modifiers for that), and dumb buffers
+(`GBM_BO_USE_WRITE`) fail as on any render node.
+
+Two more, found with Steam's web helper on Zink (docs/steam.md, "Steam's
+UI on the GPU"), where Mesa's GLX on DRI3 shares Xwayland's buffers:
+
+- **A render node sent over a socket** (DRI3Open's answer) arrived as
+  `/dev/null`, the host fd a render node's entry stands on; its state is
+  the entry's kind, which a host fd can't carry. It goes as a marker now,
+  a socket with an `SO_SNDLOWAT` Linux programs can't set, and arrives as
+  the same node (the same open file, as on Linux), held until received by
+  the message's receipt (`syscall/net.rs`, `render_nodes`).
+- **PRIME imports found the wrong blob**: by the fd's device and inode,
+  which macOS gives as 0 for every POSIX shm object, so each import was
+  the blob exported last. Now by the shm object's name, as the compositor
+  and virglrenderer already know buffers (`drm/fences.rs`, `buffer_key`).
+
+`gpu/gbmshare.c` now sends two buffers and a render node: the child
+makes its GBM device on the node it receives and reads each buffer's own
+pattern.
+
+Found on the way, not about the GPU:
+
+- **`about:support` never loaded** with audio on: its media section asks
+  for the audio backend (`windowUtils.currentAudioBackend`), which starts
+  cubeb through Firefox's audio IPC server, an event loop on mio. mio's
+  waker is an eventfd it never reads, watched edge-triggered: each wake is
+  a write, and Linux wakes epoll at every write. Ours, a kqueue that only
+  says "ready", gave an edge-triggered watcher the first write and none
+  after, so the server slept through the main thread's second request and
+  the main thread waited for ever. Now an eventfd write takes the event
+  out of its kqueue and triggers it again, a new edge each time
+  (`syscall/kfd.rs`; test `eventfd_and_timerfd`). Found with
+  `MACWL_STRACE`, which now logs a call that may block as it's made too
+  (`... `), not only as it returns: a call that never returns was
+  invisible.
+- **`HV_EXIT_REASON_UNKNOWN`** (exit reason 3, "unexpected VM exit"):
+  Firefox's main process died of it in 6 of the session's first 7 runs
+  (with the GPU or not; then none in 4 under `MACWL_STRACE`)
+  (the ROADMAP's "reason 3", item 12), at ordinary instructions in libxul
+  (a load, a store pair, an `adrp`) at a different place each time, most
+  right after a page fault there had been handled (`ESR_EL1` an
+  instruction or data abort at that pc, `ELR_EL1` the pc). Then three more
+  in child processes over the next few runs, and none in 11 after that,
+  as if it happens only while a mapped file's pages are cold on the host
+  (unconfirmed: making them cold needs root). Running the vCPU again
+  carried on correctly every time, so macwl-run now does that, up to 16
+  times in a row at one pc before giving up with the full report (the
+  pc's file and offset, its instruction); `MACWL_UNKNOWN_TRACE=1` logs
+  each one.
+
+## Polygon modes in KosmicKrisp, 2026-11-25
+
+DXVK requires `fillModeNonSolid` (D3D11's wireframe fill mode) and skips a
+device without it, which KosmicKrisp didn't offer: Deadlock (docs/steam.md)
+fell back to llvmpipe. `gpu/kosmickrisp-macwl/0003` offers it and sets the
+render encoder's `triangleFillMode` as `polygonMode` changes:
+`VK_POLYGON_MODE_LINE` is `MTLTriangleFillModeLines`; Metal has no points
+mode, so `VK_POLYGON_MODE_POINT` draws edges too.
+
+## DRM format modifiers, 2026-11-25
+
+Xwayland with glamor (on Zink on Venus) is what gives an X11 Vulkan client
+DRI3, so a GPU present path: without it Mesa's X11 WSI copies each frame
+through the X socket (`PutImage`). Glamor's window pixmaps are plain GL
+textures that Zink makes shareable only when they're exported, and it does
+that only through `VK_EXT_image_drm_format_modifier` ("Error getting
+buffer" in Xwayland's log, and no Wayland buffer for its window), which
+KosmicKrisp lacks. virglrenderer now offers it with one modifier,
+`DRM_FORMAT_MOD_LINEAR`, a linear image (in `gpu/virglrenderer-macos.patch`,
+`emulate_drm_format_modifier`):
+
+- format queries (`vkGetPhysicalDeviceFormatProperties2`) list the linear
+  modifier with the format's linear tiling features. The modifier lists
+  are taken out of the chain for the driver and put back **where they
+  were**: the reply's chain is encoded in order, and the guest's decoder
+  (`vn_decode_VkFormatProperties2_pnext`) faulted on them moved;
+- image format queries and `vkCreateImage` with
+  `VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT` become linear tiling (a
+  modifier list without the linear one, or another explicit one, is
+  refused); `vkGetImageDrmFormatModifierPropertiesEXT` says linear; a
+  memory plane's subresource layout is the color aspect's;
+- an explicit layout (an imported dma-buf's) stays in the chain with the
+  linear image, and KosmicKrisp lays its rows out as far apart as it says
+  (`gpu/kosmickrisp-macwl/0005`), if Metal can have that; otherwise
+  KosmicKrisp's own, shortest pitch. Without it, a window whose client
+  aligned its rows to 256 bytes, farther apart than KosmicKrisp's own
+  (vkcube 480 or 479 pixels wide; Steam's updater), was read through
+  Xwayland with KosmicKrisp's shorter pitch, the picture sheared; at 448 or
+  1920 pixels wide the two pitches agree;
+- the extension is taken out of the device the driver makes.
+
+`VKR_NO_DRM_MODIFIER=1` in the render server's environment turns it off.
+Wayland presents are unchanged (the compositor offers only the implicit
+modifier, so the guest WSI keeps its prime blit: vkcube 111 fps either
+way). Through Xwayland with glamor, vkcube over X11 runs at 113 fps (67
+through the software path, 5 before Unix sockets had Linux's buffers).
+Test `drm_format_modifiers_are_linear` (`gpu/modifiers.c`).
+
 ## Transform feedback in KosmicKrisp, 2026-11-14
 
 `gpu/kosmickrisp-transform-feedback/` (ours, ten commits on Mesa
@@ -873,6 +1110,125 @@ for draws that don't capture.
   and primitive counting for draws that don't capture. Any capturing
   pipeline takes the compute VS + GS path, even with capture off.
 
+## Deadlock's main menu on the GPU, 2026-11-27
+
+Deadlock's main menu (docs/steam.md) through DXVK, Venus, virglrenderer
+and KosmicKrisp: where its GPU time goes. The short answer is in the
+game's own shaders, made slower by how KosmicKrisp translates float math,
+not in its render passes.
+
+**What a frame is**, from a KosmicKrisp with counters and a per-encoder
+log (an ad hoc build of our own, not in the tree, run with
+`STEAM_VK_ICD` in `scripts/steam/run.sh`): ~126
+Metal render encoders (DXVK's HUD says 85 render passes; the rest are its
+clear-only passes and one-draw mip steps), ~15 compute encoders, ~720
+draws, ~196 barriers. No render pass is split by KosmicKrisp's compute
+work (no index unrolls: `KK_WORKAROUND_12` is off on macOS 27), none by a
+barrier. DXVK asks STORE for every attachment, and nearly every barrier
+it records is fragment work -> all shader stages, vertex included.
+
+**The passes cost little.** In a microbenchmark (1920x1200, four color
+attachments and D32S8, one draw a pass) a pass whose draw covers the
+screen takes ~90 us of GPU time and one whose draw is a small triangle
+~12 us: Apple's GPU loads and stores only the tiles a primitive touches.
+Shared and private storage cost the same (KosmicKrisp's images live in
+shared placement heaps). Not storing attachments a pass never wrote
+halves a full-screen pass there (84 -> 37 us, colors; depth and stencil
+made no difference), but in the game, switching that on and off every
+15-20 s within one session (about a fifth of the stores went) showed no
+reliable change in GPU time per frame; nor did loosening the ALL -> ALL
+barrier KosmicKrisp puts at the end of every encoder so that a pass's
+vertex work may overlap the previous one's fragment work.
+
+**Where the time goes**, from Instruments' Metal System Trace
+(`xctrace record --template 'Metal System Trace' --attach <render
+server>`, with each encoder labelled with what it did): ~10.7 ms of GPU
+work a frame. One compute encoder a frame, six of the game's dispatches
+(screen-space effects at 1152x720 and 1920x1200), takes ~1.7 ms; alone,
+its full-resolution dispatch (240x150 groups of 8x8) takes 0.83 ms and a
+1152x720 one 0.26 ms. The G-buffer pass's fragment and vertex work take
+~0.46 and ~0.34 ms, a one-draw full-screen pass 0.17 ms.
+
+**Float math.** DXVK asks for `SignedZeroInfNanPreserve` in its shaders,
+and KosmicKrisp honours it by emitting Metal's `precise::` functions
+(`fma`, `fmin`/`fmax`, `sqrt`, `rsqrt`, `exp2`, `log2`, `pow`, `sin`,
+`cos`, `floor`...: ~1,600 calls in the 21 compute shaders of a frame)
+and a compare-and-select around each min and max to keep the sign of
+zero. D3D asks for neither. With `MESA_KK_D3D_FLOAT=1`
+(`gpu/kosmickrisp-macwl/0004`; `scripts/steam/run.sh` sets it, as it suits
+D3D only, not every client of the render server; `=0` turns it off) min and max lose the select and those functions use
+Metal's default versions; NaN and infinity still behave as the float
+controls say (comparisons stay `math_mode(safe)`, the rest `relaxed`).
+GPU time per encoder (two sessions before, one with the patch, two with
+all fast math):
+
+| | before | `MESA_KK_D3D_FLOAT` | all fast math |
+|---|---|---|---|
+| compute, 240x150 groups | 828, 834 us | 634 | 598, 592 |
+| compute, 144x90 groups | 256, 268 | 153 | 154, 145 |
+| G-buffer pass, fragment | 461, 473 | 369 | 390, 378 |
+| G-buffer pass, vertex | 336, 358 | 244 | 256, 244 |
+| one-draw full-screen pass | 169, 181 | 51 | 49, 45 |
+| GPU per frame (vertex + fragment + compute) | 10.7 ms | 9.6 | 8.6 |
+
+(Traced sessions, each dispatch in an encoder of its own.) "All fast
+math" (every op without its float controls, an experiment only) gains
+more but would let the compiler assume no NaN or infinity, which D3D
+games do rely on.
+
+**On the menu**, with the Nix-built KosmicKrisp, three runs each,
+alternating `MESA_KK_D3D_FLOAT=0` and `=1`: 59.5, 57.1, 55.3 -> 61.9,
+61.1, 58.1 frames a second (57.3 -> 60.4; each run with it beat the one
+before it without), the GPU busy ~60% -> ~52% (`ioreg`'s Device
+Utilization): 10.5 -> 8.7 ms of GPU time a frame. Other work on the Mac
+held these runs to the CPU's pace (55-62 frames a second, against 66-90
+earlier the same day), so the frame rate moved less than the GPU time;
+where the GPU sets the pace, ~17% less of it is the gain.
+
+**The GPU waits between frames.** In these sessions the GPU was busy
+40-60% of the time; Metal's trace shows it idle for 1-6 ms before each
+frame's first command buffer (the one opening with the frame's buffer
+uploads): the CPU side, not the GPU, set the frame rate (66-90 frames a
+second, against ~97 on 2026-11-26: the game had updated, and ran without
+a Steam connection).
+
+## Shared images, 2026-12-09
+
+Wine shares a D3D11 or D3D12 texture between devices of a process (an
+Unreal game's video frames, decoded on a D3D11 device of their own, drawn
+by the game's) as winevulkan's VK_KHR_external_memory_win32 over an
+optimal-tiling image with an opaque fd, kept in step by a keyed mutex: a
+timeline semaphore shared the same way. Venus can do neither: it shares
+an image only with explicit DRM-format-modifier tiling ("venus doesn't
+support legacy tiling", as its renderer's memory is a dma-buf), and
+exports semaphores only as sync files. Both checks are in the guest's
+Mesa, so the fix is a guest Vulkan layer, `VK_LAYER_MACWL_shared_images`
+(`gpu/sharedimages.c`, its manifest `gpu/sharedimages.json`), an implicit
+one (`DISABLE_MACWL_SHARED_IMAGES=1` turns it off):
+
+- **Images**: an optimal image made to share its memory (opaque fd or
+  dma-buf) is made with the one modifier there is, linear, instead, as
+  its format query and its memory requirements are asked; the layer
+  enables VK_EXT_image_drm_format_modifier on each device. Optimal
+  tiling's layout is the driver's own, and both ends of a share make
+  theirs the same way, so they agree; the memory is then the blob that
+  a dma-buf share already is.
+- **Timeline semaphores**, within the process: an exportable one is
+  created without the export, and its opaque fd is a memfd standing for
+  it; a semaphore importing that memfd (known by its inode, which
+  survives wineserver passing it along) joins it. Each member stays its
+  own device's semaphore, and a value one reaches is signalled on the
+  others: at once for a host signal, and for a queue's, by a thread that
+  polls the pending values (one wait could hold up another that waits on
+  it in turn) every 0.2 ms while there are any. Another process's import
+  fails as before.
+
+Test `images_and_semaphores_are_shared_between_devices`
+(`gpu/shareimage.c`): every exportable format cleared on one device
+reads back on the other, and a timeline semaphore's host and queue
+signals cross both ways. Without the layer, no optimal format is
+exportable and the semaphore isn't.
+
 ## Sources
 
 - KosmicKrisp: Mesa's docs (`docs/drivers/kosmickrisp.rst`, and its
@@ -899,4 +1255,6 @@ for draws that don't capture.
 - Whether the shell should sample the client's buffer directly or a
   helper-made IOSurface for full-screen clients (spike 4).
 - GBM: Mesa's GBM on a virtio-gpu node without a display (render node
-  only) is what nested Hyprland would use; untested.
+  only) is what nested Hyprland would use. Since 2026-11-24 ("Real
+  apps") linear buffers allocate, export and import, between processes
+  too; others can't be exported without DRM format modifiers.
