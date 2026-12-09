@@ -15,6 +15,7 @@ programs first and the Mac's after them (`open`, `pbcopy`, `git`).
 ```sh
 scripts/kde/run.sh               # Plasma full screen in macwl-shell; Cmd+Q quits
 scripts/kde/run.sh konsole       # other programs too: each argument one command line
+scripts/kde/steam.sh             # Steam in the running session (or Steam in Plasma's launcher)
 ```
 
 `KDE_HEADLESS=/tmp/mwkN KDE_SECONDS=40 scripts/kde/run.sh` runs it against
@@ -110,6 +111,55 @@ What KWin lacks from the host and does without: `xdg_toplevel_icon_manager_v1`,
 `zwp_keyboard_shortcuts_inhibit_manager_v1` (macwl-shell keeps Cmd+Q for
 itself either way).
 
+## Steam
+
+Valve's arm64 Steam (`scripts/steam/setup.sh`, docs/steam.md) runs in the
+session as one of its programs: `scripts/kde/steam.sh`, from a Mac
+terminal, Konsole, or Plasma's launcher (`run.sh` adds Steam to it once
+it's set up, as `~/.local/share/applications/macwl-steam.desktop` in the
+guest's home; the entry runs the script, a Mac program).
+
+Steam keeps its own root, the Steam Runtime's: its programs are built for
+a Debian-like layout (`/lib/ld-linux-aarch64.so.1`, `/usr/lib/aarch64-linux-gnu`,
+a Linux `/etc`), which the Mac's `/` isn't, where the Nix programs Plasma
+is made of need none. The two meet through sockets: `--root` binds `/tmp`
+(KWin's Wayland socket is in `/tmp/macwl-kde-$UID`, its Xwayland's in
+`/tmp/.X11-unix`), `/nix`, the Mac user's home and `$XDG_RUNTIME_DIR`
+through. The script joins the session's host with Steam's root (a client
+sends its root and binds to the host, docs/processes.md), and runs
+`scripts/steam/guest.sh` with `X_RUNNING=1`: Steam's windows go to KWin's
+Xwayland (rootless, in the screen's pixels; `Xft.dpi` gives Steam the
+screen's scale), KWin manages them (decorations, focus, Alt-Tab): no
+Xwayland nor openbox of its own. Sound: PulseAudio on the Mac, as Steam's
+own session has it, at `$XDG_RUNTIME_DIR/pulse/native`, started with
+Steam (unless one's there) and stopped with it.
+
+Steam's UI draws on the GPU (docs/steam.md, "Steam's UI on the GPU"): its
+web helper's GPU process and its own compositor get Zink on Venus
+(`webhelper_gpu.txt`: `ANGLE (Mesa, zink Vulkan 1.4(Virtio-GPU Venus
+(Apple M5 Pro) ...)`), presenting through KWin's Xwayland's DRI3, which
+draws with glamor. With llvmpipe (`STEAM_UI_SOFTWARE=1`) scrolling the
+store took ~9 cores. Two things it took:
+
+- **The GPU's environment in the client.** A client of a host builds its
+  guest's environment from its own (docs/processes.md), Zink's
+  `MESA_LOADER_DRIVER_OVERRIDE` among it, though the GPU is the host's:
+  without `gpu/build.sh`'s variables, `steam.sh` gave Steam none, and Mesa
+  fell back to llvmpipe without a word.
+- **KWin's X display.** KWin takes the first X display without a live
+  lock, and checks a lock's pid with `kill(pid, 0)`. The pid is a guest
+  pid, KWin's own, the same in every session (100001), so a session that
+  didn't end cleanly left `:0` "taken" for good and KWin moved to `:2`
+  (it takes two). `run.sh` frees the displays no server answers on before
+  KWin starts and writes the one KWin takes to `$XDG_RUNTIME_DIR/xdisplay`
+  for `steam.sh` (`STEAM_XDISPLAY` overrides it).
+
+Measured headless, 1920x1200, signed in, at rest: the web helper's
+processes take ~0.7 cores, KWin and Xwayland ~0.4 (`macwl-run --ps`).
+Steam stops with its own Exit; stopping `steam.sh` (the client) leaves
+Steam's processes in the host, and the next start finds "Steam is already
+running".
+
 ## What the runtime needed
 
 - **`CLONE_PIDFD`**: KWin starts programs with QProcess, whose forkfd
@@ -150,6 +200,13 @@ next commit.
   `plasma-setup-xwayland` (its NixOS path). Nested KWin under
   `startplasma-wayland` is how Plasma's own developers run a session inside
   another, and is the next step.
+- **The screen locker can't check a password.** Linux PAM reads the Mac's
+  `/etc/pam.d`, which has no `kde` service; its `other` is `pam_deny`, so
+  every password fails. `run.sh` turns off locking by itself (`Autolock`,
+  `LockOnResume`) and the password (`RequirePassword=false` in
+  `kscreenlockerrc`), at each start: a lock (Meta+L) ends at any key or
+  move. A PAM service of the session's own needs `/etc/pam.d` to be other
+  than the Mac's (a bind, which only `--root` has).
 - PipeWire (screen sharing, the media monitor), PulseAudio (sound; Steam's
   `pulseaudio-mac` would do), udisks2, NetworkManager, UPower, the XDG
   portal: none run, and Plasma says so in its log.

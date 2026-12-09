@@ -28,8 +28,12 @@
 #   STEAM_UI_GPU=1       with XW_GLAMOR, Steam's own GL on the GPU too (Zink
 #                        on Venus): its web helper's UI (run.sh's
 #                        STEAM_UI_GPU=1); else llvmpipe
+#   X_RUNNING=1          XDISPLAY is an X server already there, with its own
+#                        window manager (KWin's Xwayland, scripts/kde/steam.sh):
+#                        no Xwayland nor openbox of our own
 # XDISPLAY: the display number (default 5; another for a second session).
 X=${XDISPLAY:-5}
+if [ -z "${X_RUNNING:-}" ]; then
 rm -f /tmp/.X$X-lock
 # Xwayland is a Nix program: its own libraries, not the runtime's. -shm: no
 # glamor; GLX then comes from Mesa's software driver, which needs
@@ -45,6 +49,7 @@ if [ -n "${XW_GLAMOR:-}" ]; then
 else
     LD_LIBRARY_PATH= LIBGL_DRIVERS_PATH=$XW_MESA/lib/dri MESA_LOADER_DRIVER_OVERRIDE= \
         "$XW" :$X -shm ${XWAYLAND_GEOMETRY:--hidpi} -noreset > "/tmp/xwayland-$$.log" 2>&1 &
+fi
 fi
 # Full screen, Xwayland draws in the screen's pixels (a Retina screen's
 # scale 2: without -hidpi it drew in points, at half the size), and the
@@ -66,7 +71,7 @@ printf 'Xft.dpi: %s\nXcursor.size: %s\nXcursor.theme: Vanilla-DMZ\n' "$((96 * ${
 # openbox (openbox.xml): a window fills the screen unless it's a dialog,
 # a new one takes the focus, a game gets full screen when it asks, Alt-Tab
 # goes between windows.
-if [ -n "${WM:-}" ] && [ -z "${STEAM_NO_WM:-}" ]; then
+if [ -n "${WM:-}" ] && [ -z "${STEAM_NO_WM:-}" ] && [ -z "${X_RUNNING:-}" ]; then
     LD_LIBRARY_PATH= XDG_DATA_DIRS=$(dirname "$WM")/../share \
         "$WM" --config-file "$(dirname "$0")/openbox.xml" > "/tmp/wm-$$.log" 2>&1 &
 fi

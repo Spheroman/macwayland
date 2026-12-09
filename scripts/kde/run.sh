@@ -137,9 +137,88 @@ if [ -n "${KDE_HEADLESS:-}" ]; then
 else
     scale=$(osascript -l JavaScript -e 'ObjC.import("AppKit"); $.NSScreen.mainScreen.backingScaleFactor' 2>/dev/null || echo 2)
 fi
+# The screen locker can't check a password: Linux PAM reads the Mac's
+# /etc/pam.d, which has no `kde` service, and its `other` is pam_deny. So
+# no locking by itself, and a lock (Meta+L) needs no password: any key or
+# move ends it. Set at each start, the locker's other settings kept.
+/usr/bin/python3 -I - "$K/home/.config/kscreenlockerrc" <<'PY'
+import os, re, sys
+path = sys.argv[1]
+want = {"Autolock": "false", "LockOnResume": "false", "RequirePassword": "false"}
+try:
+    lines = open(path).read().splitlines()
+except OSError:
+    lines = []
+out, group, done = [], None, set()
+for line in lines:
+    m = re.match(r"\[(.*)\]$", line.strip())
+    if m:
+        if group == "Daemon":
+            out += [f"{k}={v}" for k, v in want.items() if k not in done]
+            done |= set(want)
+        group = m.group(1)
+    elif group == "Daemon" and line.split("=", 1)[0] in want:
+        key = line.split("=", 1)[0]
+        line = f"{key}={want[key]}"
+        done.add(key)
+    out.append(line)
+if group == "Daemon":
+    out += [f"{k}={v}" for k, v in want.items() if k not in done]
+    done |= set(want)
+if len(done) < len(want):
+    out += ["", "[Daemon]"] + [f"{k}={v}" for k, v in want.items()]
+os.makedirs(os.path.dirname(path), exist_ok=True)
+open(path, "w").write("\n".join(out).strip("\n") + "\n")
+PY
+# Steam in Plasma's launcher, once scripts/steam/setup.sh has set it up:
+# scripts/kde/steam.sh, a Mac program, as the session starts them.
+S=${MACWL_STEAM:-$HOME/Documents/macwayland-steam}
+apps=$K/home/.local/share/applications
+if [ -f "$S/home/bin/steam-guest.sh" ]; then
+    mkdir -p "$apps"
+    cat > "$apps/macwl-steam.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Steam
+Comment=Valve's arm64 Steam, in its own root (scripts/kde/steam.sh)
+Exec=$here/steam.sh
+Icon=$S/home/.local/share/Steam/public/steam_tray_posix.png
+Categories=Game;
+EOF
+else
+    rm -f "$apps/macwl-steam.desktop"
+fi
 # Plasma, and the programs given: each argument one command line
 # (`run.sh konsole "foot -e htop"`).
 set -- "$P/bin/plasmashell" "$@"
+# A session that didn't end cleanly leaves its X display's lock and socket
+# in /tmp, and KWin skips a locked display whose pid is alive: the lock's
+# pid is a guest pid, KWin's own (every session's KWin is 100001), so it
+# always is. A display no server answers on is a dead one: freed.
+for lock in /tmp/.X[0-9]*-lock; do
+    [ -e "$lock" ] || continue
+    n=${lock#/tmp/.X}; n=${n%-lock}
+    /usr/bin/python3 -I -c 'import socket, sys
+s = socket.socket(socket.AF_UNIX)
+try: s.connect(sys.argv[1])
+except OSError: sys.exit(1)' "/tmp/.X11-unix/X$n" 2>/dev/null || rm -f "$lock" "/tmp/.X11-unix/X$n"
+done
+# Which display KWin takes (the lowest of its new locks: it takes two), for
+# scripts/kde/steam.sh.
+xbefore=" $(echo /tmp/.X[0-9]*-lock) "
+(
+    for _ in $(seq 120); do
+        new=
+        for lock in /tmp/.X[0-9]*-lock; do
+            case $xbefore in *" $lock "*) continue ;; esac
+            [ -e "$lock" ] || continue
+            n=${lock#/tmp/.X}; n=${n%-lock}
+            if [ -z "$new" ] || [ "$n" -lt "$new" ]; then new=$n; fi
+        done
+        if [ -n "$new" ]; then echo "$new" > "$dir/xdisplay"; exit; fi
+        sleep 0.5
+    done
+) &
 "$run" "$P/bin/kwin_wayland" --socket wayland-kde --scale "$scale" --xwayland "$@" > "$dir/kwin.log" 2>&1 &
 app=$!
 trap 'kill $app $shell $bus $host 2>/dev/null' EXIT
