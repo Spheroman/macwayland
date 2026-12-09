@@ -16,7 +16,7 @@
 //            that process with SIGSYS; its parent and a sibling carry on
 //            (debug builds of the runtime only)
 //   model    the rest of the process model in one VM: CLONE_VM without
-//            vfork, a child subreaper, pidfds (poll, signal, getfd,
+//            vfork, a child subreaper, pidfds (poll, signal, getfd, clone's,
 //            waitid), CPU time per process with user and system apart,
 //            and small calls (capget, prctl's capability options,
 //            get_mempolicy, SO_REUSEPORT)
@@ -623,6 +623,21 @@ static void model(void) {
     CHECK(waitid(3 /* P_PIDFD */, pfd, &si, WEXITED) == 0);
     CHECK(si.si_pid == k && si.si_code == CLD_KILLED && si.si_status == SIGTERM);
     close(pfd);
+    // A pidfd from clone itself (CLONE_PIDFD, where parent_tid points: Qt's
+    // QProcess asks so), close-on-exec; not with CLONE_PARENT_SETTID.
+    int cfd = -1;
+    pid_t cl = syscall(SYS_clone, CLONE_PIDFD | SIGCHLD, 0, &cfd, 0, 0);
+    if (cl == 0) _exit(7);
+    CHECK(cl > 0 && cfd >= 0);
+    CHECK(fcntl(cfd, F_GETFD) == FD_CLOEXEC);
+    struct pollfd cp = { cfd, POLLIN, 0 };
+    CHECK(poll(&cp, 1, 5000) == 1 && (cp.revents & POLLIN));
+    memset(&si, 0, sizeof si);
+    CHECK(waitid(3 /* P_PIDFD */, cfd, &si, WEXITED) == 0);
+    CHECK(si.si_pid == cl && si.si_code == CLD_EXITED && si.si_status == 7);
+    close(cfd);
+    errno = 0;
+    CHECK(syscall(SYS_clone, CLONE_PIDFD | CLONE_PARENT_SETTID | SIGCHLD, 0, &cfd, 0, 0) == -1 && errno == EINVAL);
 
     // CPU time per process, user and system apart: a child that sleeps has
     // next to none while this one spins; a thread spinning without a

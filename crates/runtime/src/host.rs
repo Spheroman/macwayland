@@ -2116,6 +2116,12 @@ pub(crate) fn fork<'scope, 'env>(
         (me.map_or(pid, |e| e.pgid), me.map_or(pid, |e| e.sid), me.and_then(|e| e.ctty))
     };
     table.insert(pid, proc.abi.pid, pgid, sid, ctty, child.clone(), f.exit_signal);
+    // CLONE_PIDFD: the parent's (its copy of the fd table is the child's
+    // already, without it).
+    if let Some(addr) = f.pidfd {
+        let fd = linux_abi::syscall::pidfd_for_child(&proc.abi, pid).unwrap_or(-1);
+        let _ = GuestMemory::write(space, addr, &(fd as i32).to_le_bytes());
+    }
     // Its pid is one linked hosts reach now.
     table.advertise();
     ctx.x[0] = 0;

@@ -43,7 +43,7 @@ pub use futex::{finish_wait as futex_finish_wait, restarts_after_handler as fute
 pub use kernel::{ChildInfo, CpuClock, HostKernel, Kernel, MacPrograms, ProcStatus, Waited, RUSAGE_SIZE};
 pub use inotify::Inotify;
 pub use kfd::{EventFd, TimerFd};
-pub use process::{mac_environment, mac_programs_allowed, mac_spawn, Exec, Fork, HostExec, MacSpawn, Spawn};
+pub use process::{mac_environment, mac_programs_allowed, mac_spawn, pidfd_for_child, Exec, Fork, HostExec, MacSpawn, Spawn};
 pub use signal::{catch_host_signals, set_kick, set_sleep_mark, set_yield_check, Delivery, HandlerCall, Inbox, SigInfo, StackT};
 /// Signal numbers between Linux's and Darwin's (a client forwards the Mac
 /// side's to its Linux process, and ends as that process did).

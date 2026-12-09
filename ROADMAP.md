@@ -739,6 +739,20 @@ on glamor (3 before Unix stream sockets got Linux's buffers and the run
 queue stopped signalling under its lock; 37 through Mesa's software
 present path). Next: DXVK's start-up timeout, input in headless runs.
 
+## Target: KDE Plasma
+
+Plasma 6 from nixpkgs (docs/kde.md), `scripts/kde/run.sh`. Done
+(2026-12-09): `kwin_wayland` nested in the compositor (its Wayland backend,
+compositing with OpenGL on Venus/Zink, dma-bufs to the host), with
+`plasmashell` in it: desktop, panel, launcher, Dolphin and Konsole with
+Breeze, X11 apps through KWin's Xwayland, full screen at Retina scale with
+KWin's cursor. The compositor needed `wp_single_pixel_buffer_manager_v1` and
+`wp_presentation` (KWin won't start without them), `wp_fractional_scale_v1`
+(KWin's only source of scale) and GPU-drawn cursors; the runtime
+`CLONE_PIDFD` (QProcess) and Linux's `FIONREAD` on pty masters (Konsole).
+Next: a real session (`startplasma-wayland`, ksmserver, autostart),
+PipeWire and sound.
+
 ## Target: Windows games (Proton with D3DMetal)
 
 Steam in the session with a **Proton-D3DMetal** compatibility tool: Valve's

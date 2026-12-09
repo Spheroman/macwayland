@@ -20,6 +20,9 @@ expect missing system calls and rough edges.
   cursors and a clipboard shared with the Mac's
 - **Firefox**, which starts its child processes and renders a page (no
   toolbars or sandbox yet)
+- **KDE Plasma 6**: KWin nested in macwl's compositor on the GPU, with
+  Plasma's desktop, panel and apps (`scripts/kde/run.sh`,
+  [docs/kde.md](docs/kde.md))
 - **Mac programs from Linux ones**, opt-in: Mac `git`, `brew`, `pbcopy` or
   Xcode's `clang` started from Linux bash run natively in the same process,
   the way WSL runs Windows programs

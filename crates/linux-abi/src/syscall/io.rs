@@ -457,6 +457,12 @@ pub(super) fn ioctl<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, f
                 Some(pending) => n = pending as libc::c_int,
                 None => ok(unsafe { libc::ioctl(host, libc::FIONREAD, &mut n) } as i64).map(|_| ())?,
             }
+            // A pty master: Linux counts what the slave wrote, there to
+            // read; Darwin always says 0 (KPty, Konsole's, takes 0 for the
+            // end and stops reading). The tty's output queue is that.
+            if n == 0 && tty::identify(host).is_some_and(|id| id.master) {
+                ok(unsafe { libc::ioctl(host, libc::TIOCOUTQ, &mut n) } as i64)?;
+            }
             mem.write(arg, &n.to_le_bytes())?;
             Ok(0)
         }

@@ -2,7 +2,8 @@
 //! screen as PPMs: the window, and its popups over it. The latest frame,
 //! as `frame-last.ppm`, is written when asked for: when a file
 //! `frame-last.want` appears (which the dump takes away), or every
-//! `MACWL_DUMP_EVERY_MS` milliseconds. A full-screen frame is ~7 MB: one
+//! `MACWL_DUMP_EVERY_MS` milliseconds (the ask is answered within a quarter
+//! of a second, drawing or not). A full-screen frame is ~7 MB: one
 //! written twice a second through a game's run was ~50 GB an hour of the
 //! SSD's writes (and written at every commit, it held a game to ~45 frames
 //! a second).
@@ -43,6 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             surfaces: HashMap::new(),
             layers: Vec::new(),
             last_dump: None,
+            last_want_check: None,
         }),
         options,
     )
@@ -61,6 +63,8 @@ struct Screen {
     layers: Vec<Layer>,
     /// When `frame-last.ppm` was last written.
     last_dump: Option<std::time::Instant>,
+    /// When `frame-last.want` was last looked for, between frames.
+    last_want_check: Option<std::time::Instant>,
 }
 
 /// How often `frame-last.ppm` is written unasked (MACWL_DUMP_EVERY_MS), if
@@ -104,10 +108,23 @@ impl macwl_compositor::Host for Screen {
 
     fn cursor(&mut self, cursor: macwl_compositor::Cursor) {
         match cursor {
-            macwl_compositor::Cursor::Image { width, height, scale, hotspot, .. } => {
-                info!("cursor: image {width}x{height} scale {scale} hotspot {hotspot:?}")
+            macwl_compositor::Cursor::Image { pixels, width, height, scale, hotspot } => {
+                let opaque = pixels.chunks_exact(4).filter(|p| p[3] == 255).count();
+                let clear = pixels.chunks_exact(4).filter(|p| p[3] == 0).count();
+                info!("cursor: image {width}x{height} scale {scale} hotspot {hotspot:?}: {opaque} opaque pixels, {clear} clear")
             }
             cursor => info!("cursor: {cursor:?}"),
+        }
+    }
+
+    /// A frame asked for comes even when nothing is drawing (a quarter of
+    /// a second at most after the ask).
+    fn tick(&mut self) {
+        if self.n >= 3 && self.last_want_check.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(250)) {
+            self.last_want_check = Some(std::time::Instant::now());
+            if std::path::Path::new("frame-last.want").exists() {
+                self.dump();
+            }
         }
     }
 
