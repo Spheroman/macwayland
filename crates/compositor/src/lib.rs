@@ -60,8 +60,8 @@ use smithay::{
         tablet_manager::TabletSeatHandler,
         output::{OutputHandler, OutputManagerState},
         compositor::{
-            BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, Damage, SUBSURFACE_ROLE,
-            SubsurfaceCachedState, SurfaceAttributes, SurfaceData, TraversalAction, get_parent, get_role, is_sync_subsurface,
+            BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, Damage, RectangleKind, RegionAttributes,
+            SUBSURFACE_ROLE, SubsurfaceCachedState, SurfaceAttributes, SurfaceData, TraversalAction, get_parent, get_role, is_sync_subsurface,
             with_states, with_surface_tree_downward, with_surface_tree_upward,
         },
         selection::{
@@ -1113,17 +1113,17 @@ impl App {
             }
             InputEvent::PointerMotion { x, y, dx, dy, time_ms } => {
                 let Some(pointer) = self.seat.get_pointer() else { return };
-                // A client's constraint on the surface under the pointer
+                // A client's constraint on the surface with the pointer
                 // holds from the pointer's next move there; a lock keeps it
                 // where it is.
-                let locked = self.activate_constraint(&pointer);
-                if locked != self.pointer_locked {
-                    self.pointer_locked = locked;
-                    self.host.pointer_lock(locked);
-                }
-                if locked {
-                    let scale = self.placed().iter().find(|p| get_parent(&p.surface).is_none()).map_or(1.0, |b| b.mapped.scale as f64);
-                    let delta: Point<f64, Logical> = (dx / scale, dy / scale).into();
+                let placed = self.placed();
+                let constrained = self.constrain(&pointer, &placed);
+                // The mouse's own motion (`zwp_relative_pointer_v1`:
+                // Xwayland's raw motion, which a game turns by), in the
+                // window's units.
+                let scale = base_scale(&placed);
+                let delta: Point<f64, Logical> = (dx / scale, dy / scale).into();
+                if let Some(Constrained::Locked) = constrained {
                     let focus = pointer.current_focus().map(|f| (f, Point::from((0.0, 0.0))));
                     pointer.relative_motion(self, focus, &RelativeMotionEvent { delta, delta_unaccel: delta, utime: time_ms as u64 * 1000 });
                     pointer.frame(self);
@@ -1132,27 +1132,16 @@ impl App {
                 // In the window's surface coordinates, where each surface is
                 // placed: while a button is held, the surface under it keeps
                 // the pointer (Smithay's implicit grab) wherever it goes.
-                // Locations are in the bottom window's units, from its corner.
-                let placed = self.placed();
-                let (focus, location) = match placed.iter().find(|p| get_parent(&p.surface).is_none()) {
-                    Some(base) => {
-                        let scale = base.mapped.scale as f64;
-                        let local = |x: f64, y: f64| ((x - base.origin.0 as f64) / scale, (y - base.origin.1 as f64) / scale);
-                        let under = placed.iter().rev().find(|p| p.contains(x, y)).map(|p| {
-                            let origin = local(p.origin.0 as f64, p.origin.1 as f64);
-                            (p.surface.clone(), origin.into())
-                        });
-                        (under, local(x, y).into())
-                    }
-                    None => (None, (x, y).into()),
-                };
+                let (mut focus, mut location) = pointer_target(&placed, x, y);
+                // Confined, the surface keeps it too, at the nearest point
+                // in its region. The Mac's cursor itself goes on (macOS
+                // can hold it still, not keep it in a rectangle).
+                if let Some(Constrained::Confined { surface, origin, size, region, input }) = constrained {
+                    location = origin + confine(location - origin, size, region.as_ref(), input.as_ref());
+                    focus = Some((surface, origin));
+                }
                 let before = pointer.current_focus();
                 pointer.motion(self, focus.clone(), &MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time: time_ms });
-                // The mouse's own motion too (`zwp_relative_pointer_v1`:
-                // Xwayland's raw motion, which a game turns by), in the
-                // window's units.
-                let scale = placed.iter().find(|p| get_parent(&p.surface).is_none()).map_or(1.0, |b| b.mapped.scale as f64);
-                let delta: Point<f64, Logical> = (dx / scale, dy / scale).into();
                 if delta != Point::from((0.0, 0.0)) {
                     pointer.relative_motion(self, focus.clone(), &RelativeMotionEvent { delta, delta_unaccel: delta, utime: time_ms as u64 * 1000 });
                 }
@@ -1337,35 +1326,167 @@ smithay::delegate_pointer_constraints!(App);
 smithay::delegate_viewporter!(App);
 
 /// A client may lock or confine the pointer to its surface while the
-/// pointer is over it ([`App::activate_constraint`] activates it; Smithay
-/// lifts it when the pointer leaves).
+/// pointer is over it, in the constraint's region ([`App::constrain`]
+/// activates it; Smithay lifts it when the surface loses the pointer).
 impl PointerConstraintsHandler for App {
     fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
         if pointer.current_focus().as_ref() == Some(surface) {
-            with_pointer_constraint(surface, pointer, |c| {
-                if let Some(c) = c {
-                    c.activate();
-                }
-            });
+            let placed = self.placed();
+            self.constrain(pointer, &placed);
         }
     }
 
     fn cursor_position_hint(&mut self, _surface: &WlSurface, _pointer: &PointerHandle<Self>, _location: Point<f64, Logical>) {}
 }
 
+/// A client's constraint on the pointer, while it holds.
+enum Constrained {
+    /// Only the mouse's motion goes on, to the surface.
+    Locked,
+    /// The pointer stays on `surface` (its corner at `origin`, `size` big,
+    /// in the bottom window's units), in `region` of it if it gave one and
+    /// in its input region (`input`) if it has one.
+    Confined {
+        surface: WlSurface,
+        origin: Point<f64, Logical>,
+        size: (f64, f64),
+        region: Option<RegionAttributes>,
+        input: Option<RegionAttributes>,
+    },
+}
+
 impl App {
-    /// Activate the constraint on the surface under the pointer, if it has
-    /// one and it isn't active; whether the pointer is locked there.
-    fn activate_constraint(&mut self, pointer: &PointerHandle<Self>) -> bool {
-        let Some(surface) = pointer.current_focus() else { return false };
-        with_pointer_constraint(&surface, pointer, |c| {
-            let Some(c) = c else { return false };
-            if !c.is_active() {
-                c.activate();
-            }
-            matches!(&*c, PointerConstraint::Locked(_))
-        })
+    /// The constraint on the surface with the pointer, activated if it
+    /// isn't and the pointer is in its region; the host is told whether
+    /// the pointer is locked. One whose surface is no longer under where
+    /// the pointer is (unmapped, covered, its client gone) ends: the
+    /// pointer goes to what's there, and the surface losing it lifts it.
+    fn constrain(&mut self, pointer: &PointerHandle<Self>, placed: &[Placed]) -> Option<Constrained> {
+        let at = pointer.current_location();
+        let (x, y) = screen_point(placed, at);
+        let (under, _) = pointer_target(placed, x, y);
+        let mut lost = false;
+        let constrained = pointer.current_focus().and_then(|surface| {
+            let here = under.as_ref().filter(|(s, _)| *s == surface).map(|&(_, origin)| origin);
+            // (Its size and input region, found first: the constraint holds
+            // the surface's state locked.)
+            let scale = base_scale(placed);
+            let size = placed.iter().find(|p| p.surface == surface).map(|p| (p.mapped.size.0 as f64 / scale, p.mapped.size.1 as f64 / scale));
+            let input = here.and_then(|_| {
+                with_states(&surface, |states| states.cached_state.get::<SurfaceAttributes>().current().input_region.clone())
+            });
+            with_pointer_constraint(&surface, pointer, |c| {
+                let c = c?;
+                let Some(origin) = here else {
+                    lost = c.is_active();
+                    return None;
+                };
+                if !c.is_active() {
+                    let local = at - origin;
+                    if !c.region().is_none_or(|r| r.contains((local.x.floor() as i32, local.y.floor() as i32))) {
+                        return None;
+                    }
+                    c.activate();
+                }
+                Some(match &*c {
+                    PointerConstraint::Locked(_) => Constrained::Locked,
+                    PointerConstraint::Confined(_) => {
+                        Constrained::Confined { surface: surface.clone(), origin, size: size?, region: c.region().cloned(), input }
+                    }
+                })
+            })
+        });
+        if lost {
+            pointer.motion(self, under, &MotionEvent { location: at, serial: SERIAL_COUNTER.next_serial(), time: uptime_ms() });
+            pointer.frame(self);
+        }
+        let locked = matches!(constrained, Some(Constrained::Locked));
+        if locked != self.pointer_locked {
+            self.pointer_locked = locked;
+            self.host.pointer_lock(locked);
+        }
+        constrained
     }
+}
+
+/// The scale of the bottom window, whose units pointer locations are in.
+fn base_scale(placed: &[Placed]) -> f64 {
+    placed.iter().find(|p| get_parent(&p.surface).is_none()).map_or(1.0, |b| b.mapped.scale as f64)
+}
+
+/// A surface with the pointer, and its corner in the bottom window's units.
+type PointerFocus = (WlSurface, Point<f64, Logical>);
+
+/// Where the pointer at (`x`, `y`) on screen (in pixels) is, in the bottom
+/// window's units from its corner, and the surface under it.
+fn pointer_target(placed: &[Placed], x: f64, y: f64) -> (Option<PointerFocus>, Point<f64, Logical>) {
+    let Some(base) = placed.iter().find(|p| get_parent(&p.surface).is_none()) else { return (None, (x, y).into()) };
+    let scale = base.mapped.scale as f64;
+    let local = |x: f64, y: f64| ((x - base.origin.0 as f64) / scale, (y - base.origin.1 as f64) / scale);
+    let under = placed.iter().rev().find(|p| p.contains(x, y)).map(|p| (p.surface.clone(), local(p.origin.0 as f64, p.origin.1 as f64).into()));
+    (under, local(x, y).into())
+}
+
+/// A pointer location on screen, in pixels ([`pointer_target`]'s inverse).
+fn screen_point(placed: &[Placed], location: Point<f64, Logical>) -> (f64, f64) {
+    let Some(base) = placed.iter().find(|p| get_parent(&p.surface).is_none()) else { return (location.x, location.y) };
+    let scale = base.mapped.scale as f64;
+    (location.x * scale + base.origin.0 as f64, location.y * scale + base.origin.1 as f64)
+}
+
+/// The point nearest `p` (in a surface's units, from its corner) on the
+/// surface, `size` big, in `region` of it and in its `input` region (the
+/// protocol's region is their intersection): `p` if it's there, else the
+/// nearest point of the regions' rectangles' intersections (on the
+/// surface; any taken away aren't kept out of), else of the surface.
+fn confine(
+    p: Point<f64, Logical>,
+    size: (f64, f64),
+    region: Option<&RegionAttributes>,
+    input: Option<&RegionAttributes>,
+) -> Point<f64, Logical> {
+    let on_surface = (0.0..size.0).contains(&p.x) && (0.0..size.1).contains(&p.y);
+    let at = (p.x.floor() as i32, p.y.floor() as i32);
+    if on_surface && region.is_none_or(|r| r.contains(at)) && input.is_none_or(|r| r.contains(at)) {
+        return p;
+    }
+    // Rectangles as (x0, y0, x1, y1), on the surface: a region's added ones,
+    // or the whole surface without one.
+    let whole = (0.0, 0.0, size.0, size.1);
+    let cut = |a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)| (a.0.max(b.0), a.1.max(b.1), a.2.min(b.2), a.3.min(b.3));
+    let added = |region: Option<&RegionAttributes>| -> Vec<(f64, f64, f64, f64)> {
+        let Some(region) = region else { return vec![whole] };
+        region
+            .rects
+            .iter()
+            .filter(|(kind, _)| matches!(kind, RectangleKind::Add))
+            .map(|(_, r)| (r.loc.x as f64, r.loc.y as f64, r.loc.x as f64 + r.size.w as f64, r.loc.y as f64 + r.size.h as f64))
+            .collect()
+    };
+    let inputs = added(input);
+    let mut rects: Vec<(f64, f64, f64, f64)> = added(region)
+        .into_iter()
+        .flat_map(|a| inputs.iter().map(move |&b| cut(cut(a, b), whole)))
+        .filter(|&(x0, y0, x1, y1)| x1 > x0 && y1 > y0)
+        .collect();
+    if rects.is_empty() {
+        rects.push(whole);
+    }
+    // In a rectangle is short of its far edges, by wl_fixed's 1/256.
+    let clamp = |(x0, y0, x1, y1): (f64, f64, f64, f64)| -> Point<f64, Logical> {
+        let edge = 1.0 / 256.0;
+        (p.x.clamp(x0, (x1 - edge).max(x0)), p.y.clamp(y0, (y1 - edge).max(y0))).into()
+    };
+    let distance = |q: Point<f64, Logical>| (q.x - p.x).powi(2) + (q.y - p.y).powi(2);
+    rects.into_iter().map(clamp).min_by(|a, b| distance(*a).total_cmp(&distance(*b))).unwrap_or(p)
+}
+
+/// Now on the host's uptime clock, in milliseconds, as input events' times
+/// are.
+fn uptime_ms() -> u32 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut ts) };
+    (ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000) as u32
 }
 
 /// Needed for cursor shapes (which tablet tools can have too; there are
@@ -1546,6 +1667,15 @@ pub fn run_with(host: Box<dyn Host>, options: Options) -> Result<(), Box<dyn std
     loop {
         event_loop.dispatch(None, &mut state)?;
         state.relayout();
+        // A lock whose surface went (unmapped, covered, its client gone)
+        // ends now, not at the mouse's next move: the host lets its cursor
+        // go.
+        if state.pointer_locked
+            && let Some(pointer) = state.seat.get_pointer()
+        {
+            let placed = state.placed();
+            state.constrain(&pointer, &placed);
+        }
         state.read_copy();
         state.show_cursor();
         state.dh.flush_clients()?;
@@ -1575,5 +1705,28 @@ mod tests {
             Damage::Surface(Rectangle::new((0, 0).into(), (i32::MAX, i32::MAX).into())),
         ];
         assert_eq!(buffer_damage(&damage, 2, 100, 50), [r(20, 10, 8, 6), r(90, 40, 10, 10), r(0, 0, 100, 50)]);
+    }
+
+    #[test]
+    fn confined_to_the_nearest_point() {
+        let p = |x: f64, y: f64| Point::<f64, Logical>::from((x, y));
+        let edge = 1.0 / 256.0;
+        // On the surface, short of its far edges.
+        assert_eq!(confine(p(5.0, 5.0), (100.0, 50.0), None, None), p(5.0, 5.0));
+        assert_eq!(confine(p(-3.0, 70.0), (100.0, 50.0), None, None), p(0.0, 50.0 - edge));
+        // In a region of two rectangles: the nearer one, cut to the surface.
+        let rect = |x, y, w, h| (RectangleKind::Add, Rectangle::<i32, Logical>::new((x, y).into(), (w, h).into()));
+        let region = RegionAttributes { rects: vec![rect(10, 10, 20, 10), rect(60, 0, 100, 10)] };
+        assert_eq!(confine(p(15.0, 15.0), (100.0, 50.0), Some(&region), None), p(15.0, 15.0));
+        assert_eq!(confine(p(0.0, 40.0), (100.0, 50.0), Some(&region), None), p(10.0, 20.0 - edge));
+        assert_eq!(confine(p(200.0, 5.0), (100.0, 50.0), Some(&region), None), p(100.0 - edge, 5.0));
+        // Off the surface, none: the surface.
+        let off = RegionAttributes { rects: vec![rect(200, 200, 5, 5)] };
+        assert_eq!(confine(p(150.0, 5.0), (100.0, 50.0), Some(&off), None), p(100.0 - edge, 5.0));
+        // In the surface's input region too (a window's shadow outside it).
+        let input = RegionAttributes { rects: vec![rect(5, 5, 90, 40)] };
+        assert_eq!(confine(p(-3.0, 70.0), (100.0, 50.0), None, Some(&input)), p(5.0, 45.0 - edge));
+        assert_eq!(confine(p(2.0, 40.0), (100.0, 50.0), Some(&region), Some(&input)), p(10.0, 20.0 - edge));
+        assert_eq!(confine(p(200.0, 5.0), (100.0, 50.0), Some(&region), Some(&input)), p(95.0 - edge, 5.0));
     }
 }

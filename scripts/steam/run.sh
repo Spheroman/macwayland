@@ -6,7 +6,8 @@
 # Cmd+Q quits the shell, and Steam with it. For tests and screenshots,
 # STEAM_HEADLESS=DIR runs it against the headless compositor instead
 # (frames dumped in DIR, which must be short: the Wayland socket's path must
-# fit sun_path), and STEAM_SECONDS=N stops it after N seconds.
+# fit sun_path; a new or empty directory, or an earlier run's, emptied at
+# each start), and STEAM_SECONDS=N stops it after N seconds.
 # STEAM_GPU=1 gives the guest the GPU (Venus, docs/gpu.md: gpu/build.sh
 # builds the Mac side first; Xwayland draws with glamor then, and a Vulkan
 # client presents through DRI3), STEAM_RELEASE=1 a release macwl-run (a debug
@@ -24,8 +25,24 @@ root=$(cd "$here/../.." && pwd)
 S=${MACWL_STEAM:-$HOME/Documents/macwayland-steam}
 [ -x "$S/home/bin/steam-guest.sh" ] || { echo "run scripts/steam/setup.sh first" >&2; exit 1; }
 # FFmpeg 4 for a Proton Steam installed or updated since (nothing to do
-# when each has it).
-"$here/proton-ffmpeg.sh" "$S"
+# when each has it). Steam starts without it (offline, say): only a game's
+# videos need it.
+"$here/proton-ffmpeg.sh" "$S" || echo "run: no FFmpeg 4 for Proton this time (a game's videos may stay empty)" >&2
+# The compositor's runtime directory (its socket and logs, a headless one's
+# frames), made afresh at each start. STEAM_HEADLESS's (made absolute here:
+# it is used from other directories) is emptied only when an earlier run
+# made it; another one, not empty, is left alone.
+if [ -n "${STEAM_HEADLESS:-}" ]; then
+    case $STEAM_HEADLESS in /*) dir=$STEAM_HEADLESS ;; *) dir=$PWD/$STEAM_HEADLESS ;; esac
+    if [ -e "$dir" ] || [ -L "$dir" ]; then
+        if [ -L "$dir" ] || [ ! -d "$dir" ] || { [ ! -e "$dir/.macwl-steam" ] && [ -n "$(ls -A "$dir")" ]; }; then
+            echo "STEAM_HEADLESS=$STEAM_HEADLESS: not an empty directory nor an earlier run's" >&2
+            exit 1
+        fi
+    fi
+else
+    dir=/tmp/macwl-steam-$(id -u)
+fi
 cd "$root"
 if [ -n "${STEAM_HEADLESS:-}" ]; then compositor=macwl-compositor; else compositor=macwl-shell; fi
 if [ -n "${STEAM_RELEASE:-}" ]; then profile=release; else profile=debug; fi
@@ -54,10 +71,10 @@ if [ -n "${STEAM_GPU:-}" ]; then
     if [ -n "${STEAM_UI_GPU:-}" ]; then export MACWL_ENV_STEAM_UI_GPU=1; fi
 fi
 
-dir=${STEAM_HEADLESS:-/tmp/macwl-steam-$(id -u)}
 rm -rf "$dir"
 mkdir -p "$dir"
 chmod 700 "$dir"
+touch "$dir/.macwl-steam"
 # STEAM_NOTCH=1: the whole screen, the notch's band too (macwl-shell's
 # MACWL_NOTCH: a borderless window, the menu bar and Dock hidden).
 [ -n "${STEAM_NOTCH:-}" ] && export MACWL_NOTCH=1

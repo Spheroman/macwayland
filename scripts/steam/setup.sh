@@ -88,48 +88,6 @@ if [ ! -e "$steam/steam.sh" ]; then
     ln -sfn "$steam" "$S/home/.steam/steam"
     ln -sfn "$steam" "$S/home/.steam/root"
 fi
-ln -sfn "$python/bin/python3" "$S/root/usr/bin/python3"
-# Vulkan drivers for arm64 programs, whose ICDs pressure-vessel finds in the
-# provider (the root) and brings into the container, for arm64 Proton's
-# DXVK and VKD3D-Proton: Mesa's Venus (the GPU, when run.sh is given
-# STEAM_GPU=1; docs/gpu.md) and lavapipe (software, for without).
-if [ -d "$S/root/usr/lib/macwl-mesa" ]; then
-    mkdir -p "$S/root/usr/share/vulkan/icd.d"
-    for icd in virtio lvp; do
-        ln -sfn "$mesa/lib/libvulkan_$icd.so" "$S/root/usr/lib/aarch64-linux-gnu/libvulkan_$icd.so"
-        sed 's|"library_path": "[^"]*/|"library_path": "/usr/lib/aarch64-linux-gnu/|' "$mesa/share/vulkan/icd.d/${icd}_icd.aarch64.json" > "$S/root/usr/share/vulkan/icd.d/${icd}_icd.aarch64.json"
-        py closure "$S/root/usr/lib/macwl-mesa" "$mesa/lib/libvulkan_$icd.so"
-    done
-fi
-# The library cache: nixpkgs' Mesa's newer dependencies first, then the
-# runtime's (ldconfig keeps the first of a name).
-echo /usr/lib/macwl-mesa > "$S/root/etc/ld.so.conf.d/00-macwl-mesa.conf"
-py ldcache "$S/root/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
-(cd "$S" && HOME=$S/home "$here/../../target/debug/macwl-run" --root "$S/root" "$glibc_bin/bin/ldconfig" -X -f /etc/ld.so.conf -C /etc/ld.so.cache)
-# The CPU topology in sysfs, as Linux has it: arm64 Wine builds its SMBIOS
-# processors from it, and so the registry's CentralProcessor keys, which
-# FEX's ARM64EC layer reads the CPU's features from ("Couldn't detect CPU
-# features" without). One package of single-thread cores, as many as the
-# guest sees (macwl-run gives it every core).
-ncpu=$(sysctl -n hw.ncpu)
-cpu=$S/root/sys/devices/system/cpu
-rm -rf "$cpu"
-mkdir -p "$cpu"
-for f in online present possible; do echo "0-$((ncpu - 1))" > "$cpu/$f"; done
-i=0
-while [ $i -lt $ncpu ]; do
-    t=$cpu/cpu$i/topology
-    mkdir -p "$t"
-    echo 0 > "$t/physical_package_id"
-    echo $i > "$t/core_id"
-    echo $i > "$t/thread_siblings_list"
-    echo $i > "$t/core_cpus_list"
-    printf '%x\n' $((1 << i)) > "$t/thread_siblings"
-    i=$((i + 1))
-done
-mkdir -p "$S/root/sys/devices/system/node/node0"
-echo 0 > "$S/root/sys/devices/system/node/online"
-echo "0-$((ncpu - 1))" > "$S/root/sys/devices/system/node/node0/cpulist"
 
 # Where Steam looks for its arm64 launch wrapper (steam-launch-wrapper) when
 # it starts a game.
@@ -181,6 +139,49 @@ if [ ! -e "$r/usr/lib/macwl-mesa" ]; then
     ln -s "$mesa/lib/libEGL_mesa.so.0" "$lib/libEGL_mesa.so.0"
     py closure "$r/usr/lib/macwl-mesa" "$mesa/lib/libGLX_mesa.so.0" "$mesa/lib/libEGL_mesa.so.0" "$mesa"/lib/libgallium-*.so "$mesa"/lib/dri/*.so
 fi
+# The rest goes into the root at every run (after it is built, which
+# starts from nothing): what is here already is replaced.
+ln -sfn "$python/bin/python3" "$r/usr/bin/python3"
+# Vulkan drivers for arm64 programs, whose ICDs pressure-vessel finds in the
+# provider (the root) and brings into the container, for arm64 Proton's
+# DXVK and VKD3D-Proton: Mesa's Venus (the GPU, when run.sh is given
+# STEAM_GPU=1; docs/gpu.md) and lavapipe (software, for without).
+mkdir -p "$r/usr/share/vulkan/icd.d"
+for icd in virtio lvp; do
+    ln -sfn "$mesa/lib/libvulkan_$icd.so" "$r/usr/lib/aarch64-linux-gnu/libvulkan_$icd.so"
+    sed 's|"library_path": "[^"]*/|"library_path": "/usr/lib/aarch64-linux-gnu/|' "$mesa/share/vulkan/icd.d/${icd}_icd.aarch64.json" > "$r/usr/share/vulkan/icd.d/${icd}_icd.aarch64.json"
+    py closure "$r/usr/lib/macwl-mesa" "$mesa/lib/libvulkan_$icd.so"
+done
+# The library cache: nixpkgs' Mesa's newer dependencies first, then the
+# runtime's (ldconfig keeps the first of a name).
+mkdir -p "$r/etc/ld.so.conf.d"
+echo /usr/lib/macwl-mesa > "$r/etc/ld.so.conf.d/00-macwl-mesa.conf"
+py ldcache "$r/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
+(cd "$S" && HOME=$S/home "$here/../../target/debug/macwl-run" --root "$r" "$glibc_bin/bin/ldconfig" -X -f /etc/ld.so.conf -C /etc/ld.so.cache)
+# The CPU topology in sysfs, as Linux has it: arm64 Wine builds its SMBIOS
+# processors from it, and so the registry's CentralProcessor keys, which
+# FEX's ARM64EC layer reads the CPU's features from ("Couldn't detect CPU
+# features" without). One package of single-thread cores, as many as the
+# guest sees (macwl-run gives it every core).
+ncpu=$(sysctl -n hw.ncpu)
+cpu=$r/sys/devices/system/cpu
+rm -rf "$cpu"
+mkdir -p "$cpu"
+for f in online present possible; do echo "0-$((ncpu - 1))" > "$cpu/$f"; done
+i=0
+while [ $i -lt $ncpu ]; do
+    t=$cpu/cpu$i/topology
+    mkdir -p "$t"
+    echo 0 > "$t/physical_package_id"
+    echo $i > "$t/core_id"
+    echo $i > "$t/thread_siblings_list"
+    echo $i > "$t/core_cpus_list"
+    printf '%x\n' $((1 << i)) > "$t/thread_siblings"
+    i=$((i + 1))
+done
+mkdir -p "$r/sys/devices/system/node/node0"
+echo 0 > "$r/sys/devices/system/node/online"
+echo "0-$((ncpu - 1))" > "$r/sys/devices/system/node/node0/cpulist"
 
 # The x86 root Valve's FEX compatibility layer wants, and pressure-vessel's
 # graphics provider for x86 programs (Valve's arm64 systems ship one at

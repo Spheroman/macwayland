@@ -457,6 +457,12 @@ static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
 /// locks it (its lock on a hidden cursor is rootless only), so a game's
 /// mouse-look hides the cursor and turns by the mouse's motion while the
 /// Mac's cursor ran into the menu bar; it shows again in the game's menus.
+/// The cost, knowingly taken: held, the pointer's position stays put, so a
+/// client that hides the cursor and goes by where the pointer is (a game
+/// drawing its own cursor, a video player hiding it until the mouse moves:
+/// an X client hears of no move then) sees it stuck until the cursor shows
+/// again. Holding only for a lock would need Xwayland to tell look from
+/// pointing, which rootful it doesn't.
 fn want_held() -> bool {
     let active = NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).isActive();
     active && (POINTER_LOCKED.load(Ordering::Relaxed) || CURSOR_HIDDEN.load(Ordering::Relaxed))
