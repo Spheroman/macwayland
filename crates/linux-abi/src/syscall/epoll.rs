@@ -95,7 +95,16 @@ fn register(kq: RawFd, host: RawFd, fd: i32, events: Option<u32>) -> Result<(), 
                 if ev & EPOLLET != 0 {
                     flags |= libc::EV_CLEAR;
                 }
-                changes.push(kevent_for(host, filter, flags, fd));
+                let mut change = kevent_for(host, filter, flags, fd);
+                // A hang-up (or EPOLLPRI) without EPOLLIN: bytes to read
+                // aren't what's waited for, and a level-triggered filter
+                // would say so on every wait. Only a full buffer then
+                // looks like them (the low-water mark goes no higher).
+                if filter == libc::EVFILT_READ && ev & EPOLLIN == 0 {
+                    change.fflags = libc::NOTE_LOWAT;
+                    change.data = i32::MAX as isize;
+                }
+                changes.push(change);
             }
             // Not (or no longer) wanted: off, if it was on.
             _ => changes.push(kevent_for(host, filter, libc::EV_DELETE, fd)),
@@ -198,36 +207,80 @@ pub(super) fn epoll_wait<M: GuestMemory + ?Sized>(
         let now = std::time::Instant::now();
         now.checked_add(std::time::Duration::new(ts.tv_sec.max(0) as u64, ts.tv_nsec.clamp(0, 999_999_999) as u32)).unwrap_or(now + std::time::Duration::from_secs(1 << 32))
     }));
+    // Asked-for events only (a wait that comes to nothing waits on, as
+    // on Linux), a little later if what came was not what was asked for.
+    let mut pause = std::time::Duration::from_micros(50);
+    loop {
+        let got = wait(p, t, kq, &mut out[..n], deadline)?;
+        let timed_out = deadline.is_some_and(|d| std::time::Instant::now() >= d);
+        let (written, unasked) = take(p, mem, kq, set, &out[..got], events, maxevents)?;
+        if written > 0 || timed_out {
+            return Ok(written as i64);
+        }
+        if unasked {
+            let left = deadline.map(|d| d.saturating_duration_since(std::time::Instant::now()));
+            std::thread::sleep(left.map_or(pause, |l| l.min(pause)));
+            pause = (pause * 2).min(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
+/// Wait on kqueue `kq` for its events, into `out` (how many), until
+/// `deadline`.
+fn wait(p: &Process, t: &mut Thread, kq: RawFd, out: &mut [libc::kevent], deadline: Option<std::time::Instant>) -> Result<usize, i64> {
     // The kqueue reads as ready when it has events: the thread sleeps on it
     // where a wakeup can't be missed (see `block`), then takes them.
-    let got = loop {
+    loop {
         if p.signal_ready(t) {
             return Err(errno::EINTR);
         }
-        let got = ok(super::kfd::now(kq, &[], &mut out[..n]) as i64)? as usize;
+        let got = ok(super::kfd::now(kq, &[], out) as i64)? as usize;
         if got > 0 || deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-            break got;
+            return Ok(got);
         }
         // A little while before it sleeps (wineserver's next request often
         // comes in microseconds).
         let mut spun = 0;
         if super::block::spin_until(|| {
-            spun = super::kfd::now(kq, &[], &mut out[..n]).max(0) as usize;
+            spun = super::kfd::now(kq, &[], out).max(0) as usize;
             spun > 0
         }) {
-            break spun;
+            return Ok(spun);
         }
         let mut fds = vec![libc::pollfd { fd: kq, events: libc::POLLIN, revents: 0 }];
         if super::block::poll(p, t, &mut fds, deadline)?.is_err() {
             // Timed out: whatever came last.
-            break ok(super::kfd::now(kq, &[], &mut out[..n]) as i64)? as usize;
+            return Ok(ok(super::kfd::now(kq, &[], out) as i64)? as usize);
         }
-    };
+    }
+}
 
-    // One epoll_event per guest fd, in the order kqueue reported them.
-    let mut ready: Vec<(i32, u32)> = Vec::new();
-    for ev in &out[..got] {
+/// Write the epoll_events for kevents `got` to guest memory at `events`
+/// (at most `maxevents`): how many, and whether any kevent was for
+/// something not asked for.
+fn take<M: GuestMemory + ?Sized>(p: &Process, mem: &M, kq: RawFd, set: &Mutex<BTreeMap<i32, Interest>>, got: &[libc::kevent], events: u64, maxevents: u64) -> Result<(u64, bool), i64> {
+    let mut set = set.lock().unwrap_or_else(|e| e.into_inner());
+    // One epoll_event per guest fd, in the order kqueue reported them,
+    // with the host fd its filters are on.
+    let mut ready: Vec<(i32, u32, usize)> = Vec::new();
+    for ev in got {
         let fd = ev.udata as usize as i32;
+        let live = match set.get(&fd) {
+            // A file since closed under this number but still open (a dup,
+            // a fork's child): its filters stay, and Linux reports it
+            // still, under the data it was added with.
+            Some(i) if stale(p, fd, i) => true,
+            Some(_) => p.fds.get(fd as u64).is_ok_and(|f| f.host.as_raw_fd() as usize == ev.ident),
+            None => false,
+        };
+        if !live {
+            // A filter on a file no entry is for now (its entry deleted or
+            // replaced while it was still open elsewhere): off.
+            let change = libc::kevent { flags: libc::EV_DELETE | libc::EV_RECEIPT, ..*ev };
+            let mut result = change;
+            super::kfd::now(kq, &[change], std::slice::from_mut(&mut result));
+            continue;
+        }
         let mut bits = 0;
         if ev.flags & libc::EV_ERROR != 0 {
             bits |= EPOLLERR;
@@ -239,24 +292,21 @@ pub(super) fn epoll_wait<M: GuestMemory + ?Sized>(
         } else if ev.filter == libc::EVFILT_WRITE {
             bits |= if ev.flags & libc::EV_EOF != 0 { EPOLLERR } else { EPOLLOUT };
         }
-        match ready.iter_mut().find(|(f, _)| *f == fd) {
-            Some((_, b)) => *b |= bits,
-            None => ready.push((fd, bits)),
+        match ready.iter_mut().find(|(f, ..)| *f == fd) {
+            Some((_, b, _)) => *b |= bits,
+            None => ready.push((fd, bits, ev.ident)),
         }
     }
-    let mut set = set.lock().unwrap_or_else(|e| e.into_inner());
-    let mut written = 0u64;
-    for (fd, bits) in ready {
+    let (mut written, mut unasked) = (0u64, false);
+    for (fd, bits, ident) in ready {
         if written == maxevents {
             break;
         }
         let Some(interest) = set.get_mut(&fd) else { continue };
-        if stale(p, fd, interest) {
-            continue;
-        }
         // What was asked for, plus errors and hangups (always reported).
         let bits = bits & (interest.events | EPOLLERR | EPOLLHUP);
         if bits == 0 {
+            unasked = true;
             continue;
         }
         let mut rec = [0u8; EVENT_SIZE as usize];
@@ -267,10 +317,8 @@ pub(super) fn epoll_wait<M: GuestMemory + ?Sized>(
         if interest.events & EPOLLONESHOT != 0 {
             // Disarmed until EPOLL_CTL_MOD re-arms it.
             interest.events = 0;
-            if let Ok(target) = p.fds.get(fd as u64) {
-                let _ = register(ep.host.as_raw_fd(), target.host.as_raw_fd(), fd, None);
-            }
+            let _ = register(kq, ident as RawFd, fd, None);
         }
     }
-    Ok(written as i64)
+    Ok((written, unasked))
 }

@@ -564,6 +564,61 @@ fn passcred_gives_the_senders_pid() {
     assert_eq!(hdr.controllen, 0);
 }
 
+/// A control message whose length runs past the buffer (one near 2^64
+/// wraps an `off + len` check) is EINVAL, as on Linux, whatever its type.
+#[test]
+fn control_message_lengths_past_the_end() {
+    let mut t = T::new();
+    let sv = t.buf(8);
+    t.ok(nr::SOCKETPAIR, &[AF_UNIX, SOCK_STREAM, 0, sv]);
+    let a = t.u32_at(sv) as u64;
+    let data = t.put(b"x");
+    // After a first message (credentials, 32 bytes with padding), a second
+    // header in the last 16 bytes, whose length wraps back into the buffer.
+    for (len, kind) in [(0u64.wrapping_sub(16), 2 /* SCM_CREDENTIALS */), (0u64.wrapping_sub(16), 1 /* SCM_RIGHTS */), (u64::MAX, 2), (17, 2), (17, 1)] {
+        let mut c = [28u64.to_le_bytes(), [1, 0, 0, 0, 2, 0, 0, 0]].concat();
+        c.resize(32, 0);
+        c.extend([len.to_le_bytes(), [1, 0, 0, 0, kind, 0, 0, 0]].concat());
+        let control = t.put(&c);
+        let msg = msghdr(&mut t, data, 1, control, 48);
+        assert_eq!(t.call(nr::SENDMSG, &[a, msg, 0]), -errno::EINVAL, "cmsg_len {len:#x}, type {kind}");
+    }
+}
+
+/// Credentials go with each message however it's sent or received (write
+/// and read too), so they stay in step: a message sent around the queue
+/// (by a host program, here) comes with nobody's.
+#[test]
+fn passcred_with_reads_and_writes() {
+    const SOCK_DGRAM: u64 = 2;
+    let mut t = T::new();
+    let sv = t.buf(8);
+    t.ok(nr::SOCKETPAIR, &[AF_UNIX, SOCK_DGRAM, 0, sv]);
+    let (a, b) = (t.u32_at(sv) as u64, t.u32_at(sv + 4) as u64);
+    let on = t.put(&1i32.to_le_bytes());
+    t.ok(nr::SETSOCKOPT, &[b, 1 /* SOL_SOCKET */, 16 /* SO_PASSCRED */, on, 4]);
+    let (rdata, rcontrol) = (t.buf(16), t.buf(64));
+    let recv_uid = |t: &mut T, flags: u64| {
+        let rmsg = msghdr(t, rdata, 16, rcontrol, 64);
+        t.ok(nr::RECVMSG, &[b, rmsg, flags]);
+        let hdr: abi::net::MsgHdr = t.m.read_pod(rmsg).unwrap();
+        assert_eq!(hdr.controllen, 32);
+        t.u32_at(rcontrol + 20)
+    };
+    let me = unsafe { libc::geteuid() };
+    // Sent with write: the sender's.
+    t.write_str(a, "one");
+    assert_eq!(recv_uid(&mut t, 0x2 /* MSG_PEEK */), me, "a peek sees them too");
+    assert_eq!(recv_uid(&mut t, 0), me);
+    // Taken with read: theirs go with it, and the next message's are its
+    // own.
+    t.write_str(a, "two");
+    assert_eq!(t.read_n(b, 16), b"two");
+    let host = t.p.fds.host(a).unwrap();
+    assert_eq!(unsafe { libc::send(host, b"three".as_ptr().cast(), 5, 0) }, 5);
+    assert_eq!(recv_uid(&mut t, 0), 65534, "nobody's");
+}
+
 #[test]
 fn seqpacket_pairs() {
     const SOCK_SEQPACKET: u64 = 5;
@@ -1124,6 +1179,78 @@ fn epoll_on_pipes() {
     assert_eq!(t.call(nr::EPOLL_CTL, &[ep, 1, f, e]), -errno::EPERM);
 }
 
+/// A watched fd closed while its file stays open (a dup): Linux reports
+/// the file still, under the data it was added with.
+#[test]
+fn epoll_reports_a_closed_fds_file_while_open() {
+    const IN: u32 = 0x1;
+    let mut t = T::new();
+    let ep = t.ok(nr::EPOLL_CREATE1, &[0]);
+    let fds = t.buf(8);
+    t.ok(nr::PIPE2, &[fds, 0]);
+    let (r, w) = (t.u32_at(fds) as u64, t.u32_at(fds + 4) as u64);
+    let r2 = t.ok(nr::DUP, &[r]);
+    let e = t.put(&[&IN.to_le_bytes()[..], &[0; 4], &77u64.to_le_bytes()].concat());
+    t.ok(nr::EPOLL_CTL, &[ep, 1, r, e]);
+    t.ok(nr::CLOSE, &[r]);
+    let out = t.buf(16 * 4);
+    assert_eq!(t.ok(nr::EPOLL_PWAIT, &[ep, out, 4, 0, 0]), 0);
+    t.write_str(w, "x");
+    assert_eq!(t.ok(nr::EPOLL_PWAIT, &[ep, out, 4, 0, 0]), 1);
+    assert_eq!((t.u32_at(out), u64_at(&t, out + 8)), (IN, 77));
+    assert_eq!(t.read_n(r2, 4), b"x");
+    assert_eq!(t.ok(nr::EPOLL_PWAIT, &[ep, out, 4, 0, 0]), 0);
+}
+
+/// Waiting for a hang-up alone (EPOLLRDHUP, POLLRDHUP) on a socket with
+/// bytes to read: not ready until the timeout (not at once, with nothing),
+/// then the hang-up when it comes.
+#[test]
+fn rdhup_alone_waits_for_the_hang_up() {
+    use std::time::{Duration, Instant};
+    const RDHUP: u32 = 0x2000;
+    const HUP: u32 = 0x10;
+    let mut t = T::new();
+    let sv = t.buf(8);
+    t.ok(nr::SOCKETPAIR, &[AF_UNIX, SOCK_STREAM, 0, sv]);
+    let (a, b) = (t.u32_at(sv) as u64, t.u32_at(sv + 4) as u64);
+    t.write_str(b, "unread");
+
+    let ep = t.ok(nr::EPOLL_CREATE1, &[0]);
+    let e = t.put(&[&RDHUP.to_le_bytes()[..], &[0; 4], &5u64.to_le_bytes()].concat());
+    t.ok(nr::EPOLL_CTL, &[ep, 1, a, e]);
+    let out = t.buf(16 * 4);
+    let start = Instant::now();
+    assert_eq!(t.ok(nr::EPOLL_PWAIT, &[ep, out, 4, 30, 0]), 0);
+    assert!(start.elapsed() >= Duration::from_millis(30), "returned after {:?}", start.elapsed());
+
+    let pfd = t.put(&[&(a as i32).to_le_bytes()[..], &(RDHUP as i16).to_le_bytes(), &0i16.to_le_bytes()].concat());
+    let ts = t.put(&[0i64.to_le_bytes(), 30_000_000i64.to_le_bytes()].concat());
+    let start = Instant::now();
+    assert_eq!(t.ok(nr::PPOLL, &[pfd, 1, ts, 0, 8]), 0);
+    assert!(start.elapsed() >= Duration::from_millis(30), "returned after {:?}", start.elapsed());
+
+    t.ok(nr::CLOSE, &[b]);
+    assert_eq!(t.ok(nr::EPOLL_PWAIT, &[ep, out, 4, 1000, 0]), 1);
+    assert_eq!((t.u32_at(out), u64_at(&t, out + 8)), (RDHUP | HUP, 5));
+    assert_eq!(t.ok(nr::PPOLL, &[pfd, 1, ts, 0, 8]), 1);
+    assert_eq!(t.get(pfd + 6, 2), ((RDHUP | HUP) as i16).to_le_bytes());
+}
+
+/// POLLRDNORM asked without POLLIN is reported (a read of normal data).
+#[test]
+fn ppoll_rdnorm_alone() {
+    let mut t = T::new();
+    let fds = t.buf(8);
+    t.ok(nr::PIPE2, &[fds, 0]);
+    let (r, w) = (t.u32_at(fds) as u64, t.u32_at(fds + 4) as u64);
+    t.write_str(w, "x");
+    let pfd = t.put(&[&(r as i32).to_le_bytes()[..], &libc::POLLRDNORM.to_le_bytes(), &0i16.to_le_bytes()].concat());
+    let zero = t.put(&[0; 16]);
+    assert_eq!(t.ok(nr::PPOLL, &[pfd, 1, zero, 0, 8]), 1);
+    assert_eq!(t.get(pfd + 6, 2), libc::POLLRDNORM.to_le_bytes());
+}
+
 #[test]
 fn eventfd_and_timerfd() {
     use std::time::{Duration, Instant};
@@ -1405,6 +1532,28 @@ fn copy_file_range_copies_and_clones() {
     assert_eq!(std::fs::metadata(t.root().join("shared")).unwrap().ino(), ino);
     assert_eq!(t.ok(nr::LSEEK, &[other, 0, 1]), data.len() as u64);
     assert_eq!(std::fs::read(t.root().join("shared")).unwrap(), data);
+
+    // A clone at a given offset leaves the fd's position where it was.
+    let at = t.open("/at", O_RDWR | O_CREAT | O_TRUNC);
+    t.ok(nr::LSEEK, &[at, 7, 0]);
+    let ino = std::fs::metadata(t.root().join("at")).unwrap().ino();
+    let (oi, oo) = (t.put(&0i64.to_le_bytes()), t.put(&0i64.to_le_bytes()));
+    assert_eq!(t.ok(nr::COPY_FILE_RANGE, &[src, oi, at, oo, data.len() as u64, 0]), data.len() as u64);
+    assert_ne!(std::fs::metadata(t.root().join("at")).unwrap().ino(), ino, "cloned");
+    assert_eq!(u64_at(&t, oo), data.len() as u64);
+    assert_eq!(t.ok(nr::LSEEK, &[at, 0, 1]), 7);
+
+    // A locked file is copied into: the lock stays on it.
+    let locked = t.open("/locked", O_RDWR | O_CREAT);
+    let (ex, nb) = (2, 4);
+    t.ok(nr::FLOCK, &[locked, ex]);
+    let ino = std::fs::metadata(t.root().join("locked")).unwrap().ino();
+    let at0 = t.put(&0i64.to_le_bytes());
+    assert_eq!(t.ok(nr::COPY_FILE_RANGE, &[src, at0, locked, 0, data.len() as u64, 0]), data.len() as u64);
+    assert_eq!(std::fs::metadata(t.root().join("locked")).unwrap().ino(), ino);
+    assert_eq!(std::fs::read(t.root().join("locked")).unwrap(), data);
+    let again = t.open("/locked", O_RDWR);
+    assert_eq!(t.call(nr::FLOCK, &[again, ex | nb]), -errno::EAGAIN, "still locked");
 
     // Linux's refusals.
     let z = t.put(&0i64.to_le_bytes());

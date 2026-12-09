@@ -121,24 +121,43 @@ fn peer(host: i32) -> Option<u64> {
 /// asked for them (`SO_PASSCRED`) takes them, message by message. Chromium's
 /// zygote learns its children's pids this way: each child pings the browser
 /// over such a pair, and the browser reads the pid from the credentials.
+///
+/// Every send and receive on such a socket (`write` and `read` too) queues
+/// or takes them ([`super::send_as`], [`super::recv_at`]), and a datagram's
+/// send and its receipt each hold the lock across the host call, so the
+/// queue's order is the messages'. A message that came without (sent before
+/// the end asked, or by a host program) would shift the rest: what's left
+/// is dropped once the receiver has taken everything there is.
 mod creds {
     use std::collections::{HashMap, HashSet, VecDeque};
-    use std::sync::{LazyLock, Mutex, MutexGuard};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        LazyLock, Mutex, MutexGuard,
+    };
 
     #[derive(Default)]
     pub(super) struct Creds {
         /// The ends that asked for credentials.
         passcred: HashSet<u64>,
         /// The credentials (pid, uid, gid) of the messages waiting at each
-        /// end that asked, in the order sent; each with its number.
-        queued: HashMap<u64, VecDeque<(u64, [i32; 3])>>,
+        /// end that asked, in the order sent; each with its number, and
+        /// whether its message has gone (a stream's send queues first).
+        queued: HashMap<u64, VecDeque<(u64, [i32; 3], bool)>>,
         next: u64,
     }
 
     static CREDS: LazyLock<Mutex<Creds>> = LazyLock::new(Default::default);
 
+    /// Whether any end asked: what sends and receives look at first, before
+    /// they ask the kernel which sockets they're on.
+    static ANY: AtomicBool = AtomicBool::new(false);
+
     pub(super) fn lock() -> MutexGuard<'static, Creds> {
         CREDS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn in_use() -> bool {
+        ANY.load(Ordering::Relaxed)
     }
 
     impl Creds {
@@ -146,6 +165,7 @@ mod creds {
         pub(super) fn forget(&mut self, end: u64) {
             self.passcred.remove(&end);
             self.queued.remove(&end);
+            ANY.store(!self.passcred.is_empty(), Ordering::Relaxed);
         }
 
         pub(super) fn set_passcred(&mut self, end: u64, on: bool) {
@@ -155,6 +175,7 @@ mod creds {
                 self.passcred.remove(&end);
                 self.queued.remove(&end);
             }
+            ANY.store(!self.passcred.is_empty(), Ordering::Relaxed);
         }
 
         pub(super) fn passcred(&self, end: u64) -> bool {
@@ -174,22 +195,111 @@ mod creds {
             if q.len() >= 4096 {
                 q.pop_front();
             }
-            q.push_back((n, cred));
+            q.push_back((n, cred, false));
             Some((peer, n))
+        }
+
+        /// The send happened.
+        pub(super) fn sent(&mut self, (peer, n): (u64, u64)) {
+            if let Some(e) = self.queued.get_mut(&peer).and_then(|q| q.iter_mut().find(|e| e.0 == n)) {
+                e.2 = true;
+            }
         }
 
         /// The send didn't happen.
         pub(super) fn unsend(&mut self, (peer, n): (u64, u64)) {
             if let Some(q) = self.queued.get_mut(&peer) {
-                q.retain(|&(m, _)| m != n);
+                q.retain(|&(m, ..)| m != n);
             }
         }
 
-        /// The credentials of the next message at `end`.
-        pub(super) fn received(&mut self, end: u64) -> Option<[i32; 3]> {
-            self.queued.get_mut(&end)?.pop_front().map(|(_, c)| c)
+        /// The credentials of the next message at `end`, taken (or, for a
+        /// peek, left). `drained`: nothing is left to receive there, so
+        /// nothing should be queued either, but for sends still under way.
+        pub(super) fn received(&mut self, end: u64, peek: bool, drained: bool) -> Option<[i32; 3]> {
+            let q = self.queued.get_mut(&end)?;
+            if peek {
+                return q.front().map(|&(_, c, _)| c);
+            }
+            let cred = q.pop_front().map(|(_, c, _)| c);
+            if drained {
+                q.retain(|&(.., sent)| !sent);
+            }
+            cred
         }
     }
+}
+
+/// The identity of socket `host`'s end if it asked for its messages'
+/// credentials (`SO_PASSCRED`).
+pub(super) fn passcred_end(host: i32) -> Option<u64> {
+    if !creds::in_use() {
+        return None;
+    }
+    inode(host).filter(|&end| creds::lock().passcred(end))
+}
+
+/// Send on `host` as [`send_waiting`] does, with the sender's credentials
+/// queued for the peer if it asked for them. A datagram socket's queue
+/// stays locked across each attempt, so racing senders queue theirs in the
+/// order their messages go; such a send doesn't wait (a full peer is
+/// ENOBUFS, waited out unlocked). A stream's send may wait, and its bytes
+/// run together anyway: it queues first, and what it queued isn't dropped
+/// with a drained receiver's leftovers until the send is done.
+pub(super) fn send_as(p: &Process, host: i32, dontwait: bool, mut send: impl FnMut() -> isize) -> Result<i64, i64> {
+    let to = if creds::in_use() { peer(host) } else { None };
+    let Some(to) = to.filter(|&to| creds::lock().passcred(to)) else {
+        return send_waiting(host, dontwait, send);
+    };
+    let cred = own_creds(p);
+    if host_unix_dgram(host) {
+        return send_waiting_with(host, dontwait, || {
+            let mut c = creds::lock();
+            let queued = c.sending(to, cred);
+            let n = ok(send() as i64);
+            if let Some(q) = queued {
+                if n.is_ok() { c.sent(q) } else { c.unsend(q) }
+            }
+            n
+        });
+    }
+    let queued = creds::lock().sending(to, cred);
+    let n = send_waiting(host, dontwait, send);
+    if let Some(q) = queued {
+        let mut c = creds::lock();
+        if n.is_ok() { c.sent(q) } else { c.unsend(q) }
+    }
+    n
+}
+
+/// Receive at `end` (socket `host`, which asked for credentials, see
+/// [`passcred_end`]) with `recv`, given flags to add: the count, and the
+/// credentials of the message (None: not known). The message and its
+/// credentials are taken under the queue's lock, so the attempt doesn't
+/// wait (MSG_DONTWAIT); if another reader got there first, `blocking` waits
+/// with `wait` and tries again.
+pub(super) fn recv_at(end: u64, host: i32, peek: bool, blocking: bool, mut wait: impl FnMut() -> Result<(), i64>, mut recv: impl FnMut(i32) -> isize) -> Result<(i64, Option<[i32; 3]>), i64> {
+    loop {
+        let mut c = creds::lock();
+        match ok(recv(libc::MSG_DONTWAIT) as i64) {
+            Err(errno::EAGAIN) if blocking => {
+                drop(c);
+                wait()?;
+            }
+            Err(e) => return Err(e),
+            Ok(n) => {
+                let mut pf = libc::pollfd { fd: host, events: libc::POLLIN, revents: 0 };
+                let drained = !peek && unsafe { libc::poll(&mut pf, 1, 0) } == 0;
+                return Ok((n, c.received(end, peek, drained)));
+            }
+        }
+    }
+}
+
+/// Whether a call on `host` (with `flags`) should wait: no MSG_DONTWAIT
+/// and the file not nonblocking.
+fn blocking(host: i32, flags: u64) -> bool {
+    flags & MSG_DONTWAIT == 0 && unsafe { libc::fcntl(host, libc::F_GETFL) } & libc::O_NONBLOCK == 0
 }
 
 /// The credentials a message from `p` carries.
@@ -228,9 +338,14 @@ pub(super) fn is_seqpacket(p: &Process, fd: u64) -> bool {
 /// seqpacket blocks until there's room: so wait, a little at a time (its
 /// POLLOUT says nothing of the peer's queue), or EAGAIN if it mustn't.
 pub(super) fn send_waiting(host: i32, dontwait: bool, mut send: impl FnMut() -> isize) -> Result<i64, i64> {
+    send_waiting_with(host, dontwait, || ok(send() as i64))
+}
+
+/// [`send_waiting`], for a `send` that says its own errno.
+fn send_waiting_with(host: i32, dontwait: bool, mut send: impl FnMut() -> Result<i64, i64>) -> Result<i64, i64> {
     let mut pause = std::time::Duration::from_micros(50);
     loop {
-        match ok(send() as i64) {
+        match send() {
             Err(errno::ENOBUFS) if host_unix_dgram(host) => {
                 let nonblocking = unsafe { libc::fcntl(host, libc::F_GETFL) } & libc::O_NONBLOCK != 0;
                 if dontwait || nonblocking {
@@ -632,24 +747,27 @@ pub(super) fn sendto<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, 
     if flags & MSG_DONTWAIT == 0 {
         block::ready(p, t, &p.fds.get(fd)?, libc::POLLOUT)?;
     }
-    let queued = peer(host).and_then(|to| creds::lock().sending(to, own_creds(p)));
-    send_waiting(host, flags & MSG_DONTWAIT != 0, || unsafe { libc::sendto(host, data.as_ptr().cast(), data.len(), msg_flags_to_host(flags), ap.cast(), al) }).inspect_err(|_| {
-        if let Some(q) = queued {
-            creds::lock().unsend(q);
-        }
-    })
+    send_as(p, host, flags & MSG_DONTWAIT != 0, || unsafe { libc::sendto(host, data.as_ptr().cast(), data.len(), msg_flags_to_host(flags), ap.cast(), al) })
 }
 
 pub(super) fn recvfrom<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M, fd: u64, buf: u64, len: u64, flags: u64, addr: u64, len_ptr: u64) -> Result<i64, i64> {
     let mut data = vec![0u8; len.min(MAX_IO) as usize];
     let mut abuf = [0u8; SOCKADDR_MAX];
     let mut alen = abuf.len() as u32;
+    let file = p.fds.get(fd)?;
     if flags & MSG_DONTWAIT == 0 {
-        block::ready(p, t, &p.fds.get(fd)?, libc::POLLIN)?;
+        block::ready(p, t, &file, libc::POLLIN)?;
     }
-    let n = ok(unsafe {
-        libc::recvfrom(p.fds.host(fd)?, data.as_mut_ptr().cast(), data.len(), msg_flags_to_host(flags), abuf.as_mut_ptr().cast(), &mut alen)
-    } as i64)?;
+    let host = p.fds.host(fd)?;
+    let mut recv = |extra: i32| {
+        alen = abuf.len() as u32;
+        unsafe { libc::recvfrom(host, data.as_mut_ptr().cast(), data.len(), msg_flags_to_host(flags) | extra, abuf.as_mut_ptr().cast(), &mut alen) }
+    };
+    // A message's credentials go with it, wanted or not.
+    let n = match passcred_end(host) {
+        Some(end) => recv_at(end, host, flags & MSG_PEEK != 0, blocking(host, flags), || block::ready(p, t, &file, libc::POLLIN), &mut recv)?.0,
+        None => ok(recv(0) as i64)?,
+    };
     mem.write(buf, &data[..n as usize])?;
     let from = if super::netlink::is_netlink(p, fd) { super::netlink::kernel_addr() } else { addr_to_guest(p, &abuf[..alen as usize]) };
     put_addr(mem, addr, len_ptr, &from)?;
@@ -675,7 +793,8 @@ fn guest_rights(p: &Process, control: &[u8]) -> Result<Rights, i64> {
         let len = u64::from_le_bytes(control[off..off + 8].try_into().unwrap()) as usize;
         let level = i32::from_le_bytes(control[off + 8..off + 12].try_into().unwrap());
         let kind = i32::from_le_bytes(control[off + 12..off + 16].try_into().unwrap());
-        if len < CMSG_HDR as usize || off + len > control.len() {
+        // Past the end (not `off + len`, which a huge length wraps).
+        if len < CMSG_HDR as usize || len > control.len() - off {
             return Err(errno::EINVAL);
         }
         // Credentials sent explicitly: the receiver gets the sender's
@@ -963,13 +1082,7 @@ pub(super) fn sendmsg<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M,
     if flags & MSG_DONTWAIT == 0 {
         block::ready(p, t, &p.fds.get(fd)?, libc::POLLOUT)?;
     }
-    let queued = peer(host).and_then(|to| creds::lock().sending(to, own_creds(p)));
-    let n = send_waiting(host, flags & MSG_DONTWAIT != 0, || unsafe { libc::sendmsg(host, &hdr, msg_flags_to_host(flags)) });
-    let n = n.inspect_err(|_| {
-        if let Some(q) = queued {
-            creds::lock().unsend(q);
-        }
-    })?;
+    let n = send_as(p, host, flags & MSG_DONTWAIT != 0, || unsafe { libc::sendmsg(host, &hdr, msg_flags_to_host(flags)) })?;
     if let Some(r) = receipt {
         r.sent();
     }
@@ -1036,18 +1149,23 @@ pub(super) fn recvmsg<M: GuestMemory + ?Sized>(p: &Process, t: &Thread, mem: &M,
     }
     hdr.msg_control = control.as_mut_ptr().cast();
     hdr.msg_controllen = host_space;
+    let file = p.fds.get(fd)?;
     if flags & MSG_DONTWAIT == 0 {
-        block::ready(p, t, &p.fds.get(fd)?, libc::POLLIN)?;
+        block::ready(p, t, &file, libc::POLLIN)?;
     }
     let host = p.fds.host(fd)?;
-    let n = ok(unsafe { libc::recvmsg(host, &mut hdr, msg_flags_to_host(flags)) } as i64)?;
+    let mut recv = |extra: i32| {
+        hdr.msg_namelen = if m.name != 0 { name.len() as u32 } else { 0 };
+        hdr.msg_controllen = host_space;
+        unsafe { libc::recvmsg(host, &mut hdr, msg_flags_to_host(flags) | extra) }
+    };
     // Who sent it, if the socket asked (a peek leaves it for the next).
-    let cred = match inode(host) {
-        Some(end) if flags & MSG_PEEK == 0 => {
-            let mut c = creds::lock();
-            if c.passcred(end) { Some(c.received(end)) } else { None }
+    let (n, cred) = match passcred_end(host) {
+        Some(end) => {
+            let (n, cred) = recv_at(end, host, flags & MSG_PEEK != 0, blocking(host, flags), || block::ready(p, t, &file, libc::POLLIN), &mut recv)?;
+            (n, Some(cred))
         }
-        _ => None,
+        None => (ok(recv(0) as i64)?, None),
     };
 
     // Received fds become guest fds, as many as fit.
@@ -1224,4 +1342,34 @@ pub(super) fn getsockopt<M: GuestMemory + ?Sized>(p: &Process, mem: &M, fd: u64,
     mem.write(val, &value[..n])?;
     mem.write(len_ptr, &(n as u32).to_le_bytes())?;
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::creds;
+
+    /// A receiver that has taken all there is drops the credentials left
+    /// over, but not those of a stream's send still under way (queued, its
+    /// bytes not yet sent), which are its next message's.
+    #[test]
+    fn a_drain_keeps_sends_under_way() {
+        // Not a socket's identity (those are kernel addresses).
+        let end = u64::MAX - 0x5a;
+        let mut c = creds::lock();
+        c.set_passcred(end, true);
+        let first = c.sending(end, [1, 0, 0]).unwrap();
+        c.sent(first);
+        let under_way = c.sending(end, [2, 0, 0]).unwrap();
+        assert_eq!(c.received(end, false, true), Some([1, 0, 0]));
+        c.sent(under_way);
+        assert_eq!(c.received(end, false, true), Some([2, 0, 0]));
+        // Two sent, one taken with nothing left: the other was for nothing.
+        for n in [3, 4] {
+            let q = c.sending(end, [n, 0, 0]).unwrap();
+            c.sent(q);
+        }
+        assert_eq!(c.received(end, false, true), Some([3, 0, 0]));
+        assert_eq!(c.received(end, false, true), None);
+        c.set_passcred(end, false);
+    }
 }

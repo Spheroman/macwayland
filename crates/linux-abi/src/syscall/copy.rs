@@ -4,7 +4,10 @@
 
 use std::{
     ffi::CString,
-    os::{fd::AsRawFd, unix::ffi::OsStrExt},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::ffi::OsStrExt,
+    },
     sync::{atomic::Ordering, Arc},
 };
 
@@ -139,9 +142,13 @@ fn copy(hin: i32, pos_in: u64, hout: i32, pos_out: u64, len: u64) -> Result<u64,
 
 /// Make `dst` (empty, described by `st`) a clone of the whole of `hin`:
 /// clone the source next to it, swap the two names, and point `dst`'s host
-/// fd at the clone. False (and nothing changed) if it can't: another
-/// filesystem, or anything but this guest fd sharing `dst`'s open file,
-/// which would still see the empty file.
+/// fd at the clone, at its file position. False (and nothing changed) if it
+/// can't: another filesystem, anything but this guest fd sharing `dst`'s
+/// open file, which would still see the empty file, or a lock on the file
+/// (`flock` or a record lock: it would stay with the empty one). Another
+/// open file for it that holds no lock (opened again by its path) isn't
+/// seen, and keeps the empty file: the copy is made into files just
+/// created (Proton's DLLs), which nothing else has open.
 fn clone_into(hin: i32, dst: &Arc<OpenFile>, st: &libc::stat, fl_out: i32) -> bool {
     const CLONE_NOFOLLOW: u32 = 1;
     const CLONE_NOOWNERCOPY: u32 = 2;
@@ -154,6 +161,20 @@ fn clone_into(hin: i32, dst: &Arc<OpenFile>, st: &libc::stat, fl_out: i32) -> bo
     let Some(path) = super::path::host_fd_path(hout).and_then(|p| CString::new(p).ok()) else { return false };
     let same_file = |path: &CString| crate::fs::host_lstat(path).is_ok_and(|l| l.st_dev == st.st_dev && l.st_ino == st.st_ino);
     if !same_file(&path) {
+        return false;
+    }
+    // Locked (by anyone, `dst` too) if it can't be locked now. Held until
+    // the swap is made: no one locks it meanwhile.
+    let probe = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_EXLOCK | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if probe < 0 {
+        return false;
+    }
+    let probe = unsafe { std::os::fd::OwnedFd::from_raw_fd(probe) };
+    if !shm::fstat(probe.as_raw_fd()).is_ok_and(|p| p.st_dev == st.st_dev && p.st_ino == st.st_ino) {
+        return false;
+    }
+    let pos = unsafe { libc::lseek(hout, 0, libc::SEEK_CUR) };
+    if pos < 0 {
         return false;
     }
     let dir = std::path::Path::new(std::ffi::OsStr::from_bytes(path.as_bytes())).parent().unwrap_or(std::path::Path::new("/"));
@@ -171,7 +192,8 @@ fn clone_into(hin: i32, dst: &Arc<OpenFile>, st: &libc::stat, fl_out: i32) -> bo
         unsafe { libc::unlink(tmp.as_ptr()) };
         false
     };
-    if clone < 0 {
+    // `dst`'s file position, which a copy at a given offset leaves as it was.
+    if clone < 0 || unsafe { libc::lseek(clone, pos, libc::SEEK_SET) } != pos {
         return give_up(clone);
     }
     // The destination's mode and flags, its access time, and written now

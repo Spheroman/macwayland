@@ -14,12 +14,12 @@
 
 use std::{
     collections::HashMap,
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    os::fd::{AsRawFd, OwnedFd},
     sync::{Arc, LazyLock, Mutex, MutexGuard},
 };
 
 use super::Process;
-use crate::{abi::mm, errno, fs::FdEntry, shm, GuestMemory};
+use crate::{abi::mm, errno, shm, GuestMemory};
 
 const IPC_PRIVATE: i32 = 0;
 const IPC_CREAT: u64 = 0o1000;
@@ -181,15 +181,12 @@ pub(super) fn shmat<M: GuestMemory + ?Sized>(p: &Process, mem: &M, id: u64, addr
         (_, true) => mm::MAP_FIXED,
         (_, false) => mm::MAP_FIXED_NOREPLACE,
     };
-    // Mapped as a file is: through an fd for the object, for the moment.
-    let dup = unsafe { libc::fcntl(seg.object.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-    if dup < 0 {
-        return Err(errno::from_io(&std::io::Error::last_os_error()));
-    }
-    let fd = p.fds.insert(FdEntry::new(unsafe { OwnedFd::from_raw_fd(dup) }).cloexec(true)) as u64;
-    let mapped = super::mem::mmap(p, mem, [addr, seg.size, prot, mm::MAP_SHARED | fixed, fd, 0]);
-    let _ = p.fds.remove(fd);
+    // Mapped as a shared mapping of a file is, straight from the object
+    // (no guest fd for it, which another thread could see or close).
+    let mapped = super::neg(mem.mmap_shared(addr, seg.size, prot, mm::MAP_SHARED | fixed, Some(seg.object.as_raw_fd()), 0));
     let at = mapped.map_err(|e| if e == errno::EEXIST { errno::EINVAL } else { e })? as u64;
+    // Whatever was mapped there had its name (`/proc/self/maps`).
+    p.file_maps().forget(at, at + seg.size.next_multiple_of(4096));
     {
         let mut s = lock(&seg);
         s.nattch += 1;

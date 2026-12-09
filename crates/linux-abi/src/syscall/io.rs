@@ -51,6 +51,17 @@ fn read_host(p: &Process, t: &Thread, fd: u64, data: &mut [u8], off: Option<u64>
         }
     }
     let ptr = data.as_mut_ptr().cast();
+    // A socket that asked for its messages' credentials: a read takes one
+    // with each message, as recvmsg does. (Not a regular file: asking
+    // costs a host call.)
+    if off.is_none()
+        && entry.can_block()
+        && let Some(end) = super::net::passcred_end(host)
+    {
+        let (len, blocking) = (data.len(), unsafe { libc::fcntl(host, libc::F_GETFL) } & libc::O_NONBLOCK == 0);
+        let wait = || super::block::ready(p, t, &entry, libc::POLLIN);
+        return super::net::recv_at(end, host, false, blocking, wait, |extra| unsafe { libc::recv(host, ptr, len, extra) }).map(|(n, _)| n);
+    }
     ok(match off {
         Some(off) => unsafe { libc::pread(host, ptr, data.len(), off as i64) },
         None => unsafe { libc::read(host, ptr, data.len()) },
@@ -102,8 +113,10 @@ fn write_host(p: &Process, t: &Thread, fd: u64, data: &[u8], off: Option<u64>) -
     let ptr = data.as_ptr().cast();
     match off {
         Some(off) => ok(unsafe { libc::pwrite(host, ptr, data.len(), off as i64) } as i64),
-        // A seqpacket socket's sends wait for room, as on Linux.
-        None => super::net::send_waiting(host, false, || unsafe { libc::write(host, ptr, data.len()) }),
+        // A seqpacket socket's sends wait for room, as on Linux; one whose
+        // peer asked for credentials gets them with each.
+        None if entry.can_block() => super::net::send_as(p, host, false, || unsafe { libc::write(host, ptr, data.len()) }),
+        None => ok(unsafe { libc::write(host, ptr, data.len()) } as i64),
     }
 }
 
@@ -674,8 +687,8 @@ fn host_poll_events(host: i32, events: i16) -> i16 {
 }
 
 /// What Linux reports for a guest's `events` from what the host's poll
-/// said: POLLRDHUP with a hang-up when asked for, a read only when asked
-/// for (it may have been added to see the hang-up).
+/// said: POLLRDHUP with a hang-up when asked for, POLLIN only when asked
+/// for (it may have been added to see the hang-up), POLLRDNORM likewise.
 fn poll_revents(events: i16, host: i16) -> i16 {
     let mut r = host;
     if host & libc::POLLHUP != 0 {
@@ -685,10 +698,7 @@ fn poll_revents(events: i16, host: i16) -> i16 {
             r |= POLLRDHUP;
         }
     }
-    if events & libc::POLLIN == 0 {
-        r &= !(libc::POLLIN | libc::POLLRDNORM);
-    }
-    r
+    r & !((libc::POLLIN | libc::POLLRDNORM) & !events)
 }
 
 /// When a `ppoll` or `pselect6` with this timeout (a guest `timespec`, 0
@@ -740,14 +750,28 @@ pub(super) fn ppoll<M: GuestMemory + ?Sized>(p: &Process, t: &mut Thread, mem: &
     }
     // Timed out or not, the count is what the revents below say (none,
     // at the timeout).
-    let _ = super::block::poll(p, t, &mut host, deadline)?;
+    let mut pause = std::time::Duration::from_micros(50);
+    loop {
+        let waited = super::block::poll(p, t, &mut host, deadline)?;
+        for (i, pf) in polls.iter_mut().enumerate() {
+            pf.revents = if invalid[i] { libc::POLLNVAL } else { poll_revents(pf.events, host[i].revents) };
+        }
+        if waited.is_err() || polls.iter().any(|pf| pf.revents != 0) {
+            break;
+        }
+        // Woken by bytes to read where only a hang-up was asked for (the
+        // read added above): not ready, and Linux sleeps on. Darwin can't
+        // wait for the hang-up alone, so look again in a little while.
+        let left = deadline.map(|d| d.saturating_duration_since(std::time::Instant::now()));
+        if left.is_some_and(|l| l.is_zero()) {
+            break;
+        }
+        std::thread::sleep(left.map_or(pause, |l| l.min(pause)));
+        pause = (pause * 2).min(std::time::Duration::from_millis(5));
+        host.iter_mut().for_each(|h| h.revents = 0);
+    }
     let mut n = 0;
-    for (i, pf) in polls.iter_mut().enumerate() {
-        pf.revents = if invalid[i] {
-            libc::POLLNVAL
-        } else {
-            poll_revents(pf.events, host[i].revents)
-        };
+    for (i, pf) in polls.iter().enumerate() {
         n += (pf.revents != 0) as i64;
         mem.write_pod(fds + i as u64 * 8, pf)?;
     }
