@@ -47,6 +47,9 @@ pub struct Fork {
     pub parent_tid: Option<u64>,
     /// CLONE_CHILD_SETTID: likewise, in the child.
     pub child_tid: Option<u64>,
+    /// CLONE_PIDFD: where in the parent to store a pidfd for the child
+    /// ([`pidfd_for_child`], once the child is in the process table).
+    pub pidfd: Option<u64>,
     /// The signal the parent gets when the child ends (`flags & CSIGNAL`,
     /// SIGCHLD as a rule; 0 for none).
     pub exit_signal: u64,
@@ -383,8 +386,10 @@ pub(super) fn clone(p: &Process, flags: u64, stack: u64, ptid: u64, tls: u64, ct
         }));
     }
     let namespaces = if flags & super::ns::CLONE_NAMESPACES != 0 { super::ns::check_clone(p, flags)? } else { 0 };
-    if flags & CLONE_PIDFD != 0 {
-        p.unimplemented("pidfds".into());
+    // CLONE_PIDFD: the pidfd goes where the parent's tid would (clone's
+    // parent_tid argument), so not both (Linux's rule).
+    let pidfd = flags & CLONE_PIDFD != 0;
+    if pidfd && flags & CLONE_PARENT_SETTID != 0 {
         return Err(errno::EINVAL);
     }
     let vfork = flags & CLONE_VFORK != 0;
@@ -407,9 +412,18 @@ pub(super) fn clone(p: &Process, flags: u64, stack: u64, ptid: u64, tls: u64, ct
         vm: vm || vfork,
         parent_tid: (flags & CLONE_PARENT_SETTID != 0 && ptid != 0).then_some(ptid),
         child_tid: (flags & CLONE_CHILD_SETTID != 0 && ctid != 0).then_some(ctid),
+        pidfd: pidfd.then_some(ptid),
         exit_signal: flags & 0xff,
         namespaces,
     }))
+}
+
+/// A pidfd (close-on-exec) in `p`'s fd table for its new child `pid`:
+/// clone's CLONE_PIDFD (glibc's `posix_spawn` and Qt's QProcess ask for
+/// one).
+pub fn pidfd_for_child(p: &Process, pid: i64) -> Result<i64, i64> {
+    let host = p.kernel.pidfd(p, pid)?;
+    Ok(p.fds.insert(super::pidfd::entry(pid, host, false)))
 }
 
 /// Linux's limits on `execve` arguments.

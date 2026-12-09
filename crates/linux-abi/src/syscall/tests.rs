@@ -1624,6 +1624,26 @@ fn termios_round_trips_through_a_host_pty() {
     assert_eq!(t.get(b2, 36), t.get(b, 36), "reads back as written");
 }
 
+/// FIONREAD on a pty master: what the slave wrote (Darwin's own says 0).
+#[test]
+fn fionread_on_a_pty_master_counts_the_slaves_output() {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let mut t = T::new();
+    let (mut master, mut slave) = (0, 0);
+    let r = unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
+    assert_eq!(r, 0);
+    let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+    let fd = t.p.fds.insert(FdEntry::new(unsafe { OwnedFd::from_raw_fd(master) })) as u64;
+    const FIONREAD: u64 = 0x541b;
+    let b = t.buf(4);
+    t.ok(nr::IOCTL, &[fd, FIONREAD, b]);
+    assert_eq!(t.u32_at(b), 0, "nothing written yet");
+    use std::os::fd::AsRawFd;
+    assert_eq!(unsafe { libc::write(slave.as_raw_fd(), b"$ ".as_ptr().cast(), 2) }, 2);
+    t.ok(nr::IOCTL, &[fd, FIONREAD, b]);
+    assert_eq!(t.u32_at(b), 2, "the prompt, to read");
+}
+
 fn ptr_array(t: &mut T, strs: &[&str]) -> u64 {
     let ptrs: Vec<u64> = strs.iter().map(|s| t.s(s)).collect();
     let bytes: Vec<u8> = ptrs.iter().chain([&0]).flat_map(|p| p.to_le_bytes()).collect();

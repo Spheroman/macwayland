@@ -31,6 +31,7 @@ use smithay::{
         pointer::{AxisFrame, ButtonEvent, CursorImageStatus, CursorImageSurfaceData, Focus, MotionEvent, PointerHandle, RelativeMotionEvent},
     },
     reexports::{
+        wayland_protocols::wp::presentation_time::server::wp_presentation_feedback,
         wayland_protocols::xdg::{decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode, shell::server::xdg_toplevel},
         calloop::{
             self, EventLoop, Interest, Mode as CalloopMode, PostAction, channel,
@@ -56,6 +57,9 @@ use smithay::{
         pointer_constraints::{PointerConstraint, PointerConstraintsHandler, PointerConstraintsState, with_pointer_constraint},
         relative_pointer::RelativePointerManagerState,
         viewporter::{ViewportCachedState, ViewporterState, ensure_viewport_valid},
+        presentation::{PresentationFeedbackCachedState, PresentationState, Refresh},
+        single_pixel_buffer::{SinglePixelBufferState, get_single_pixel_buffer},
+        fractional_scale::{FractionalScaleHandler, FractionalScaleManagerState, with_fractional_scale},
         seat::CURSOR_IMAGE_ROLE,
         tablet_manager::TabletSeatHandler,
         output::{OutputHandler, OutputManagerState},
@@ -245,6 +249,8 @@ pub trait Host: Send {
     fn copied(&mut self, _text: &str) {}
     /// What the pointer should look like now.
     fn cursor(&mut self, _cursor: Cursor) {}
+    /// A refresh went by (whether or not anything was drawn).
+    fn tick(&mut self) {}
     /// A client locked the pointer (`zwp_pointer_constraints_v1`: a game
     /// looking around) or let it go: while locked the pointer stays where
     /// it is and only the mouse's motion goes on, so a host holds its own
@@ -360,6 +366,10 @@ struct App {
     /// and the one the host was last told about.
     cursor: Option<Cursor>,
     cursor_shown: Option<Cursor>,
+    /// A cursor drawn on the GPU with no fence told: read again at the
+    /// next refreshes, as the GPU may not have drawn it yet, and held till
+    /// another replaces it.
+    cursor_rereads: Option<CursorReread>,
     /// The one screen, in logical units: windows are configured to fill it.
     screen: Size<i32, smithay::utils::Logical>,
     /// The screen in pixels.
@@ -384,6 +394,13 @@ struct App {
     /// When frame callbacks were last sent.
     last_callbacks: Instant,
     start: Instant,
+    /// The display's refresh period, for presentation feedback.
+    refresh_period: Duration,
+    /// Refreshes so far (presentation feedback's sequence).
+    refreshes: u64,
+    _presentation_state: PresentationState,
+    _single_pixel_state: SinglePixelBufferState,
+    _fractional_scale_state: FractionalScaleManagerState,
     /// A key press was traced (MACWL_KEY_TRACE): trace the flush after it.
     key_traced: bool,
     /// Dma-bufs' pending fences, as macwl-run tells them (`fences`).
@@ -460,21 +477,78 @@ impl App {
         if role == Some(CURSOR_IMAGE_ROLE)
             && let Some(BufferAssignment::NewBuffer(buffer)) = &assignment
         {
+            // A viewport gives the cursor's size in points (a nested
+            // compositor's: its cursor drawn in pixels): the scale is the
+            // buffer's pixels per point.
+            let viewport = with_states(surface, |states| states.cached_state.get::<ViewportCachedState>().current().size());
+            let scale = match viewport {
+                Some(d) if d.w > 0 => {
+                    let width = with_buffer_contents(buffer, |_, _, data| data.width)
+                        .ok()
+                        .or_else(|| get_dmabuf(buffer).ok().map(|d| d.width() as i32))
+                        .unwrap_or(d.w);
+                    (width / d.w).max(1)
+                }
+                _ => scale,
+            };
+            if let Some(old) = self.cursor_rereads.take() {
+                old.buffer.release();
+            }
+            let mut reread = None;
             let image = with_buffer_contents(buffer, |ptr, len, data| {
                 let pool = unsafe { std::slice::from_raw_parts(ptr, len) };
                 cursor_pixels(pool, &data, scale)
+            })
+            .ok()
+            .or_else(|| {
+                // A cursor drawn on the GPU (a nested compositor's): read
+                // where it is once it's drawn. KWin's comes with no fence
+                // (it counts on Linux's implicit sync): read now, and
+                // again at the next refreshes, keeping the buffer till then.
+                let dmabuf = get_dmabuf(buffer).ok()?;
+                let data = dmabuf_data(dmabuf);
+                match {
+                    use std::os::fd::AsRawFd;
+                    let fd = dmabuf.handles().next().map(|fd| fd.as_raw_fd());
+                    self.fences.as_ref().zip(fd).and_then(|(f, fd)| f.ready_for(fd))
+                } {
+                    Some(ready) => ready.wait(),
+                    None => reread = Some((dmabuf.clone(), data)),
+                }
+                let mut image = None;
+                with_dmabuf_contents(dmabuf, |pool| image = Some(cursor_pixels(pool, &data, scale)));
+                image
             });
-            buffer.release();
+            match (reread, &image) {
+                (Some((dmabuf, data)), Some(image)) => {
+                    self.cursor_rereads = Some(CursorReread {
+                        surface: surface.clone(),
+                        buffer: buffer.clone(),
+                        dmabuf,
+                        data,
+                        scale,
+                        left: CURSOR_REREADS,
+                        pixels: image.pixels.clone(),
+                    })
+                }
+                _ => buffer.release(),
+            }
             match image {
-                Ok(image) => {
+                Some(image) => {
                     set_cursor_image(surface, Some(image));
                     if self.cursor_surface.as_ref() == Some(surface) {
                         self.send_cursor_image(surface);
                     }
                 }
-                Err(e) => warn!("cursor not an shm buffer: {e:?}"),
+                None => warn!("a cursor buffer that couldn't be read"),
             }
             return;
+        }
+        if role == Some(CURSOR_IMAGE_ROLE)
+            && matches!(assignment, Some(BufferAssignment::Removed))
+            && self.cursor_rereads.as_ref().is_some_and(|r| &r.surface == surface)
+        {
+            self.cursor_rereads.take().unwrap().buffer.release();
         }
         let shown = matches!(role, Some(XDG_TOPLEVEL_ROLE | XDG_POPUP_ROLE | SUBSURFACE_ROLE));
         match assignment {
@@ -486,6 +560,19 @@ impl App {
                     // releases it later); otherwise it gets a copy now.
                     let release = BufferRelease { buffer: Some(buffer.clone()), to: self.releases.clone() };
                     let dmabuf = get_dmabuf(&buffer).ok().cloned();
+                    // A single-pixel buffer (a nested compositor's
+                    // background, stretched by its viewport) goes as a
+                    // 1x1 image.
+                    if let Ok(pixel) = get_single_pixel_buffer(&buffer) {
+                        let [r, g, b, a] = pixel.rgba8888();
+                        let format = if pixel.has_alpha() { ShmFormat::Argb8888 } else { ShmFormat::Xrgb8888 };
+                        let data = BufferData { offset: 0, width: 1, height: 1, stride: 4, format };
+                        host.frame(id, &[b, g, r, a], &data, &[Rect { x: 0, y: 0, w: 1, h: 1 }]);
+                        set_mapped(surface, Some(Mapped::of(surface, (1, 1), scale, output_scale)));
+                        buffer.release();
+                        self.raise_new_window(surface, role, was_mapped);
+                        return;
+                    }
                     let declined = match (shm_buffer_pool(&buffer), dmabuf) {
                         (Ok((pool, data)), _) => {
                             let rects = buffer_damage(&damage, scale, data.width, data.height);
@@ -530,15 +617,7 @@ impl App {
                         }
                         release.now();
                     }
-                    // A window appearing goes on top, with the keyboard.
-                    if role == Some(XDG_TOPLEVEL_ROLE)
-                        && !was_mapped
-                        && let Some(i) = self.windows.iter().position(|w| w.wl_surface() == surface)
-                    {
-                        let window = self.windows.remove(i);
-                        self.windows.push(window);
-                        self.focus_top();
-                    }
+                    self.raise_new_window(surface, role, was_mapped);
                 } else {
                     buffer.release();
                 }
@@ -559,6 +638,20 @@ impl App {
     }
 }
 
+impl App {
+    /// A window appearing goes on top, with the keyboard.
+    fn raise_new_window(&mut self, surface: &WlSurface, role: Option<&str>, was_mapped: bool) {
+        if role == Some(XDG_TOPLEVEL_ROLE)
+            && !was_mapped
+            && let Some(i) = self.windows.iter().position(|w| w.wl_surface() == surface)
+        {
+            let window = self.windows.remove(i);
+            self.windows.push(window);
+            self.focus_top();
+        }
+    }
+}
+
 /// A surface's id for the host, made on first use.
 fn surface_id(surface: &WlSurface) -> u32 {
     static NEXT: AtomicU32 = AtomicU32::new(1);
@@ -567,6 +660,28 @@ fn surface_id(surface: &WlSurface) -> u32 {
         states.data_map.insert_if_missing_threadsafe(|| Id(NEXT.fetch_add(1, Ordering::Relaxed)));
         states.data_map.get::<Id>().unwrap().0
     })
+}
+
+/// How many refreshes a GPU-drawn cursor with no fence is read again at
+/// (about 100 ms at 120 Hz): its drawing is done by then.
+const CURSOR_REREADS: u32 = 12;
+
+/// A cursor drawn on the GPU, with no fence to say when: its buffer, read
+/// again for a while, and kept till the next replaces it, as a Linux
+/// compositor (which reads it where it is) keeps the buffer it shows. KWin
+/// commits its cursor only when the buffer changes: given back at once,
+/// the one shown was drawn again, the next cursor (an arrow after the busy
+/// one), and never committed.
+struct CursorReread {
+    surface: WlSurface,
+    buffer: wl_buffer::WlBuffer,
+    dmabuf: smithay::backend::allocator::dmabuf::Dmabuf,
+    data: BufferData,
+    scale: i32,
+    /// Refreshes left to read it at.
+    left: u32,
+    /// What was read last.
+    pixels: Vec<u8>,
 }
 
 /// A cursor surface's latest image.
@@ -912,14 +1027,37 @@ impl App {
     /// frame.
     fn frame_callbacks(&mut self) {
         let now = self.start.elapsed().as_millis() as u32;
+        // What was committed by now is taken as shown at this refresh: a
+        // nested compositor (KWin) paces its frames by these.
+        self.refreshes += 1;
+        let presented = Presented { output: &self.output, time: uptime(), refresh: self.refresh_period, seq: self.refreshes };
         for toplevel in self.xdg_shell_state.toplevel_surfaces() {
-            send_frame_callbacks(toplevel.wl_surface(), now);
+            send_frame_callbacks(toplevel.wl_surface(), now, &presented);
             for (popup, _) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
-                send_frame_callbacks(popup.wl_surface(), now);
+                send_frame_callbacks(popup.wl_surface(), now, &presented);
             }
         }
         self.popups.cleanup();
         self.last_callbacks = Instant::now();
+        self.reread_cursor();
+        self.host.tick();
+    }
+
+    /// Read a GPU-drawn cursor again ([`CursorReread`]), and show it if it
+    /// changed.
+    fn reread_cursor(&mut self) {
+        let Some(r) = self.cursor_rereads.as_mut().filter(|r| r.left > 0) else { return };
+        let mut image = None;
+        with_dmabuf_contents(&r.dmabuf, |pool| image = Some(cursor_pixels(pool, &r.data, r.scale)));
+        r.left -= 1;
+        let surface = r.surface.clone();
+        if let Some(image) = image.filter(|i| i.pixels != r.pixels) {
+            r.pixels = image.pixels.clone();
+            set_cursor_image(&surface, Some(image));
+            if self.cursor_surface.as_ref() == Some(&surface) {
+                self.send_cursor_image(&surface);
+            }
+        }
     }
 
     /// The windows shown, bottom to top: the top one that fills the screen
@@ -1292,7 +1430,23 @@ fn buffer_damage(damage: &[Damage], scale: i32, width: i32, height: i32) -> Vec<
     if damage.is_empty() { vec![Rect { x: 0, y: 0, w: width, h: height }] } else { rects }
 }
 
-fn send_frame_callbacks(surface: &wl_surface::WlSurface, time: u32) {
+/// A refresh, for presentation feedback.
+struct Presented<'a> {
+    output: &'a Output,
+    /// The host's CLOCK_UPTIME_RAW: the guests' CLOCK_MONOTONIC.
+    time: Duration,
+    refresh: Duration,
+    seq: u64,
+}
+
+/// The host's CLOCK_UPTIME_RAW.
+fn uptime() -> Duration {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut ts) };
+    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+}
+
+fn send_frame_callbacks(surface: &wl_surface::WlSurface, time: u32, presented: &Presented) {
     with_surface_tree_downward(
         surface,
         (),
@@ -1306,6 +1460,16 @@ fn send_frame_callbacks(surface: &wl_surface::WlSurface, time: u32) {
                 .drain(..)
             {
                 callback.done(time);
+            }
+            let feedback = std::mem::take(&mut states.cached_state.get::<PresentationFeedbackCachedState>().current().callbacks);
+            for callback in feedback {
+                callback.presented(
+                    presented.output,
+                    presented.time,
+                    Refresh::fixed(presented.refresh),
+                    presented.seq,
+                    wp_presentation_feedback::Kind::Vsync,
+                );
             }
         },
         |_, _, &()| true,
@@ -1324,6 +1488,18 @@ delegate_cursor_shape!(App);
 smithay::delegate_relative_pointer!(App);
 smithay::delegate_pointer_constraints!(App);
 smithay::delegate_viewporter!(App);
+smithay::delegate_presentation!(App);
+smithay::delegate_single_pixel_buffer!(App);
+smithay::delegate_fractional_scale!(App);
+
+/// The screen's scale, as a surface's preferred one: what a nested
+/// compositor (KWin) renders its output at; its own `--scale` is ignored.
+impl FractionalScaleHandler for App {
+    fn new_fractional_scale(&mut self, surface: WlSurface) {
+        let scale = (self.screen_px.0 / self.screen.w.max(1)).max(1);
+        with_states(&surface, |states| with_fractional_scale(states, |fs| fs.set_preferred_scale(scale as f64)));
+    }
+}
 
 /// A client may lock or confine the pointer to its surface while the
 /// pointer is over it, in the constraint's region ([`App::constrain`]
@@ -1576,6 +1752,7 @@ pub fn run_with(host: Box<dyn Host>, options: Options) -> Result<(), Box<dyn std
         cursor_surface: None,
         cursor: None,
         cursor_shown: None,
+        cursor_rereads: None,
         screen: (w / scale, h / scale).into(),
         screen_px: (w, h),
         output: output.clone(),
@@ -1587,6 +1764,13 @@ pub fn run_with(host: Box<dyn Host>, options: Options) -> Result<(), Box<dyn std
         releases,
         last_callbacks: Instant::now(),
         start: Instant::now(),
+        refresh_period: Duration::from_nanos(1_000_000_000_000 / refresh as u64),
+        refreshes: 0,
+        // Timestamps on the guests' CLOCK_MONOTONIC (Linux's id, 1), which
+        // is the host's CLOCK_UPTIME_RAW (crates/runtime/src/vdso.rs).
+        _presentation_state: PresentationState::new::<App>(&dh, 1),
+        _single_pixel_state: SinglePixelBufferState::new::<App>(&dh),
+        _fractional_scale_state: FractionalScaleManagerState::new::<App>(&dh),
         key_traced: false,
         fences: std::env::var_os("XDG_RUNTIME_DIR").and_then(|dir| match fences::Fences::listen(dir.as_ref(), "wayland-mac") {
             Ok(f) => Some(f),

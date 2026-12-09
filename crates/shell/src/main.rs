@@ -544,14 +544,17 @@ fn image_cursor(pixels: &[u8], width: i32, height: i32, scale: i32, hotspot: (i3
             true,
             false,
             NSDeviceRGBColorSpace,
-            // B, G, R, A in memory, premultiplied: as wl_shm's ARGB8888.
-            NSBitmapFormat::AlphaFirst | NSBitmapFormat::ThirtyTwoBitLittleEndian,
+            // R, G, B, A in memory, premultiplied: AppKit's own layout.
+            // (Its 32-bit little-endian BGRA one, wl_shm's ARGB8888, it
+            // read as A, R, G, B: a black arrow came out clear.)
+            NSBitmapFormat::empty(),
             w * 4,
             32,
         )
     };
     let Some(rep) = rep.filter(|_| pixels.len() == (w * h * 4) as usize) else { return NSCursor::arrowCursor() };
-    unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr(), rep.bitmapData(), pixels.len()) };
+    let rgba: Vec<u8> = pixels.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
+    unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr(), rep.bitmapData(), rgba.len()) };
     let scale = scale.max(1) as f64;
     let size = objc2_foundation::NSSize { width: width as f64 / scale, height: height as f64 / scale };
     let image = NSImage::initWithSize(NSImage::alloc(), size);
