@@ -1061,6 +1061,14 @@ KosmicKrisp lacks. virglrenderer now offers it with one modifier,
   modifier list without the linear one, or another explicit one, is
   refused); `vkGetImageDrmFormatModifierPropertiesEXT` says linear; a
   memory plane's subresource layout is the color aspect's;
+- an explicit layout (an imported dma-buf's) stays in the chain with the
+  linear image, and KosmicKrisp lays its rows out as far apart as it says
+  (`gpu/kosmickrisp-macwl/0005`), if Metal can have that; otherwise
+  KosmicKrisp's own, shortest pitch. Without it, a window whose client
+  aligned its rows to 256 bytes, farther apart than KosmicKrisp's own
+  (vkcube 480 or 479 pixels wide; Steam's updater), was read through
+  Xwayland with KosmicKrisp's shorter pitch, the picture sheared; at 448 or
+  1920 pixels wide the two pitches agree;
 - the extension is taken out of the device the driver makes.
 
 `VKR_NO_DRM_MODIFIER=1` in the render server's environment turns it off.

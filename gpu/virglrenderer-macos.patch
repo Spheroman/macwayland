@@ -1561,17 +1561,20 @@ index 00000000..daf023cf
 +
 +#endif /* VKR_DIRECT_H */
 diff --git a/src/venus/vkr_image.c b/src/venus/vkr_image.c
-index e1dee8e0..e61e9049 100644
+index e1dee8e0..0dfce167 100644
 --- a/src/venus/vkr_image.c
 +++ b/src/venus/vkr_image.c
-@@ -8,6 +8,39 @@
+@@ -8,6 +8,42 @@
  #include "vkr_image_gen.h"
  #include "vkr_physical_device.h"
  
 +/* The emulated DRM format modifier (emulate_drm_format_modifier, one:
 + * DRM_FORMAT_MOD_LINEAR): an image made with it is a linear image. Takes the
-+ * modifier structs out of `info`'s chain; false if what it asks for isn't
-+ * the linear modifier. */
++ * modifier list out of `info`'s chain; false if what it asks for isn't the
++ * linear modifier. An explicit layout (an imported dma-buf's) stays in it:
++ * KosmicKrisp lays a linear image's rows out as far apart as it says
++ * (gpu/kosmickrisp-macwl/0005), where its own pitch can be shorter (a
++ * window not a multiple of 64 pixels wide came out sheared). */
 +static bool
 +vkr_linear_for_modifier(struct vkr_device *dev, VkImageCreateInfo *info)
 +{
@@ -1580,8 +1583,8 @@ index e1dee8e0..e61e9049 100644
 +      return true;
 +   VkImageDrmFormatModifierListCreateInfoEXT *list =
 +      vkr_unlink_struct(info, VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
-+   VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit = vkr_unlink_struct(
-+      info, VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
++   const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit = vkr_find_struct(
++      info->pNext, VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
 +   bool linear = false;
 +   if (list) {
 +      for (uint32_t i = 0; i < list->drmFormatModifierCount; i++)
@@ -1604,7 +1607,7 @@ index e1dee8e0..e61e9049 100644
  static void
  vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
                             struct vn_command_vkCreateImage *args)
-@@ -31,7 +64,31 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+@@ -31,7 +67,31 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
      * situation because the app does not consider the memory external.
      */
  
@@ -1637,7 +1640,7 @@ index e1dee8e0..e61e9049 100644
  }
  
  static void
-@@ -129,6 +186,8 @@ vkr_dispatch_vkGetImageSubresourceLayout(
+@@ -129,6 +189,8 @@ vkr_dispatch_vkGetImageSubresourceLayout(
     struct vkr_device *dev = vkr_device_from_handle(args->device);
     struct vn_device_proc_table *vk = &dev->proc_table;
  
@@ -1646,7 +1649,7 @@ index e1dee8e0..e61e9049 100644
     vn_replace_vkGetImageSubresourceLayout_args_handle(args);
     vk->GetImageSubresourceLayout(args->device, args->image, args->pSubresource,
                                   args->pLayout);
-@@ -142,6 +201,8 @@ vkr_dispatch_vkGetImageSubresourceLayout2(
+@@ -142,6 +204,8 @@ vkr_dispatch_vkGetImageSubresourceLayout2(
     struct vkr_device *dev = vkr_device_from_handle(args->device);
     struct vn_device_proc_table *vk = &dev->proc_table;
  
@@ -1655,7 +1658,7 @@ index e1dee8e0..e61e9049 100644
     vn_replace_vkGetImageSubresourceLayout2_args_handle(args);
     vk->GetImageSubresourceLayout2(args->device, args->image, args->pSubresource,
                                    args->pLayout);
-@@ -155,6 +216,10 @@ vkr_dispatch_vkGetDeviceImageSubresourceLayout(
+@@ -155,6 +219,10 @@ vkr_dispatch_vkGetDeviceImageSubresourceLayout(
     struct vkr_device *dev = vkr_device_from_handle(args->device);
     struct vn_device_proc_table *vk = &dev->proc_table;
  
@@ -1666,7 +1669,7 @@ index e1dee8e0..e61e9049 100644
     vn_replace_vkGetDeviceImageSubresourceLayout_args_handle(args);
     vk->GetDeviceImageSubresourceLayout(args->device, args->pInfo, args->pLayout);
  }
-@@ -167,6 +232,12 @@ vkr_dispatch_vkGetImageDrmFormatModifierPropertiesEXT(
+@@ -167,6 +235,12 @@ vkr_dispatch_vkGetImageDrmFormatModifierPropertiesEXT(
     struct vkr_device *dev = vkr_device_from_handle(args->device);
     struct vn_device_proc_table *vk = &dev->proc_table;
  
