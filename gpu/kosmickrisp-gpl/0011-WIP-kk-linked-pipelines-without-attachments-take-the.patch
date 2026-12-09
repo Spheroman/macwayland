@@ -1,4 +1,4 @@
-From 9d0ca738a28bc48b4d45b076a697cfd0e7e17a29 Mon Sep 17 00:00:00 2001
+From d9f420e03f4b6f66efb1cc453d02ddaeec675938 Mon Sep 17 00:00:00 2001
 From: Jack Wen <noreply@example.invalid>
 Date: Sun, 29 Nov 2026 00:43:57 -0800
 Subject: [PATCH] WIP kk: linked pipelines without attachments take their
@@ -27,7 +27,7 @@ index 9ba8a71..3132e42 100644
           cmd->state.gfx.render_pass_descriptor, gfx->render.samples);
        gfx->need_to_start_render_pass = false;
 diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
-index cf1178f..42502b4 100644
+index 6356440..55b04ff 100644
 --- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
 +++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
 @@ -269,6 +269,9 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
@@ -41,10 +41,10 @@ index cf1178f..42502b4 100644
     const uint32_t layer_count = render->view_mask
                                     ? util_last_bit(render->view_mask)
 diff --git a/src/kosmickrisp/vulkan/kk_gpl.c b/src/kosmickrisp/vulkan/kk_gpl.c
-index de3e60d..0de1159 100644
+index efa7f28..662d8a8 100644
 --- a/src/kosmickrisp/vulkan/kk_gpl.c
 +++ b/src/kosmickrisp/vulkan/kk_gpl.c
-@@ -197,6 +197,15 @@ key_init(struct kk_gpl_key *key, struct kk_cmd_buffer *cmd,
+@@ -212,6 +212,15 @@ key_init(struct kk_gpl_key *key, struct kk_cmd_buffer *cmd,
     if (dyn->cb.logic_op_enable)
        warn_once(&warned_logic_op, "a logic op");
  

@@ -21,7 +21,8 @@ in {
   # a dedicated image's memory, for drawing into the shell's drawable;
   # linear color attachments; fillModeNonSolid; D3D's float rules).
   # Then graphics pipeline libraries (gpu/kosmickrisp-gpl/, work in
-  # progress, on with MESA_KK_GPL=1).
+  # progress, on with MESA_KK_GPL=1, as is the vertex input dynamic state
+  # they bring; without it the driver is as it was).
   patches = let dir = d: map (p: d + "/${p}") (builtins.sort builtins.lessThan (builtins.filter (f: lib.hasSuffix ".patch" f) (builtins.attrNames (builtins.readDir d))));
     in dir ./kosmickrisp-transform-feedback ++ dir ./kosmickrisp-macwl ++ dir ./kosmickrisp-gpl;
   # Options main no longer has.

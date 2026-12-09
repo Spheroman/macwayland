@@ -1,4 +1,4 @@
-From 193486d2de6a67e956f19a721bf76471fbd70897 Mon Sep 17 00:00:00 2001
+From c8fc3ee77676a7b16ce740d9535746c2981aca82 Mon Sep 17 00:00:00 2001
 From: Jack Wen <noreply@example.invalid>
 Date: Sun, 29 Nov 2026 00:38:09 -0800
 Subject: [PATCH] WIP vulkan/runtime, kk: libraries a driver can't compile
@@ -16,10 +16,10 @@ geometry shaders and transform feedback.
  3 files changed, 98 insertions(+), 35 deletions(-)
 
 diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
-index a8e3a85..d022aec 100644
+index a275fa5..7835c3e 100644
 --- a/src/kosmickrisp/vulkan/kk_shader.c
 +++ b/src/kosmickrisp/vulkan/kk_shader.c
-@@ -2051,6 +2051,25 @@ kk_xfb_passthrough_create(nir_shader *last, nir_shader *tcs,
+@@ -2060,6 +2060,25 @@ kk_xfb_passthrough_create(nir_shader *last, nir_shader *tcs,
     return xfb;
  }
  
@@ -45,7 +45,7 @@ index a8e3a85..d022aec 100644
  /* Whether the stages are compiled into a graphics pipeline library, without
   * the state of the libraries they'll be linked with (kk_gpl.c). The runtime
   * compiles a library's stages with only the library's state, and a pipeline
-@@ -2065,7 +2084,8 @@ kk_is_library_compile(struct kk_physical_device *pdev, uint32_t shader_count,
+@@ -2074,7 +2093,8 @@ kk_is_library_compile(struct kk_physical_device *pdev, uint32_t shader_count,
                        const struct vk_shader_compile_info *infos,
                        const struct vk_graphics_pipeline_state *state)
  {
@@ -55,7 +55,7 @@ index a8e3a85..d022aec 100644
        return false;
  
     bool has_vs = false, has_fs = false;
-@@ -2093,22 +2113,6 @@ kk_is_library_compile(struct kk_physical_device *pdev, uint32_t shader_count,
+@@ -2102,22 +2122,6 @@ kk_is_library_compile(struct kk_physical_device *pdev, uint32_t shader_count,
     return !fo_known || state->ia == NULL;
  }
  
@@ -78,7 +78,7 @@ index a8e3a85..d022aec 100644
  static VkResult
  kk_compile_shaders_impl(struct vk_device *device, uint32_t shader_count,
                          struct vk_shader_compile_info *infos,
-@@ -2370,16 +2374,6 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+@@ -2379,16 +2383,6 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
                state->rp ? vk_render_pass_state_has_attachment_info(state->rp)
                          : -1);
     }
@@ -95,7 +95,7 @@ index a8e3a85..d022aec 100644
     kk_compiling_library = library;
     VkResult result =
        kk_compile_shaders_impl(device, shader_count, infos, state,
-@@ -2857,7 +2851,24 @@ static const struct vk_shader_ops kk_shader_ops = {
+@@ -2866,7 +2860,24 @@ static const struct vk_shader_ops kk_shader_ops = {
        kk_shader_get_executable_internal_representations,
  };
  

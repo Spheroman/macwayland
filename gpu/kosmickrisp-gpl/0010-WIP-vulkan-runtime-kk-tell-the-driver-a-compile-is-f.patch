@@ -1,4 +1,4 @@
-From 9d51fea76a255bfb1d1fc5b4a5e11cadb5aa905b Mon Sep 17 00:00:00 2001
+From 8809c804b305280bb7e1fe9e04d2bb34a7d7fa0c Mon Sep 17 00:00:00 2001
 From: Jack Wen <noreply@example.invalid>
 Date: Sun, 29 Nov 2026 00:41:06 -0800
 Subject: [PATCH] WIP vulkan/runtime, kk: tell the driver a compile is for a
@@ -10,19 +10,20 @@ draw time and nothing else (a library with vertex input, pre-rasterization
 and fragment shader state but no fragment output looked monolithic by its
 state). Library compiles leave blending, write masks and alpha to coverage
 to the link even when they hold that state. A fast-linked pipeline given
-tessellation or geometry stages directly is compiled whole.
+tessellation or geometry stages directly is compiled whole. The shader key
+hashes it, so such a compile and a monolithic one don't share a cache entry.
 ---
  src/kosmickrisp/vulkan/kk_gpl.c    | 17 +++++++++
  src/kosmickrisp/vulkan/kk_shader.c | 58 ++++++++++++------------------
- src/vulkan/runtime/vk_pipeline.c   | 28 +++++++++++++++
+ src/vulkan/runtime/vk_pipeline.c   | 36 +++++++++++++++++++
  src/vulkan/runtime/vk_shader.h     |  5 +++
- 4 files changed, 72 insertions(+), 36 deletions(-)
+ 4 files changed, 80 insertions(+), 36 deletions(-)
 
 diff --git a/src/kosmickrisp/vulkan/kk_gpl.c b/src/kosmickrisp/vulkan/kk_gpl.c
-index 6a0e0eb..de3e60d 100644
+index 5223837..efa7f28 100644
 --- a/src/kosmickrisp/vulkan/kk_gpl.c
 +++ b/src/kosmickrisp/vulkan/kk_gpl.c
-@@ -266,6 +266,23 @@ link_create(struct kk_device *dev, struct kk_gpl_link *link,
+@@ -308,6 +308,23 @@ link_create(struct kk_device *dev, struct kk_gpl_link *link,
  {
     const struct kk_gpl_key *key = &link->key;
  
@@ -43,14 +44,14 @@ index 6a0e0eb..de3e60d 100644
 +      fprintf(stderr, "\n");
 +   }
 +
-    mtl_function_descriptor *fragment = fs ? fs->gpl_function : empty_fs(dev);
-    if (!vs->gpl_function || !fragment)
-       return;
+    mtl_function_descriptor *vertex = vs->gpl_function;
+    if (key->topology == MTL_PRIMITIVE_TOPOLOGY_CLASS_POINT)
+       vertex = variant_function(dev, vs, MSL_POINT_SIZE);
 diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
-index d022aec..c923bdf 100644
+index 7835c3e..7ecdff2 100644
 --- a/src/kosmickrisp/vulkan/kk_shader.c
 +++ b/src/kosmickrisp/vulkan/kk_shader.c
-@@ -2070,47 +2070,16 @@ kk_library_compile_supported(uint32_t shader_count,
+@@ -2079,47 +2079,16 @@ kk_library_compile_supported(uint32_t shader_count,
     return true;
  }
  
@@ -103,7 +104,7 @@ index d022aec..c923bdf 100644
  }
  
  static VkResult
-@@ -2374,6 +2343,23 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
+@@ -2383,6 +2352,23 @@ kk_compile_shaders(struct vk_device *device, uint32_t shader_count,
                state->rp ? vk_render_pass_state_has_attachment_info(state->rp)
                          : -1);
     }
@@ -128,10 +129,19 @@ index d022aec..c923bdf 100644
     VkResult result =
        kk_compile_shaders_impl(device, shader_count, infos, state,
 diff --git a/src/vulkan/runtime/vk_pipeline.c b/src/vulkan/runtime/vk_pipeline.c
-index f0aeda2..e9664b7 100644
+index f0aeda2..9f469a5 100644
 --- a/src/vulkan/runtime/vk_pipeline.c
 +++ b/src/vulkan/runtime/vk_pipeline.c
-@@ -1519,6 +1519,16 @@ vk_get_graphics_pipeline_compile_info(struct vk_graphics_pipeline_compile_info *
+@@ -1314,6 +1314,8 @@ struct vk_graphics_pipeline_compile_info {
+    bool optimize;
+    /* A library imported (or being made) compiles only when linked */
+    bool deferred;
++   /* vk_shader_compile_info::separate */
++   bool separate;
+ 
+    uint32_t part_count;
+    uint32_t partition[MESA_VK_MAX_GRAPHICS_PIPELINE_STAGES + 1];
+@@ -1519,11 +1521,24 @@ vk_get_graphics_pipeline_compile_info(struct vk_graphics_pipeline_compile_info *
      * performance for the cases that actually matter: monolithic, GPL fast link,
      * GPL optimized link.)
      */
@@ -148,16 +158,34 @@ index f0aeda2..e9664b7 100644
     info->optimize =
        !device->disable_lto &&
        (libs_info == NULL || info->deferred ||
-@@ -1831,6 +1841,8 @@ vk_graphics_pipeline_compile_shaders(struct vk_device *device,
+        (pipeline_flags & VK_PIPELINE_CREATE_2_LINK_TIME_OPTIMIZATION_BIT_EXT));
+ 
++   info->separate = (pipeline_flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) ||
++                    !info->optimize;
++
+    /* Partition the shaders. Whenever pipelines are used,
+     * vertex/geometry/fragment stages are always specified together, so should
+     * always be linked. That doesn't break the fast link since the relevant
+@@ -1597,6 +1612,10 @@ vk_get_graphics_pipeline_compile_info(struct vk_graphics_pipeline_compile_info *
+          _mesa_blake3_update(&blake3_ctx, &shader_flags, sizeof(shader_flags));
+       }
+ 
++      /* A library's or a fast link's compile differs from a monolithic one
++       * with the same state */
++      _mesa_blake3_update(&blake3_ctx, &info->separate, sizeof(info->separate));
++
+       blake3_hash state_blake3;
+       ops->hash_state(device->physical, info->state,
+                       &device->enabled_features, info->part_stages[p],
+@@ -1831,6 +1850,7 @@ vk_graphics_pipeline_compile_shaders(struct vk_device *device,
              .stage = stage->stage,
              .flags = shader_flags,
              .next_stage_mask = next_stage,
-+            .separate = (pipeline_flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) ||
-+                        !compile_info->optimize,
++            .separate = compile_info->separate,
              .nir = nir,
              .robustness = &stage->precomp->rs,
              .set_layout_count = compile_info->set_layout_count,
-@@ -2073,6 +2085,22 @@ vk_create_graphics_pipeline(struct vk_device *device,
+@@ -2073,6 +2093,22 @@ vk_create_graphics_pipeline(struct vk_device *device,
        is_library ? &pipeline->lib.all_state : &all_state_tmp,
        pCreateInfo);
  
