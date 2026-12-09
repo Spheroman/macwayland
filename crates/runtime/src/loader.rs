@@ -168,6 +168,7 @@ fn load_at(
                 let page_end = seg_end.checked_next_multiple_of(PAGE_SIZE).ok_or(LoadError::OutOfRange(vaddr))?;
                 space.map_segment(vaddr & !(PAGE_SIZE - 1), page_end, p).map_err(LoadError::OutOfRange)?;
                 space.poke(vaddr, contents()?).map_err(|f| LoadError::OutOfRange(f.addr))?;
+                space.mark_filled(vaddr, vaddr + filesz);
                 // The rest (.bss) is zero: fresh pages are.
                 // The program headers usually sit inside the first segment.
                 if phdr_addr.is_none() && (offset..offset + filesz).contains(&(phoff as u64)) {

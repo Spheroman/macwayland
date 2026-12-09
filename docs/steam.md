@@ -276,6 +276,15 @@ evaluator finishes. What it took:
 - **POLLHUP whatever was asked**: FEXServer waits for its watch pipe to
   close with `POLLPRI | POLLRDHUP` alone, and Darwin reports a hang-up only
   to a read; it outlived the game and Steam's reaper waited on it.
+- **`madvise(DONTNEED)` keeps a loaded program's pages** (the segments
+  macwl's loader copies in from the program and dynamic linker files): on
+  Linux they're the file's, and dropping them reads the file again; here
+  they read as zeros. FEX 2612 (Steam's update of 2026-12-07) drops the
+  page after a reservation that ends where its program begins, and lost
+  its ELF header and the start of its symbol table: the next lazily bound
+  function was "undefined symbol: , version GLIBCXX_3.4.11" and every game
+  under FEX ended at once. Pages a program wrote keep what it wrote (Linux
+  would read the file again).
 - **Reads and writes of regular files are whole**, however long: Wine
   loads a DLL whose sections aren't page-aligned in the file with one
   `pread` per section and doesn't check the count. Cut at 16 MiB, Blue

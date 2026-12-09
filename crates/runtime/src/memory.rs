@@ -354,6 +354,15 @@ pub struct AddressSpace {
     tlb_stale: bool,
     /// Pages shared copy on write that it has made its own, so far.
     cow_breaks: u64,
+    /// Private pages whose contents came from a file or from us rather than
+    /// starting as zeros (the loaded program's and dynamic linker's
+    /// segments, the signal trampoline), as sorted, disjoint `[start, end)`
+    /// ranges. `madvise(DONTNEED)` leaves them be: on Linux these pages are
+    /// a file's, and dropping them reads the file again, where here they'd
+    /// read as zeros. FEX drops the page after a reservation that ends where
+    /// its program begins, and lost its ELF header and the start of its
+    /// symbol table ("undefined symbol: , version GLIBCXX_3.4.11").
+    filled: Vec<(u64, u64)>,
 }
 
 impl AddressSpace {
@@ -375,12 +384,14 @@ impl AddressSpace {
             brk: MIN_ADDR,
             tlb_stale: false,
             cow_breaks: 0,
+            filled: Vec::new(),
         };
         // Where signal handlers without their own return path return to.
         let tramp = crate::signal::TRAMPOLINE_VA;
         space.vmas.insert(tramp, tramp + PAGE_SIZE, prot::READ | prot::EXEC, Backing::Private);
         let code: Vec<u8> = crate::signal::TRAMPOLINE.iter().flat_map(|i| i.to_le_bytes()).collect();
         space.poke(tramp, &code).map_err(|_| oom(OutOfMemory))?;
+        space.mark_filled(tramp, tramp + PAGE_SIZE);
         Ok(space)
     }
 
@@ -433,6 +444,7 @@ impl AddressSpace {
             brk: self.brk,
             tlb_stale: false,
             cow_breaks: 0,
+            filled: self.filled.clone(),
         };
         self.tlb_stale = true;
         self.user.fork_into(&mut self.phys, &child.user, &mut child.phys)?;
@@ -592,6 +604,40 @@ impl AddressSpace {
         self.brk = self.brk_start;
     }
 
+    /// Say the pages of `[start, end)` hold contents that aren't zeros
+    /// (see `filled`): the loader's segments, from their files.
+    pub fn mark_filled(&mut self, start: u64, end: u64) {
+        let (start, end) = (page_down(start), page_up(end).unwrap_or(USER_TOP));
+        if start >= end {
+            return;
+        }
+        self.unmark_filled(start, end);
+        let at = self.filled.partition_point(|&(s, _)| s < start);
+        self.filled.insert(at, (start, end));
+    }
+
+    /// The pages of `[start, end)` hold contents of their own no more (unmapped,
+    /// or mapped over).
+    fn unmark_filled(&mut self, start: u64, end: u64) {
+        if !self.filled.iter().any(|&(s, e)| s < end && start < e) {
+            return;
+        }
+        let mut kept = Vec::with_capacity(self.filled.len() + 1);
+        for &(s, e) in &self.filled {
+            if e <= start || end <= s {
+                kept.push((s, e));
+                continue;
+            }
+            if s < start {
+                kept.push((s, start));
+            }
+            if end < e {
+                kept.push((end, e));
+            }
+        }
+        self.filled = kept;
+    }
+
     /// Copy `data` into mapped memory regardless of its protection (for the
     /// loader, which fills read-only segments).
     pub fn poke(&mut self, addr: u64, data: &[u8]) -> Result<(), Fault> {
@@ -713,7 +759,16 @@ impl AddressSpace {
             .map(|(s, v)| (s.max(addr), v.end.min(end)))
             .collect();
         for (s, e) in private {
-            if self.user.unmap_range(&mut self.phys, s, e) {
+            // Less the pages filled from a file (see `filled`), which keep
+            // what they hold.
+            let mut at = s;
+            for &(fs, fe) in self.filled.iter().filter(|&&(fs, fe)| fs < e && s < fe) {
+                if at < fs && self.user.unmap_range(&mut self.phys, at, fs) {
+                    self.tlb_stale = true;
+                }
+                at = at.max(fe);
+            }
+            if at < e && self.user.unmap_range(&mut self.phys, at, e) {
                 self.tlb_stale = true;
             }
         }
@@ -725,6 +780,7 @@ impl AddressSpace {
     fn unmap(&mut self, start: u64, end: u64) {
         let shown = self.windows_shown(start, end);
         self.vmas.remove(start, end);
+        self.unmark_filled(start, end);
         if self.user.unmap_range(&mut self.phys, start, end) {
             self.tlb_stale = true;
         }
@@ -1378,6 +1434,34 @@ mod tests {
         assert_eq!(read_byte(&s, a + 0x1000).unwrap(), 0, "reads as zero, still mapped");
         assert_eq!(read_byte(&s, a).unwrap(), 7);
         assert_eq!(s.discard(a + 0x10_0000, 0x1000), -errno::ENOMEM, "unmapped");
+    }
+
+    #[test]
+    fn discard_keeps_a_loaded_segment_until_it_is_mapped_over() {
+        let mut s = space();
+        let a = 0x40_0000;
+        s.map_segment(a, a + 0x2000, prot::READ).unwrap();
+        s.poke(a, &[9; 0x2000]).unwrap();
+        s.mark_filled(a, a + 0x2000);
+        let free = mmap(&mut s, 0x1000, RW);
+        s.write(free, &[7; 0x1000]).unwrap();
+        // A reservation that ends where the program begins, dropped a page
+        // too far (FEX does).
+        assert_eq!(s.mmap_anonymous(a - 0x3000, 0x3000, 0, mm::MAP_PRIVATE | mm::MAP_ANONYMOUS | mm::MAP_FIXED_NOREPLACE), (a - 0x3000) as i64);
+        assert_eq!(s.discard(a - 0x3000, 0x4000), 0);
+        s.flushed();
+        assert_eq!(read_byte(&s, a).unwrap(), 9, "the program's first page as loaded");
+        assert_eq!(read_byte(&s, a + 0x1000).unwrap(), 9);
+        assert_eq!(s.discard(free, 0x1000), 0);
+        s.flushed();
+        assert_eq!(read_byte(&s, free).unwrap(), 0, "anonymous memory still goes");
+        // Mapped over, it's anonymous memory like any other.
+        assert_eq!(s.mmap_anonymous(a, 0x1000, RW, mm::MAP_PRIVATE | mm::MAP_ANONYMOUS | mm::MAP_FIXED), a as i64);
+        s.write(a, &[5; 0x1000]).unwrap();
+        assert_eq!(s.discard(a, 0x2000), 0);
+        s.flushed();
+        assert_eq!(read_byte(&s, a).unwrap(), 0);
+        assert_eq!(read_byte(&s, a + 0x1000).unwrap(), 9);
     }
 
     #[test]
