@@ -2874,6 +2874,20 @@ fn the_vdso_tells_the_time() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("counter - monotonic"), "without the vDSO: {}", String::from_utf8_lossy(&out.stdout));
 }
 
+/// madvise(MADV_DONTNEED) over the vDSO leaves its image (it once read as
+/// zeros, and the next clock_gettime crashed), and its data page, which the
+/// host writes for every process, can't be made writable; the same after an
+/// execve, which maps them into a VM that runs already (guest/vdso.c).
+#[test]
+#[ignore = "needs scripts/build-guest.sh (nix cross toolchain)"]
+fn the_vdso_survives_dontneed_and_its_data_stays_read_only() {
+    let path = format!("{}/../../target/guest/vdso", env!("CARGO_MANIFEST_DIR"));
+    let path = std::fs::canonicalize(path).expect("run scripts/build-guest.sh first");
+    let out = macwl_run().arg(&path).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout.trim(), "ok", "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+}
+
 /// A task woken from a wait goes ahead of busy ones (src/sched.rs,
 /// `WAKE_SLICE`): with more spinning threads than CPUs, a futex round trip
 /// (guest/wakebench.c) takes about a short slice, not a turn behind each

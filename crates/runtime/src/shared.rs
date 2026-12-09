@@ -93,7 +93,8 @@ struct Window {
     /// Address spaces using it.
     users: u32,
     /// What it maps, kept so a range of it can be mapped again (`mremap`
-    /// growing or moving a shared mapping).
+    /// growing or moving a shared mapping). Closed through
+    /// [`SharedWindows::close_kept`].
     fd: Option<OwnedFd>,
 }
 
@@ -135,6 +136,9 @@ pub struct SharedWindows {
     /// Whether the VM exists, so windows must be mapped into it as they're
     /// created and unmapped as they're released.
     vm_live: bool,
+    /// Released windows' fds of files with record locks on them, not
+    /// closed yet (see [`SharedWindows::close_kept`]).
+    parked: Vec<OwnedFd>,
 }
 
 // Safety: the pointers are into host mappings the windows own; the VM's
@@ -143,7 +147,7 @@ unsafe impl Send for SharedWindows {}
 
 impl Default for SharedWindows {
     fn default() -> Self {
-        SharedWindows { windows: BTreeMap::new(), by_object: HashMap::new(), free: BTreeMap::from([(IPA_BASE, IPA_LIMIT)]), vm_live: false }
+        SharedWindows { windows: BTreeMap::new(), by_object: HashMap::new(), free: BTreeMap::from([(IPA_BASE, IPA_LIMIT)]), vm_live: false, parked: Vec::new() }
     }
 }
 
@@ -188,6 +192,7 @@ impl SharedWindows {
         };
         let Some(ipa) = self.alloc(host_len) else {
             unsafe { libc::munmap(window.host.as_ptr().cast(), host_len as usize) };
+            self.close_kept(window.fd);
             return Err(errno::ENOMEM);
         };
         if self.vm_live
@@ -196,6 +201,7 @@ impl SharedWindows {
             eprintln!("macwl-runtime: {e}");
             unsafe { libc::munmap(window.host.as_ptr().cast(), host_len as usize) };
             self.dealloc(ipa, host_len);
+            self.close_kept(window.fd);
             return Err(errno::ENOMEM);
         }
         self.insert(ipa, window);
@@ -300,6 +306,20 @@ impl SharedWindows {
         }
         unsafe { libc::munmap(w.host.as_ptr().cast(), w.len as usize) };
         self.dealloc(start, w.len);
+        self.close_kept(w.fd);
+    }
+
+    /// Close a window's kept fd, unless its file has record locks on it.
+    /// POSIX drops all of a process's `fcntl` locks on a file when the
+    /// process closes any fd of it, and the guest's locks are this host
+    /// process's own (they're taken on the host): closing the window's dup
+    /// would take a lock from under the guest (SQLite's, as it remaps its
+    /// mapped database). Such an fd is parked until the file has no locks
+    /// (the guest unlocked, or closed an fd of it, which drops them as it
+    /// does on Linux); each close looks at the parked ones again.
+    fn close_kept(&mut self, fd: Option<OwnedFd>) {
+        self.parked.extend(fd);
+        self.parked.retain(|fd| locked(fd.as_raw_fd()));
     }
 
     fn alloc(&mut self, len: u64) -> Option<u64> {
@@ -357,8 +377,15 @@ fn map_host(fd: RawFd, offset: u64, len: u64, writable: bool, object: Object) ->
     Ok(Window { host: NonNull::new(p.cast()).unwrap(), len, writable, object, offset, users: 1, fd })
 }
 
-impl SharedWindows {
-
+/// Whether `fd`'s file has a record lock on it, this process's included:
+/// an open file description's lock query (`F_OFD_GETLK`) conflicts with
+/// every process's locks, where `F_GETLK` would pass over our own.
+fn locked(fd: RawFd) -> bool {
+    let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+    fl.l_type = libc::F_WRLCK;
+    fl.l_whence = libc::SEEK_SET as i16;
+    let asked = unsafe { libc::fcntl(fd, libc::F_OFD_GETLK, &mut fl) };
+    asked == 0 && fl.l_type != libc::F_UNLCK
 }
 
 fn map_window(ipa: u64, w: &Window) -> Result<(), HvError> {
@@ -401,6 +428,32 @@ mod tests {
         assert_eq!(start, IPA_BASE);
         assert_eq!(pa, IPA_BASE + 3 * 4096);
         assert_eq!(s.find(pa), Some((IPA_BASE, IPA_BASE + HOST_PAGE)));
+    }
+
+    /// Releasing a window of a file keeps this process's record locks on
+    /// it: its fd waits until the lock is gone.
+    #[test]
+    fn releasing_a_window_keeps_record_locks() {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(HOST_PAGE).unwrap();
+        let fd = file.as_raw_fd();
+        let lock = |kind| {
+            let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+            fl.l_type = kind;
+            fl.l_whence = libc::SEEK_SET as i16;
+            fl.l_len = 100;
+            assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETLK, &fl) }, 0);
+        };
+        let mut s = SharedWindows::default();
+        let (start, _) = s.create(Some(fd), 0, 4096, true).unwrap();
+        lock(libc::F_WRLCK);
+        s.release(start);
+        assert!(locked(fd), "the lock outlives the window");
+        assert_eq!(s.parked.len(), 1);
+        lock(libc::F_UNLCK);
+        let (start, _) = s.create(Some(fd), 0, 4096, true).unwrap();
+        s.release(start);
+        assert!(s.parked.is_empty(), "closed once the file has no locks");
     }
 
     #[test]

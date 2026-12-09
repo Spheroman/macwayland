@@ -1,6 +1,7 @@
 // mremap: private memory shrunk, grown in place, moved and copied; shared
 // memory (a memfd) grown after ftruncate, as wineserver grows its session,
-// still the memory another process maps; MREMAP_FIXED. Prints "ok".
+// still the memory another process maps, and grown in place again and
+// again; MREMAP_FIXED. Prints "ok".
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <string.h>
@@ -57,6 +58,13 @@ int main(void) {
     CHECK(munmap(t + 32 * PAGE, 32 * PAGE) == 0);
     char *v = mremap(t, 32 * PAGE, 64 * PAGE, 0);
     CHECK(v == t && strcmp(v + 50 * PAGE, "child") == 0);
+    // Grown in place again and again, a page at a time, MREMAP_MAYMOVE as
+    // wineserver asks: the whole is one mapping each time.
+    CHECK(munmap(v + 32 * PAGE, 32 * PAGE) == 0);
+    for (int n = 33; n <= 64; n++) {
+        CHECK(mremap(v, (n - 1) * PAGE, n * PAGE, MREMAP_MAYMOVE) == v);
+    }
+    CHECK(strcmp(v + 50 * PAGE, "child") == 0);
     // A private, read-only view of the memfd sees later writes to it, as on
     // Linux (wineserver's clients read its session object so).
     char *view = mmap(NULL, PAGE, PROT_READ, MAP_PRIVATE, fd, 0);

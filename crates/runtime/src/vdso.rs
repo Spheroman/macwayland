@@ -119,12 +119,45 @@ pub fn map(space: &mut AddressSpace) -> Option<u64> {
     let d = data()?;
     let len = (IMAGE.len() as u64).next_multiple_of(PAGE_SIZE);
     let at = space.find_free(PAGE_SIZE + len)?;
-    let vvar = space.mmap_shared(at, PAGE_SIZE, prot::READ, mm::MAP_SHARED | mm::MAP_FIXED, Some(d.fd.as_raw_fd()), 0);
+    // Read-only for good: the page is every process's.
+    let vvar = space.mmap_shared_read_only(at, PAGE_SIZE, mm::MAP_SHARED | mm::MAP_FIXED, d.fd.as_raw_fd(), 0);
     if vvar != at as i64 {
         return None;
     }
     let base = at + PAGE_SIZE;
     space.map_segment(base, base + len, prot::READ | prot::EXEC).ok()?;
     space.poke(base, IMAGE).ok()?;
+    // Not zeros: `madvise(DONTNEED)` over it (FEX's, over a neighbouring
+    // reservation) must leave it be.
+    space.mark_filled(base, base + len);
     Some(base)
+}
+
+#[cfg(test)]
+mod tests {
+    use linux_abi::errno;
+
+    use super::*;
+    use crate::memory::Machine;
+
+    /// `madvise(DONTNEED)` over the image leaves it as it was (its pages
+    /// read as zeros once, and the next clock_gettime jumped to them), and
+    /// the data page, every process's, can't be made writable.
+    #[test]
+    fn the_image_stays_and_the_data_stays_read_only() {
+        let mut s = AddressSpace::new(&Machine::new().unwrap()).unwrap();
+        let base = map(&mut s).expect("a vDSO");
+        let len = (IMAGE.len() as u64).next_multiple_of(PAGE_SIZE);
+        assert_eq!(s.discard(base, len), 0);
+        s.flushed();
+        let mut image = vec![0; IMAGE.len()];
+        s.read(base, &mut image).unwrap();
+        assert!(image == IMAGE, "the image after DONTNEED");
+        let vvar = base - PAGE_SIZE;
+        assert_eq!(s.mprotect(vvar, PAGE_SIZE, prot::READ | prot::WRITE), -errno::EACCES);
+        assert!(s.write(vvar, &[0]).is_err());
+        let mut word = [0u8; 8];
+        s.read(vvar, &mut word).unwrap();
+        assert_ne!(i64::from_le_bytes(word), 0, "CLOCK_REALTIME's offset");
+    }
 }
