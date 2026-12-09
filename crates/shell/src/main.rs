@@ -1428,6 +1428,9 @@ const KEY_Q: u16 = 0x0c;
 const COMMAND: u64 = 1 << 20;
 const CAPS_LOCK_KEY: u16 = 0x39;
 
+/// The keys (evdev codes) the compositor has been told are down.
+static HELD_KEYS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
 /// Send a key event on to the compositor, in Linux terms: key downs and ups
 /// (not AppKit's repeats: clients repeat keys themselves, as on Linux), and
 /// modifier changes as presses and releases of those keys.
@@ -1435,6 +1438,11 @@ fn forward_key(keys: &macwl_compositor::InputSender, event: &NSEvent, ty: NSEven
     let time_ms = (event.timestamp() * 1000.0) as u32;
     let send = |mac: u16, pressed: bool| {
         if let Some(code) = macwl_compositor::keymap::evdev_from_mac(mac) {
+            let mut held = HELD_KEYS.lock().unwrap();
+            held.retain(|&k| k != code);
+            if pressed {
+                held.push(code);
+            }
             let _ = keys.send(InputEvent::Key { code, pressed, time_ms });
         }
     };
@@ -1450,6 +1458,17 @@ fn forward_key(keys: &macwl_compositor::InputSender, event: &NSEvent, ty: NSEven
         } else if let Some(&(_, bit)) = macwl_compositor::keymap::MODIFIERS.iter().find(|&&(k, _)| k == key) {
             send(key, flags & bit != 0);
         }
+    }
+}
+
+/// Release every key the compositor thinks is down. For when the shell stops
+/// being the active app: the releases of keys held then (Cmd of a Cmd+Tab,
+/// say) go to whichever app is active instead, and without this the client
+/// would see them held from then on.
+fn release_held_keys(keys: &macwl_compositor::InputSender) {
+    let time_ms = (CACurrentMediaTime() * 1000.0) as u32;
+    for code in std::mem::take(&mut *HELD_KEYS.lock().unwrap()) {
+        let _ = keys.send(InputEvent::Key { code, pressed: false, time_ms });
     }
 }
 
@@ -1737,6 +1756,7 @@ fn main() {
     let key_pending: Arc<Mutex<Option<(f64, f64)>>> = Arc::default();
     let monitor_key_pending = key_pending.clone();
     let auto_key_sender = keys.clone();
+    let resign_keys = keys.clone();
     let (monitor_view, monitor_layer) = (view.clone(), layer.clone());
     let monitor = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
         let event = unsafe { event.as_ref() };
@@ -1788,9 +1808,13 @@ fn main() {
     });
     let _monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::Any, &monitor) };
     // A held cursor (a client's pointer lock) goes back to the mouse while
-    // another app is in front, and is held again on coming back.
+    // another app is in front, and is held again on coming back. Keys held
+    // on leaving are released (see release_held_keys).
     let center = objc2_foundation::NSNotificationCenter::defaultCenter();
-    let resigned = RcBlock::new(|_: NonNull<objc2_foundation::NSNotification>| hold_cursor(false));
+    let resigned = RcBlock::new(move |_: NonNull<objc2_foundation::NSNotification>| {
+        hold_cursor(false);
+        release_held_keys(&resign_keys);
+    });
     let became = RcBlock::new(|_: NonNull<objc2_foundation::NSNotification>| hold_cursor(want_held()));
     let _observers = unsafe {
         [
