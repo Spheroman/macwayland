@@ -24,8 +24,9 @@ scripts/steam/run.sh       # Steam full screen in macwl-shell; Cmd+Q quits
 ```
 
 `STEAM_HEADLESS=/tmp/mwsN STEAM_SECONDS=240 scripts/steam/run.sh` runs it
-against the headless compositor instead (frames in the directory). Run it
-under `caffeinate -d` when unattended. Everything lives in
+against the headless compositor instead (frames in the directory, which
+must be new, empty, or an earlier run's: run.sh empties only a directory it
+made, and refuses any other). Run it under `caffeinate -d` when unattended. Everything lives in
 `$MACWL_STEAM` (default `~/Documents/macwayland-steam`): `pkg/` the
 client's packages, `home/` the guest's `$HOME` (Steam itself in
 `home/.local/share/Steam`, its logs in `.../Steam/logs`), `root/` the
@@ -90,7 +91,13 @@ output's refresh (and games cap their frame rate there): run.sh runs a
 copy patched to the screen's refresh (`xwayland-hz.py`), 119.98 Hz here.
 A game's mouse-look: the compositor has `zwp_relative_pointer_v1` and
 `zwp_pointer_constraints_v1`, and the shell holds the Mac's cursor still
-while a client has the pointer locked. A game's exclusive full screen
+while a client has the pointer locked, and also while a client's cursor is
+hidden: rootful Xwayland never locks the pointer, so a game's mouse-look
+hides the cursor and turns by raw motion. The cost is that an X client that
+hides the cursor and draws its own from ordinary motion sees it stuck
+until the cursor shows again. A lock ends when its surface unmaps or loses
+focus, and a confinement keeps the pointer inside the surface's input
+region (and the constraint's region). A game's exclusive full screen
 (a mode switch through Wine's XRandR) still hangs it: borderless only.
 For games, `STEAM_SCREEN=1920x1200` makes the X screen that size,
 stretched over the display (`-fullscreen -geometry`, through the
