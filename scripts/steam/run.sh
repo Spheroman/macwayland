@@ -23,6 +23,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 S=${MACWL_STEAM:-$HOME/Documents/macwayland-steam}
 [ -x "$S/home/bin/steam-guest.sh" ] || { echo "run scripts/steam/setup.sh first" >&2; exit 1; }
+# FFmpeg 4 for a Proton Steam installed or updated since (nothing to do
+# when each has it).
+"$here/proton-ffmpeg.sh" "$S"
 cd "$root"
 if [ -n "${STEAM_HEADLESS:-}" ]; then compositor=macwl-compositor; else compositor=macwl-shell; fi
 if [ -n "${STEAM_RELEASE:-}" ]; then profile=release; else profile=debug; fi

@@ -221,6 +221,10 @@ if [ -d "$slr4" ] && [ ! -e "$fex/graphics_provider.json" ]; then
     printf '{\n  "graphics_provider_v0": {\n    "architectures": ["x86_64-linux-gnu", "i386-linux-gnu"]\n  }\n}\n' > "$fex/graphics_provider.json"
 fi
 
+# FFmpeg 4 for x86-64 Proton's video decoding (run.sh does it again at
+# each start, for a Proton installed or updated since).
+"$here/proton-ffmpeg.sh" "$S"
+
 {
     echo '#!/bin/bash'
     echo "XW=$xwayland/bin/Xwayland XW_MESA=$mesa XRDB=$xrdb/bin/xrdb WM=$openbox/bin/.openbox-wrapped CURSORS=$cursors/share/icons"

@@ -19,6 +19,16 @@
       driver needs ahead of the runtime's older copies. --copy copies them
       instead (for a root that must stand alone: pressure-vessel's graphics
       provider, where /nix isn't there).
+  steamroot.py runpath PATH FILE...
+      Set each ELF FILE's RUNPATH (or RPATH) to PATH, in place: PATH is
+      written over the old one (Nix's, of store paths), so it must be no
+      longer (a file whose RUNPATH is shorter is left as it is).
+  steamroot.py private DIR KEEP...
+      Rename the libraries in DIR, but the KEEP ones, "lib..." to
+      "mwl...", in their file names, SONAMEs and every reference among them
+      (NEEDED, version needs), in place: a private copy that a process
+      holding a library of the same name already (an older one, missing
+      symbols) doesn't take for it.
 """
 import gzip
 import os
@@ -137,6 +147,86 @@ def closure(out, libs, copy=False):
     print(f"{out}: {len(found)} libraries")
 
 
+def runpath(new, files):
+    import struct
+    for f in files:
+        data = bytearray(open(f, "rb").read())
+        if data[:4] != b"\x7fELF" or data[4] != 2:
+            sys.exit(f"runpath: {f} is not a 64-bit ELF file")
+        phoff, = struct.unpack_from("<Q", data, 32)
+        phentsize, phnum = struct.unpack_from("<HH", data, 54)
+        phdrs = [struct.unpack_from("<IIQQQQQQ", data, phoff + i * phentsize) for i in range(phnum)]
+        loads = [ph for ph in phdrs if ph[0] == 1]
+        dyn = next((ph for ph in phdrs if ph[0] == 2), None)
+        if dyn is None:
+            sys.exit(f"runpath: {f} has no dynamic section")
+
+        def offset(vaddr):
+            for _, _, off, va, _, filesz, _, _ in loads:
+                if va <= vaddr < va + filesz:
+                    return off + vaddr - va
+            sys.exit(f"runpath: {f}: address {vaddr:#x} is in no segment")
+
+        entries = {}
+        for at in range(dyn[2], dyn[2] + dyn[5], 16):
+            tag, val = struct.unpack_from("<qQ", data, at)
+            if tag == 0:
+                break
+            entries.setdefault(tag, val)
+        strtab = entries.get(5)
+        name = entries.get(29, entries.get(15))  # DT_RUNPATH, else DT_RPATH
+        if strtab is None or name is None:
+            print(f"runpath: {f}: none to set", file=sys.stderr)
+            continue
+        start = offset(strtab) + name
+        end = data.index(b"\0", start)
+        if len(new) > end - start:
+            # (libgcc_s's names only glibc's directory, which it needn't.)
+            print(f"runpath: {f}: {new} is longer than its RUNPATH; left as it is", file=sys.stderr)
+            continue
+        data[start:end] = new.encode() + b"\0" * (end - start - len(new))
+        mode = os.stat(f).st_mode
+        os.chmod(f, mode | 0o200)
+        open(f, "wb").write(data)
+        os.chmod(f, mode)
+
+
+def private(d, keep):
+    import struct
+    files = [f for f in os.listdir(d) if ".so" in f and not os.path.islink(os.path.join(d, f))]
+    rename = {f: "mwl" + f[3:] for f in files if f.startswith("lib") and f not in keep}
+    for f in files:
+        path = os.path.join(d, f)
+        data = bytearray(open(path, "rb").read())
+        phoff, = struct.unpack_from("<Q", data, 32)
+        phentsize, phnum = struct.unpack_from("<HH", data, 54)
+        phdrs = [struct.unpack_from("<IIQQQQQQ", data, phoff + i * phentsize) for i in range(phnum)]
+        dyn = next(ph for ph in phdrs if ph[0] == 2)
+        entries = {}
+        for at in range(dyn[2], dyn[2] + dyn[5], 16):
+            tag, val = struct.unpack_from("<qQ", data, at)
+            if tag == 0:
+                break
+            entries.setdefault(tag, val)
+        strtab = next(off + entries[5] - va for t, _, off, va, _, fs, _, _ in phdrs
+                      if t == 1 and va <= entries[5] < va + fs)
+        end = strtab + entries[10]  # DT_STRSZ
+        at = strtab
+        while at < end:
+            nul = data.index(b"\0", at)
+            name = data[at:nul].decode("latin-1")
+            if name in rename:
+                data[at:nul] = rename[name].encode()
+            at = nul + 1
+        mode = os.stat(path).st_mode
+        os.chmod(path, mode | 0o200)
+        open(path, "wb").write(data)
+        os.chmod(path, mode)
+    for old, new in rename.items():
+        os.rename(os.path.join(d, old), os.path.join(d, new))
+    print(f"{d}: {len(rename)} libraries renamed")
+
+
 def ldcache(ldso):
     data = bytearray(open(ldso, "rb").read())
     found = re.search(rb"/nix/store/[^\0]*/etc/ld\.so\.cache\0", data)
@@ -164,5 +254,9 @@ if __name__ == "__main__":
         if copy:
             args = args[1:]
         closure(args[0], args[1:], copy)
+    elif cmd == "private":
+        private(args[0], set(args[1:]))
+    elif cmd == "runpath":
+        runpath(args[0], args[1:])
     else:
         sys.exit(__doc__)
