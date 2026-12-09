@@ -1192,6 +1192,43 @@ uploads): the CPU side, not the GPU, set the frame rate (66-90 frames a
 second, against ~97 on 2026-11-26: the game had updated, and ran without
 a Steam connection).
 
+## Shared images, 2026-12-09
+
+Wine shares a D3D11 or D3D12 texture between devices of a process (an
+Unreal game's video frames, decoded on a D3D11 device of their own, drawn
+by the game's) as winevulkan's VK_KHR_external_memory_win32 over an
+optimal-tiling image with an opaque fd, kept in step by a keyed mutex: a
+timeline semaphore shared the same way. Venus can do neither: it shares
+an image only with explicit DRM-format-modifier tiling ("venus doesn't
+support legacy tiling", as its renderer's memory is a dma-buf), and
+exports semaphores only as sync files. Both checks are in the guest's
+Mesa, so the fix is a guest Vulkan layer, `VK_LAYER_MACWL_shared_images`
+(`gpu/sharedimages.c`, its manifest `gpu/sharedimages.json`), an implicit
+one (`DISABLE_MACWL_SHARED_IMAGES=1` turns it off):
+
+- **Images**: an optimal image made to share its memory (opaque fd or
+  dma-buf) is made with the one modifier there is, linear, instead, as
+  its format query and its memory requirements are asked; the layer
+  enables VK_EXT_image_drm_format_modifier on each device. Optimal
+  tiling's layout is the driver's own, and both ends of a share make
+  theirs the same way, so they agree; the memory is then the blob that
+  a dma-buf share already is.
+- **Timeline semaphores**, within the process: an exportable one is
+  created without the export, and its opaque fd is a memfd standing for
+  it; a semaphore importing that memfd (known by its inode, which
+  survives wineserver passing it along) joins it. Each member stays its
+  own device's semaphore, and a value one reaches is signalled on the
+  others: at once for a host signal, and for a queue's, by a thread that
+  polls the pending values (one wait could hold up another that waits on
+  it in turn) every 0.2 ms while there are any. Another process's import
+  fails as before.
+
+Test `images_and_semaphores_are_shared_between_devices`
+(`gpu/shareimage.c`): every exportable format cleared on one device
+reads back on the other, and a timeline semaphore's host and queue
+signals cross both ways. Without the layer, no optimal format is
+exportable and the semaphore isn't.
+
 ## Sources
 
 - KosmicKrisp: Mesa's docs (`docs/drivers/kosmickrisp.rst`, and its

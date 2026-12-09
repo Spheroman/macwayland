@@ -134,6 +134,31 @@ if [ ! -x "$out/modifiers-linux" ] || [ "$here/modifiers.c" -nt "$out/modifiers-
         "$gl/lib/crt1.o" "$gl/lib/crti.o" "$out/modifiers.o" -L"$gl/lib" -L"$(readlink "$out/roots/linux-vulkan-loader")/lib" \
         -lvulkan -lc "$gl/lib/crtn.o"
 fi
+# shareimage (Linux), and the shared-images layer it runs with
+# (gpu/sharedimages.c): images and timeline semaphores shared between two
+# devices of a process, as Wine shares D3D11 and D3D12 textures.
+if [ ! -x "$out/shareimage-linux" ] || [ "$here/shareimage.c" -nt "$out/shareimage-linux" ] ||
+    [ "$here/sharedimages.c" -nt "$out/layer/libVkLayer_MACWL_shared_images.so" ] ||
+    [ "$here/sharedimages.json" -nt "$out/layer/macwl_shared_images.json" ]; then
+    root linux-glibc --max-jobs 0 "nixpkgs#legacyPackages.aarch64-linux.glibc^out,dev"
+    root linux-vulkan-loader --max-jobs 0 "nixpkgs#legacyPackages.aarch64-linux.vulkan-loader^out"
+    root vulkan-headers nixpkgs#vulkan-headers
+    root lld nixpkgs#llvmPackages.lld
+    gl=$(readlink "$out/roots/linux-glibc")
+    vl=$(readlink "$out/roots/linux-vulkan-loader")
+    lld=$(readlink "$out/roots/lld")/bin/ld.lld
+    for f in shareimage sharedimages; do
+        clang --target=aarch64-unknown-linux-gnu -O2 -fPIC -fvisibility=hidden -nostdinc \
+            -isystem "$(readlink "$out/roots/linux-glibc-dev")/include" -isystem "$(clang -print-resource-dir)/include" \
+            -I "$(readlink "$out/roots/vulkan-headers")/include" -c "$here/$f.c" -o "$out/$f.o"
+    done
+    "$lld" -o "$out/shareimage-linux" --dynamic-linker="$gl/lib/ld-linux-aarch64.so.1" -rpath "$gl/lib" -rpath "$vl/lib" \
+        "$gl/lib/crt1.o" "$gl/lib/crti.o" "$out/shareimage.o" -L"$gl/lib" -L"$vl/lib" -lvulkan -lc "$gl/lib/crtn.o"
+    mkdir -p "$out/layer"
+    "$lld" -shared -soname libVkLayer_MACWL_shared_images.so -o "$out/layer/libVkLayer_MACWL_shared_images.so" \
+        "$out/sharedimages.o" -L"$gl/lib" -lc
+    cp "$here/sharedimages.json" "$out/layer/macwl_shared_images.json"
+fi
 kk=$(readlink "$out/roots/kk-main")
 loader=$(readlink "$out/roots/vulkan-loader")
 echo "export MACWL_GPU=$(cd "$out/bin" && pwd)"

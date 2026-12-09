@@ -220,6 +220,26 @@ if [ -d "$slr4" ] && [ ! -e "$fex/graphics_provider.json" ]; then
     sed 's|"library_path" *: *"[^"]*"|"library_path" : "libEGL_mesa.so.0"|' "$xmesa/share/glvnd/egl_vendor.d/50_mesa.json" > "$fex/usr/share/glvnd/egl_vendor.d/50_mesa.json"
     printf '{\n  "graphics_provider_v0": {\n    "architectures": ["x86_64-linux-gnu", "i386-linux-gnu"]\n  }\n}\n' > "$fex/graphics_provider.json"
 fi
+# The shared-images Vulkan layer (gpu/sharedimages.c; docs/gpu.md, "Shared
+# images") in the x86 root: pressure-vessel takes a graphics provider's
+# implicit layers into a game's container. Rebuilt when its source changes.
+layer=$fex/usr/lib/x86_64-linux-gnu/libVkLayer_MACWL_shared_images.so
+src=$here/../../gpu/sharedimages.c
+if [ -e "$fex/graphics_provider.json" ] && { [ ! -e "$layer" ] || [ "$src" -nt "$layer" ]; }; then
+    xglibc=$(root glibc-x86_64 x86_64-linux.glibc.out)
+    xglibc_dev=$(root glibc-x86_64-dev x86_64-linux.glibc.dev)
+    vkh=$(root vulkan-headers aarch64-darwin.vulkan-headers)
+    lld=$(root lld aarch64-darwin.llvmPackages.lld)
+    o=$(mktemp -d)
+    clang --target=x86_64-unknown-linux-gnu -O2 -fPIC -fvisibility=hidden -nostdinc -isystem "$xglibc_dev/include" \
+        -isystem "$(clang -print-resource-dir)/include" -I "$vkh/include" -c "$src" -o "$o/sharedimages.o"
+    "$lld/bin/ld.lld" -shared -soname libVkLayer_MACWL_shared_images.so -o "$o/layer.so" "$o/sharedimages.o" -L"$xglibc/lib" -lc
+    mv "$o/layer.so" "$layer"
+    rm -rf "$o"
+    mkdir -p "$fex/usr/share/vulkan/implicit_layer.d"
+    sed 's|"library_path": "[^"]*"|"library_path": "/usr/lib/x86_64-linux-gnu/libVkLayer_MACWL_shared_images.so"|' \
+        "$here/../../gpu/sharedimages.json" > "$fex/usr/share/vulkan/implicit_layer.d/macwl_shared_images.json"
+fi
 
 # FFmpeg 4 for x86-64 Proton's video decoding (run.sh does it again at
 # each start, for a Proton installed or updated since).

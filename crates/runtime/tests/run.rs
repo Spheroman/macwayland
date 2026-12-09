@@ -436,6 +436,24 @@ fn drm_format_modifiers_are_linear() {
     assert!(out.status.success() && text.starts_with("modifiers ok"), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
 }
 
+/// Images and timeline semaphores shared between two devices of a process,
+/// as Wine shares a D3D11 texture and its keyed mutex's fence with another
+/// device (gpu/shareimage.c), through the shared-images layer
+/// (gpu/sharedimages.c): without it Venus shares neither an optimal image
+/// nor a timeline semaphore.
+#[test]
+#[ignore = "needs nix and gpu/build.sh (virglrenderer, KosmicKrisp)"]
+fn images_and_semaphores_are_shared_between_devices() {
+    let gpu = gpu_setup();
+    let out = gpu()
+        .env("MACWL_ENV_VK_ADD_IMPLICIT_LAYER_PATH", concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/gpu/layer"))
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/gpu/shareimage-linux"))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.ends_with("shareimage ok\n"), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+}
+
 /// A GPU context's worker dying (Metal aborts a process on misuse: why it's
 /// a process of its own) is a lost device to the guest, at once: a
 /// program waiting on fences gets VK_ERROR_DEVICE_LOST rather than hang

@@ -307,6 +307,38 @@ that spins or seems stuck.
 macwl-runtime`, signed the same way) make long runs bearable: a debug one
 is several times slower in system-call-heavy code.
 
+### Videos
+
+A Windows game's videos go through Media Foundation, which Proton
+decodes with GStreamer; PUKEY GODDESS SHOT TRICK (Unreal, D3D12) draws
+its characters as H.264 videos, and they stayed empty. Two things:
+
+- **FFmpeg 4**: Proton's only H.264 decoder is GStreamer's libav
+  plugin, which needs FFmpeg 4 (`libavcodec.so.58` ...); Valve builds it
+  only to compile the plugin and doesn't ship it, so the plugin failed
+  to load (`libavfilter.so.7: cannot open shared object file`).
+  `scripts/steam/proton-ffmpeg.sh` (from setup.sh, and from run.sh at
+  each start, for a Proton installed or updated since) copies nixpkgs'
+  x86-64 FFmpeg 4 and what it needs into each Proton's
+  `files/lib/x86_64-linux-gnu/macwl-ffmpeg/`, their RUNPATHs made
+  `$ORIGIN` and all but the four libraries the plugin needs renamed
+  `mwl...` (`steamroot.py private`): Wine holds an older fontconfig, and
+  libass took it for its own (`undefined symbol:
+  FcConfigSetDefaultSubstitute`). The four are linked next to the
+  plugin's directory, first on Proton's `LD_LIBRARY_PATH`; the
+  libraries' glibc is the x86 root's, the same 2.44. Each game's
+  GStreamer registry (`compatdata/APPID/gstreamer-1.0/`) remembers a
+  plugin failed, so it is cleared. Then the videos decoded, but showed
+  green: an empty NV12 frame.
+- **Shared textures**: Unreal decodes on a D3D11 device of its own and
+  shares each frame's texture, with a keyed mutex, with the device it
+  draws with (DXVK's or vkd3d-proton's). Venus shares neither an optimal
+  image nor a timeline semaphore (DXVK: `Failed to write shared resource
+  info for a texture`, then, given the texture, `DxvkKeyedMutex: No fence
+  provided` and a crash). The shared-images layer (docs/gpu.md, "Shared
+  images") does both; setup.sh builds it for x86-64 into the x86 root,
+  whose implicit layers pressure-vessel takes into a game's container.
+
 ### arm64 Proton: Deadlock
 
 For Deadlock (app 1422450) Steam picks **Proton Experimental (ARM64)**
