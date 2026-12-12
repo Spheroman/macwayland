@@ -119,8 +119,10 @@ if [ ! -x "$out/gbmshare-linux" ] || [ "$here/gbmshare.c" -nt "$out/gbmshare-lin
         -rpath "$gl/lib" -rpath "$gbm/lib" "$gl/lib/crt1.o" "$gl/lib/crti.o" "$out/gbmshare.o" -L"$gl/lib" -L"$gbm/lib" \
         -lgbm -lc "$gl/lib/crtn.o"
 fi
-# modifiers (Linux): VK_EXT_image_drm_format_modifier as the GPU offers it.
-if [ ! -x "$out/modifiers-linux" ] || [ "$here/modifiers.c" -nt "$out/modifiers-linux" ]; then
+# modifiers (Linux): VK_EXT_image_drm_format_modifier as the GPU offers it;
+# ringwrap: a queue waited on 3 GiB of commands after it was last used.
+for t in modifiers ringwrap; do
+[ -x "$out/$t-linux" ] && [ ! "$here/$t.c" -nt "$out/$t-linux" ] && continue
     root linux-glibc --max-jobs 0 "nixpkgs#legacyPackages.aarch64-linux.glibc^out,dev"
     root linux-vulkan-loader --max-jobs 0 "nixpkgs#legacyPackages.aarch64-linux.vulkan-loader^out"
     root vulkan-headers nixpkgs#vulkan-headers
@@ -128,12 +130,12 @@ if [ ! -x "$out/modifiers-linux" ] || [ "$here/modifiers.c" -nt "$out/modifiers-
     gl=$(readlink "$out/roots/linux-glibc")
     clang --target=aarch64-unknown-linux-gnu -O2 -nostdinc -isystem "$(readlink "$out/roots/linux-glibc-dev")/include" \
         -isystem "$(clang -print-resource-dir)/include" -I "$(readlink "$out/roots/vulkan-headers")/include" \
-        -c "$here/modifiers.c" -o "$out/modifiers.o"
-    "$(readlink "$out/roots/lld")/bin/ld.lld" -o "$out/modifiers-linux" --dynamic-linker="$gl/lib/ld-linux-aarch64.so.1" \
+        -c "$here/$t.c" -o "$out/$t.o"
+    "$(readlink "$out/roots/lld")/bin/ld.lld" -o "$out/$t-linux" --dynamic-linker="$gl/lib/ld-linux-aarch64.so.1" \
         -rpath "$gl/lib" -rpath "$(readlink "$out/roots/linux-vulkan-loader")/lib" \
-        "$gl/lib/crt1.o" "$gl/lib/crti.o" "$out/modifiers.o" -L"$gl/lib" -L"$(readlink "$out/roots/linux-vulkan-loader")/lib" \
+        "$gl/lib/crt1.o" "$gl/lib/crti.o" "$out/$t.o" -L"$gl/lib" -L"$(readlink "$out/roots/linux-vulkan-loader")/lib" \
         -lvulkan -lc "$gl/lib/crtn.o"
-fi
+done
 # shareimage (Linux), and the shared-images layer it runs with
 # (gpu/sharedimages.c): images and timeline semaphores shared between two
 # devices of a process, as Wine shares D3D11 and D3D12 textures.

@@ -454,6 +454,18 @@ fn images_and_semaphores_are_shared_between_devices() {
     assert!(out.status.success() && text.ends_with("shareimage ok\n"), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
 }
 
+/// A queue waited on when the ring has gone 3 GiB past its last submission
+/// (gpu/ringwrap.c): the 32-bit ring position Venus asks to wait for looks
+/// ahead of the ring, and virglrenderer dropped the context for it.
+#[test]
+#[ignore = "needs nix and gpu/build.sh (virglrenderer, KosmicKrisp)"]
+fn a_queue_idle_for_gigabytes_of_commands_can_be_waited_on() {
+    let gpu = gpu_setup();
+    let out = gpu().arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/gpu/ringwrap-linux")).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text == "ringwrap ok\n", "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+}
+
 /// A GPU context's worker dying (Metal aborts a process on misuse: why it's
 /// a process of its own) is a lost device to the guest, at once: a
 /// program waiting on fences gets VK_ERROR_DEVICE_LOST rather than hang
