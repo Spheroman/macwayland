@@ -1229,6 +1229,25 @@ reads back on the other, and a timeline semaphore's host and queue
 signals cross both ways. Without the layer, no optimal format is
 exportable and the semaphore isn't.
 
+## A queue idle for 2 GiB of commands, 2026-12-11
+
+PUKEY GODDESS SHOT TRICK lost its GPU five minutes in: `vkr_ring_thread:
+ring seqno(546717980) unable to reach wait seqno(1180043644)`, and the
+context dropped. Venus's ring positions are 32-bit counts of the bytes
+sent. A submission of only a fence, which `vkQueueWaitIdle` is, sends no
+command: it waits for the position of the queue's last real submission,
+however old. Between 2 and 4 GiB behind, that position compares as ahead
+of the ring, and virglrenderer takes the wait for an invalid one, fatal
+to the context. A game needs a queue it seldom uses beside a busy one in
+the same instance, or a long enough pause of one.
+
+The guest stores the ring's tail before it asks for a wait, so a position
+past the tail is always an old one, long reached:
+`vkr_context_wait_ring_seqno` returns at once for it. Test
+`a_queue_idle_for_gigabytes_of_commands_can_be_waited_on`
+(`gpu/ringwrap.c`: 3 GiB of descriptor updates between a submission and
+the wait for its queue, under 2 s), which lost the context before.
+
 ## Sources
 
 - KosmicKrisp: Mesa's docs (`docs/drivers/kosmickrisp.rst`, and its

@@ -356,7 +356,7 @@ index be9abd3f..cc9003c2 100644
  vkr_find_struct(const void *s, VkStructureType type)
  {
 diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
-index cc82c42d..c6947df3 100644
+index cc82c42d..cd08de9f 100644
 --- a/src/venus/vkr_context.c
 +++ b/src/venus/vkr_context.c
 @@ -6,6 +6,7 @@
@@ -432,7 +432,24 @@ index cc82c42d..c6947df3 100644
  void
  vkr_context_on_ring_fatal(struct vkr_context *ctx)
  {
-@@ -619,13 +657,13 @@ vkr_context_destroy(struct vkr_context *ctx)
+@@ -464,6 +502,16 @@ vkr_context_wait_ring_seqno(struct vkr_context *ctx,
+ 
+    bool ok = true;
+ 
++   /* The driver stores the ring's tail before it asks for a wait, so a seqno
++    * past the tail isn't ahead of the ring but 2 GiB or more behind it: a
++    * queue's last submission, waited for (Venus's vkQueueWaitIdle, a
++    * submission of only a fence) long after. The ring thread would take it for
++    * an invalid wait, fatal to the context; it was reached long ago.
++    */
++   const uint32_t tail = atomic_load_explicit(ring->control.tail, memory_order_acquire);
++   if (!vkr_seqno_ge(tail, ring_seqno))
++      return true;
++
+    mtx_lock(&ctx->wait_ring.mutex);
+    ctx->wait_ring.id = ring->id;
+    ctx->wait_ring.seqno = ring_seqno;
+@@ -619,13 +667,13 @@ vkr_context_destroy(struct vkr_context *ctx)
     /* TODO Move the entire teardown process to a separate thread so that the main thread
      * cannot get blocked by the vkDeviceWaitIdle upon device destruction.
      */
@@ -452,7 +469,7 @@ index cc82c42d..c6947df3 100644
  
     if (ctx->ring_monitor.started)
        vkr_context_ring_monitor_fini(ctx);
-@@ -637,6 +675,12 @@ vkr_context_destroy(struct vkr_context *ctx)
+@@ -637,6 +685,12 @@ vkr_context_destroy(struct vkr_context *ctx)
        vkr_instance_destroy(ctx, ctx->instance, false);
     }
  
