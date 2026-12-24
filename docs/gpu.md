@@ -841,8 +841,25 @@ slower; key → commit 0.7–0.9 ms where it had been ~0.5), so these are
 comparisons more than figures. Again later, the drawable count switching
 as above, two rounds of 80: key → glass p50 direct 12.17 / 12.51, with
 three drawables fixed 11.78 / 12.86, composited 14.50 / 13.45, native
-11.31; at 1× (never direct) direct on and off alike (11.33 / 13.02). To
-measure again on mains power.
+11.31; at 1× (never direct) direct on and off alike (11.33 / 13.02).
+
+Again on 2026-11-24, without Low Power Mode (on battery, `powermode 0`;
+load ~2–3), the same three interleaved rounds of 150:
+
+| p50, ms | round 1 | round 2 | round 3 | all | over native |
+|---|---|---|---|---|---|
+| native Metal | 1.59 | 1.38 | 1.41 | 1.50 | |
+| composited (`MACWL_DIRECT=0`) | 2.98 | 2.95 | 2.95 | 2.96 | +1.46 |
+| direct | 1.90 | 1.90 | 1.91 | 1.90 | **+0.40** |
+
+The guest numbers were steady from round to round: p90 3.24 composited
+and 2.15 direct. The composite was longer than the week before: about
+0.9 ms from encoded to scheduled, and 0.6–0.75 ms on the GPU. So was
+native, 1.5 ms where it had been 0.8–1.0. Key → glass p50 was 8.45 /
+8.45 / 8.81 direct, against 9.22 / 9.46 / 9.60 composited. Native glass
+was 7.78, then 11.18 / 11.34; the last two look like WindowServer
+compositing it, as before. Key → commit was 0.92 in every guest run.
+**Direct stays ~0.4 ms over native; composited is ~1.5 ms over.**
 
 ## Real apps, 2026-11-24
 

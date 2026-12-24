@@ -14,7 +14,9 @@ gets to its main menu's first dialog, drawn by DXVK on lavapipe (see
 Rendering is software by default (llvmpipe in each client, Xwayland
 without glamor); with `STEAM_GPU=1` games get Venus and Xwayland draws
 with glamor (see "On the GPU"), and with `STEAM_UI_GPU=1` as well, Steam's
-own UI draws on the GPU too (see "Steam's UI on the GPU").
+own UI draws on the GPU too (see "Steam's UI on the GPU"). In the KDE
+session (`scripts/kde/steam.sh`, docs/kde.md) Steam's UI is on the GPU by
+default.
 
 ## Running it
 
@@ -200,8 +202,8 @@ memory have no test of their own yet (Steam is the only one so far).
   below either way.
 - **The GPU**: `STEAM_GPU=1` (Venus; Xwayland with glamor, so DRI3 for
   Vulkan clients: docs/gpu.md "DRM format modifiers"). Steam's own GL
-  clients draw with llvmpipe unless `STEAM_UI_GPU=1` (opt-in for now:
-  "Steam's UI on the GPU").
+  clients draw with llvmpipe unless `STEAM_UI_GPU=1` (`run.sh` leaves it
+  off; the KDE session turns it on: "Steam's UI on the GPU").
 - **libnm crash**: the first web helper of some starts dies in libnm's
   initialization: `g_quark_from_static_string` compares against a quark
   string at an address in `steamclient.so`'s range of the web helper, then
@@ -685,9 +687,15 @@ a second through XTest (60 down, 60 up), over the page:
 
 Scrolling takes about a sixth of the CPU. At rest it's about even, and
 varies from run to run with what the page animates. The GPU's share is
-the render server's (0.4 cores scrolling). Opt-in until it has had a
-session in macwl-shell (input, video in the store, a game's launch);
-then `STEAM_GPU` could imply it.
+the render server's (0.4 cores scrolling).
+
+It has had a full-screen session since: on 2026-12-09, in the KDE session
+on the display (docs/kde.md, "Steam"), and it was fine. There
+`scripts/kde/steam.sh` gives Steam's UI the GPU by default
+(`STEAM_UI_SOFTWARE=1` for llvmpipe). `scripts/steam/run.sh` still draws
+it with llvmpipe unless given `STEAM_UI_GPU=1` (with `STEAM_GPU=1`). Video
+in the store and a game's launch with the UI on the GPU haven't been
+tried yet.
 
 ## FEX
 
